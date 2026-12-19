@@ -719,6 +719,25 @@ html:has(.op-login) body {
 .op-prose figcaption {
   @apply -mt-4 mb-6 text-center text-sm text-zinc-500;
 }
+.op-prose .op-columns {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(160px, 1fr));
+  gap: 1rem;
+}
+.op-prose .op-details {
+  margin: 1rem 0;
+  border: 1px solid #dcdcde;
+  padding: 0.5rem 0.75rem;
+}
+.op-prose table {
+  width: 100%;
+  border-collapse: collapse;
+  margin: 1rem 0;
+}
+.op-prose td {
+  border: 1px solid #dcdcde;
+  padding: 0.4rem 0.6rem;
+}
 #op-revision-compare {
   scroll-margin-top: 96px;
 }
@@ -756,6 +775,14 @@ html:has(.op-login) body {
   display: block;
   background: #edfaef;
   color: #1e4620;
+}
+.op-site {
+  background: var(--op-background, #fafafa);
+}
+.op-site a:hover,
+.op-site .text-indigo-600,
+.op-site .hover\:text-indigo-600:hover {
+  color: var(--op-accent, #4f46e5);
 }
 .op-prose a.op-link {
   @apply text-indigo-600 underline underline-offset-2 hover:text-indigo-500 dark:text-indigo-400;

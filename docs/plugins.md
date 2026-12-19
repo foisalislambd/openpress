@@ -12,6 +12,14 @@ apps/api/plugins/<plugin-id>/
 
 **Not stored in git** — install via **Admin → Plugins → Upload plugin (.zip)**.
 
+Scaffold, validate, and pack a plugin with `create-openpress`:
+
+```bash
+node packages/create-openpress/bin/create-openpress.mjs plugin hello-note ./hello-note
+node packages/create-openpress/bin/create-openpress.mjs validate ./hello-note
+node packages/create-openpress/bin/create-openpress.mjs pack ./hello-note --out ./hello-note.zip
+```
+
 ## Zip structure
 
 ```

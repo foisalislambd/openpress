@@ -63,6 +63,9 @@ export function createBlock(type: string): CanvasBlock {
   if (type === 'buttons') {
     block.children = [createBlock('button')];
   }
+  if (type === 'details') {
+    block.children = [createBlock('paragraph')];
+  }
   return block;
 }
 

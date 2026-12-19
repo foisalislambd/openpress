@@ -1,4 +1,5 @@
 import React from 'react';
+import { blockStyleObject } from '@openpress/shared';
 
 // Renders BlockNote-style block JSON into semantic HTML.
 // Themes can override this to style blocks differently.
@@ -41,6 +42,16 @@ function renderInline(nodes: InlineNode[] | undefined, keyPrefix: string) {
   });
 }
 
+function tableRows(block: Block): string[][] {
+  try {
+    const parsed = JSON.parse(String(block.props?.rows ?? '[]'));
+    if (!Array.isArray(parsed)) return [];
+    return parsed.slice(0, 40).map((row) => (Array.isArray(row) ? row.slice(0, 12).map((cell) => String(cell ?? '')) : ['']));
+  } catch {
+    return [];
+  }
+}
+
 function BlockView({ block }: { block: Block }) {
   const key = block.id ?? Math.random().toString(36);
   const inline = Array.isArray(block.content)
@@ -49,49 +60,72 @@ function BlockView({ block }: { block: Block }) {
   const children = block.children?.length ? (
     <BlockList blocks={block.children} />
   ) : null;
+  const style = blockStyleObject(block.props);
+  const wrap = (node: React.ReactNode) =>
+    Object.keys(style).length ? (
+      <div className="op-block-style" style={style}>
+        {node}
+      </div>
+    ) : (
+      node
+    );
 
   switch (block.type) {
     case 'heading': {
       const level = Math.min(6, Math.max(1, Number(block.props?.level ?? 2)));
       const Tag = `h${level}` as keyof React.JSX.IntrinsicElements;
-      return <Tag>{inline}</Tag>;
+      return wrap(<Tag>{inline}</Tag>);
+    }
+    case 'list': {
+      const Tag = block.props?.ordered === true ? 'ol' : 'ul';
+      return wrap(<Tag className="op-list">{children}</Tag>);
     }
     case 'bulletListItem':
-      return (
+      return wrap(
         <ul>
           <li>
             {inline}
             {children}
           </li>
-        </ul>
+        </ul>,
       );
     case 'numberedListItem':
-      return (
+      return wrap(
         <ol>
           <li>
             {inline}
             {children}
           </li>
-        </ol>
+        </ol>,
       );
     case 'checkListItem':
-      return (
+      return wrap(
         <div className="op-checkitem">
           <input type="checkbox" disabled checked={Boolean(block.props?.checked)} />
           <span>{inline}</span>
-        </div>
+        </div>,
       );
     case 'quote':
-      return <blockquote>{inline}</blockquote>;
+      return wrap(<blockquote>{inline}</blockquote>);
+    case 'pullquote':
+      return wrap(
+        <figure className="op-pullquote">
+          <blockquote>{inline}</blockquote>
+        </figure>,
+      );
+    case 'verse':
+      return wrap(<pre className="op-verse">{inline}</pre>);
+    case 'preformatted':
+      return wrap(<pre className="op-preformatted">{inline}</pre>);
     case 'codeBlock':
-      return (
+      return wrap(
         <pre>
           <code>
             {Array.isArray(block.content)
               ? block.content.map((c) => c.text ?? '').join('')
               : ''}
           </code>
-        </pre>
+        </pre>,
       );
     case 'image': {
       const src = String(block.props?.url ?? '');
@@ -109,7 +143,7 @@ function BlockView({ block }: { block: Block }) {
           style={{ objectPosition: `${focalX * 100}% ${focalY * 100}%` }}
         />
       );
-      return (
+      return wrap(
         <figure>
           {webp ? (
             <picture>
@@ -122,29 +156,102 @@ function BlockView({ block }: { block: Block }) {
           {block.props?.caption ? (
             <figcaption>{String(block.props.caption)}</figcaption>
           ) : null}
-        </figure>
+        </figure>,
       );
     }
+    case 'gallery':
+      return wrap(<figure className="op-gallery">{children}</figure>);
+    case 'cover': {
+      const url = String(block.props?.url ?? '');
+      const dim = Math.min(100, Math.max(0, Number(block.props?.dim ?? 50))) / 100;
+      return wrap(
+        <div
+          className="op-cover"
+          style={{
+            position: 'relative',
+            minHeight: 180,
+            backgroundImage: url ? `url(${url})` : undefined,
+            backgroundSize: 'cover',
+            color: '#fff',
+          }}
+        >
+          <div style={{ background: `rgba(0,0,0,${dim})`, padding: 24 }}>
+            {inline}
+            {children}
+          </div>
+        </div>,
+      );
+    }
+    case 'columns':
+      return wrap(<div className="op-columns">{children}</div>);
+    case 'column':
+      return wrap(
+        <div className="op-column">
+          {inline}
+          {children}
+        </div>,
+      );
+    case 'group':
+      return wrap(
+        <div className="op-group">
+          {inline}
+          {children}
+        </div>,
+      );
+    case 'table':
+      return wrap(
+        <table>
+          <tbody>
+            {tableRows(block).map((row, rowIndex) => (
+              <tr key={rowIndex}>
+                {row.map((cell, cellIndex) => (
+                  <td key={cellIndex}>{cell}</td>
+                ))}
+              </tr>
+            ))}
+          </tbody>
+        </table>,
+      );
+    case 'details':
+      return wrap(
+        <details className="op-details">
+          <summary>{String(block.props?.summary ?? 'Details')}</summary>
+          {children}
+        </details>,
+      );
+    case 'separator':
+      return wrap(<hr />);
+    case 'spacer': {
+      const height = Math.min(240, Math.max(0, Number(block.props?.height ?? 24)));
+      return wrap(<div style={{ height }} aria-hidden="true" />);
+    }
+    case 'button': {
+      const href = String(block.props?.url ?? '');
+      const label = String(block.props?.label ?? 'Button');
+      return wrap(href ? <a className="op-button" href={href}>{label}</a> : <span className="op-button">{label}</span>);
+    }
+    case 'buttons':
+      return wrap(<div className="op-buttons">{children}</div>);
     case 'pluginBlock':
-      return (
+      return wrap(
         <aside className={`my-4 rounded border border-zinc-200 px-3 py-2 text-sm${styleClass(block.props)}`}>
           {String(block.props?.text || block.props?.title || block.props?.name || 'Plugin block')}
-        </aside>
+        </aside>,
       );
     case 'paragraph':
     default:
       if (block.type.includes('/')) {
-        return (
+        return wrap(
           <aside className={`my-4 rounded border border-zinc-200 px-3 py-2 text-sm${styleClass(block.props)}`}>
             {String(block.props?.text || block.props?.title || '')}
-          </aside>
+          </aside>,
         );
       }
-      return (
+      return wrap(
         <>
           <p>{inline}</p>
           {children}
-        </>
+        </>,
       );
   }
 }

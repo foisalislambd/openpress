@@ -26,6 +26,10 @@ registerServerBlock('checkListItem', (block, ctx) => {
   return `<ul><li><input type="checkbox" disabled ${mark}/> ${ctx.inline(block.content)}</li></ul>`;
 });
 registerServerBlock('toggleListItem', (block, ctx) => `<details><summary>${ctx.inline(block.content)}</summary>${ctx.children(block)}</details>`);
+registerServerBlock('details', (block, ctx) => {
+  const summary = String(block.props?.summary ?? '').trim() || 'Details';
+  return `<details class="op-details"><summary>${ctx.escape(summary.slice(0, 200))}</summary>${ctx.children(block)}</details>`;
+});
 
 registerServerBlock('quote', (block, ctx) => {
   const citation = String(block.props?.citation ?? '');

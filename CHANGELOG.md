@@ -16,6 +16,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - Block list view, undo, and copy/paste; `.po` compile to JSON and `.mo`; PDF page thumbnails
 - Gutenberg-style editor shell: toolbar, inserter, list view, block toolbar, and a registered core block set
 - Editor icons copied from the WordPress Gutenberg icon library (GPL-2.0-or-later)
+- Permissioned plugin and theme platform: isolated admin screens and block editors, theme settings, child themes, and plugin GraphQL
+- Block style panel, Details block, live customizer preview, widget drag-and-drop, Tools → Hooks, and create-openpress theme pack/validate
 
 ### Changed
 

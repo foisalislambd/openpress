@@ -15,7 +15,7 @@
     "README.md"
   ],
   "scripts": {
-    "build": "node --check bin/create-openpress.mjs && node --check lib/scaffold.mjs && node --check lib/pack-template.mjs",
+    "build": "node --check bin/create-openpress.mjs && node --check lib/scaffold.mjs && node --check lib/pack-template.mjs && node --check lib/zip.mjs",
     "prepack": "node ./lib/pack-template.mjs",
     "postpack": "node ./lib/pack-template.mjs --clean",
     "test": "node --test cli.spec.mjs"

@@ -10,6 +10,8 @@ export {
   scaffoldPlugin,
   scaffoldTheme,
   themeFiles,
+  validatePackage,
+  packPackage,
 } from '../lib/scaffold.mjs';
 
 function isExecutedDirectly() {

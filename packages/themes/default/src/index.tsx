@@ -44,7 +44,7 @@ function Layout({ settings, pages, children }: ThemeLayoutProps) {
     };
   };
     return (
-    <div className="flex min-h-screen flex-col bg-zinc-50 text-zinc-900 dark:bg-zinc-950 dark:text-zinc-100">
+    <div className="op-site flex min-h-screen flex-col text-zinc-900 dark:text-zinc-100">
       {chrome.head?.map((tag, index) => (
         <span key={`head-${index}`} dangerouslySetInnerHTML={{ __html: tag }} />
       ))}
@@ -52,7 +52,7 @@ function Layout({ settings, pages, children }: ThemeLayoutProps) {
         <div className="mx-auto flex max-w-4xl items-center justify-between gap-4 px-4 py-4">
           <a href="/" className="inline-flex items-center gap-2 text-lg font-extrabold tracking-tight">
             <img src="/openpress-icon.svg" alt="" width={24} height={24} style={{ width: 24, height: 24, flex: '0 0 auto' }} />
-            {settings.siteTitle}
+            <span data-op-site-title>{settings.siteTitle}</span>
           </a>
           <nav className="flex flex-wrap items-center gap-4 text-sm font-medium text-zinc-600 dark:text-zinc-300">
             {items.map((item) => (

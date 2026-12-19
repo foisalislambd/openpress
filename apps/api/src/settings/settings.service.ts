@@ -7,6 +7,8 @@ import { MenusService } from '../menus/menus.service';
 import { WidgetsService } from '../widgets/widgets.service';
 import { normalizeOptionValue, OptionDefinition, validateOptionValue } from './option-defs';
 import { themeFileError } from '../themes/theme-files';
+import { sanitizeCss } from '../cms/publishing';
+import { sanitizeThemeColor, sanitizeThemeFont } from '../blocks/block-styles';
 
 export const DEFAULT_SETTINGS: Record<string, unknown> = {
   siteTitle: 'OpenPress Site',
@@ -102,9 +104,14 @@ export class SettingsService {
       throw new BadRequestException('No valid setting keys provided');
     }
     const payload = Object.fromEntries(entries);
+    if (typeof payload.additionalCss === 'string') payload.additionalCss = sanitizeCss(payload.additionalCss);
+    if (payload.themeMods && typeof payload.themeMods === 'object' && !Array.isArray(payload.themeMods)) {
+      payload.themeMods = sanitizeThemeMods(payload.themeMods as Record<string, unknown>);
+    }
     this.validate(payload);
     await this.db.tx(async (sql) => {
-      for (const [key, value] of entries) {
+      for (const [key] of entries) {
+        const value = payload[key];
         const def = this.definitions().find((item) => item.key === key);
         await sql.query(
           `INSERT INTO settings (key, value, autoload, "updatedAt")
@@ -195,4 +202,25 @@ function groupFor(key: string) {
   if (['languages', 'siteLanguage'].includes(key)) return 'languages';
   if (['menus', 'menuLocations', 'widgets', 'activeTheme', 'themeMods', 'additionalCss'].includes(key)) return 'appearance';
   return 'general';
+}
+
+function sanitizeThemeMods(mods: Record<string, unknown>) {
+  const next: Record<string, unknown> = {};
+  for (const [key, value] of Object.entries(mods).slice(0, 40)) {
+    if (!/^[a-zA-Z][a-zA-Z0-9_]{0,40}$/.test(key)) continue;
+    if (key === 'accent' || key === 'background') {
+      const color = sanitizeThemeColor(value);
+      if (color) next[key] = color;
+      continue;
+    }
+    if (key === 'font') {
+      const font = sanitizeThemeFont(value);
+      if (font) next[key] = font;
+      continue;
+    }
+    if (typeof value === 'string') next[key] = value.slice(0, 500);
+    else if (typeof value === 'number' && Number.isFinite(value)) next[key] = value;
+    else if (typeof value === 'boolean') next[key] = value;
+  }
+  return next;
 }

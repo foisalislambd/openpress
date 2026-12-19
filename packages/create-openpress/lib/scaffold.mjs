@@ -11,6 +11,7 @@ import {
   writeFileSync,
 } from 'node:fs';
 import { basename, dirname, join, resolve, sep } from 'node:path';
+import { zipStore } from './zip.mjs';
 import { createInterface } from 'node:readline/promises';
 import { fileURLToPath } from 'node:url';
 
@@ -355,11 +356,36 @@ module.exports = { activate };
   };
 }
 
-export function themeFiles(id) {
+export function themeFiles(id, parent) {
   if (!/^[a-z0-9][a-z0-9-_]*$/.test(id)) {
     throw new CliError('Theme id must be lowercase and start with a letter or number.');
   }
+  if (parent != null && parent !== '' && !/^[a-z0-9][a-z0-9-_]*$/.test(parent)) {
+    throw new CliError('Parent theme id must be lowercase and start with a letter or number.');
+  }
+  if (parent && parent === id) {
+    throw new CliError('A child theme cannot use its own id as the parent.');
+  }
   const title = id.replace(/[-_]+/g, ' ').replace(/\b\w/g, (letter) => letter.toUpperCase());
+  if (parent) {
+    return {
+      'theme.json': `${JSON.stringify(
+        {
+          id,
+          name: title,
+          version: '1.0.0',
+          description: `${title} child of ${parent}`,
+          engine: 'template-v1',
+          parent,
+          templates: ['layout'],
+        },
+        null,
+        2,
+      )}\n`,
+      'style.css': `/* Child theme overrides. Parent styles still load. */\n`,
+      'templates/layout.html': `<header><h1>{{site.title}}</h1></header>\n<main>{{yield}}</main>\n<footer>${title}</footer>\n`,
+    };
+  }
   return {
     'theme.json': `${JSON.stringify(
       {
@@ -384,16 +410,139 @@ export function themeFiles(id) {
   };
 }
 
-export function scaffoldTheme(id, dir, force = false) {
-  writeNew(dir, themeFiles(id), force);
+export function scaffoldTheme(id, dir, force = false, parent) {
+  writeNew(dir, themeFiles(id, parent), force);
+}
+
+const PLUGIN_PERMISSIONS = new Set([
+  'content:read',
+  'content:write',
+  'storage',
+  'network:request',
+  'email:send',
+  'settings',
+  'admin_menu',
+  'rest',
+  'assets',
+  'widgets',
+  'shortcodes',
+  'blocks',
+  'data',
+  'cron',
+  'users:read',
+  'users:write',
+  'comments',
+  'media',
+  'modeling',
+  'i18n',
+  'graphql',
+  'database',
+]);
+
+const ID_RE = /^[a-z0-9][a-z0-9-_]*$/;
+
+function readJson(path) {
+  try {
+    return JSON.parse(readFileSync(path, 'utf8'));
+  } catch {
+    throw new CliError(`${path} is not valid JSON.`);
+  }
+}
+
+export function validatePackage(dirInput) {
+  const dir = resolve(dirInput || '.');
+  if (!existsSync(dir) || !lstatSync(dir).isDirectory()) {
+    throw new CliError(`Package directory not found: ${dir}`);
+  }
+  const errors = [];
+  const pluginManifest = join(dir, 'plugin.json');
+  const themeManifest = join(dir, 'theme.json');
+  if (existsSync(pluginManifest) && existsSync(themeManifest)) {
+    errors.push('A package cannot contain both plugin.json and theme.json.');
+  }
+  if (existsSync(pluginManifest)) {
+    const manifest = readJson(pluginManifest);
+    if (!manifest?.id || !ID_RE.test(manifest.id)) errors.push('plugin.json must contain a lowercase alphanumeric "id"');
+    if (!manifest?.name || !manifest?.version || !manifest?.main) {
+      errors.push('plugin.json must contain "name", "version" and "main"');
+    }
+    if (typeof manifest?.main === 'string' && (manifest.main.includes('..') || manifest.main.startsWith('/'))) {
+      errors.push('Invalid "main" path');
+    } else if (typeof manifest?.main === 'string' && !existsSync(join(dir, manifest.main))) {
+      errors.push(`Plugin main file "${manifest.main}" was not found`);
+    }
+    if (manifest?.permissions != null && !Array.isArray(manifest.permissions)) errors.push('permissions must be an array');
+    for (const permission of manifest?.permissions ?? []) {
+      if (!PLUGIN_PERMISSIONS.has(permission)) errors.push(`Unknown plugin permission "${permission}"`);
+    }
+    return { kind: 'plugin', id: manifest?.id ?? '', errors };
+  }
+  if (existsSync(themeManifest)) {
+    const manifest = readJson(themeManifest);
+    if (!manifest?.id || !ID_RE.test(manifest.id)) errors.push('theme.json must contain a lowercase alphanumeric "id"');
+    if (!manifest?.name || !manifest?.version) errors.push('theme.json must contain "name" and "version"');
+    if (!['runtime-v1', 'template-v1', 'react-v1'].includes(manifest?.engine)) {
+      errors.push('theme.json "engine" must be "runtime-v1", "template-v1", or "react-v1"');
+    }
+    if (manifest?.parent && !ID_RE.test(manifest.parent)) errors.push('parent must be a theme id');
+    if (manifest?.engine === 'runtime-v1' && (!manifest.tokens || typeof manifest.tokens !== 'object')) {
+      errors.push('runtime-v1 themes need a "tokens" object in theme.json');
+    }
+    if (manifest?.engine === 'template-v1' && !manifest.parent) {
+      for (const name of ['layout', 'index', 'single', 'page', 'archive']) {
+        if (!existsSync(join(dir, 'templates', `${name}.html`))) {
+          errors.push(`template-v1 theme is missing templates/${name}.html`);
+        }
+      }
+    }
+    if (manifest?.engine === 'template-v1' && manifest.parent && !existsSync(join(dir, 'templates', 'layout.html'))) {
+      errors.push('A child theme needs templates/layout.html or another override. This scaffold writes layout.html.');
+    }
+    if (manifest?.engine === 'react-v1') {
+      const entry = manifest.entry || 'index.jsx';
+      if (String(entry).includes('..')) errors.push('Invalid "entry" path');
+      else if (!existsSync(join(dir, entry))) errors.push(`Theme entry "${entry}" was not found`);
+    }
+    return { kind: 'theme', id: manifest?.id ?? '', errors };
+  }
+  throw new CliError('No plugin.json or theme.json in that directory.');
+}
+
+function collectFiles(dir, rel = '') {
+  const files = [];
+  for (const entry of readdirSync(dir)) {
+    if (entry === 'node_modules' || entry === '.git' || entry === '.DS_Store') continue;
+    const nextRel = rel ? `${rel}/${entry}` : entry;
+    const path = join(dir, entry);
+    const stat = lstatSync(path);
+    if (stat.isSymbolicLink()) throw new CliError(`Refusing to pack the symbolic link "${nextRel}".`);
+    if (stat.isDirectory()) files.push(...collectFiles(path, nextRel));
+    else if (stat.isFile()) files.push({ name: nextRel, data: readFileSync(path) });
+  }
+  return files;
+}
+
+export function packPackage(dirInput, outInput) {
+  const dir = resolve(dirInput || '.');
+  const report = validatePackage(dir);
+  if (report.errors.length) {
+    throw new CliError(report.errors.join('\n'));
+  }
+  const files = collectFiles(dir);
+  if (files.length === 0) throw new CliError('The package directory is empty.');
+  const zip = zipStore(files);
+  const out = resolve(outInput || `${report.id || basename(dir)}.zip`);
+  writeFileSync(out, zip);
+  return { ...report, out, files: files.length };
 }
 
 export function writeNew(dir, files, force) {
   mkdirSync(dir, { recursive: true });
   for (const [name, contents] of Object.entries(files)) {
     const path = join(dir, name);
+    mkdirSync(dirname(path), { recursive: true });
     if (existsSync(path) && !force) {
-      throw new CliError(`${path} already exists. Pass --force to replace that plugin file.`);
+      throw new CliError(`${path} already exists. Pass --force to replace that file.`);
     }
     writeFileSync(path, contents);
   }
@@ -543,6 +692,8 @@ Usage
   create-openpress <directory> [options]
   create-openpress plugin <id> [directory]
   create-openpress theme <id> [directory]
+  create-openpress validate [directory]
+  create-openpress pack [directory]
   create-openpress compose [version]
   create-openpress --help
   create-openpress --version
@@ -572,7 +723,17 @@ Plugin
 Theme
   create-openpress theme <id> [directory]
   --force                Replace theme.json, style.css, or a template if that file exists
+  --parent <id>          Write a child theme that inherits from that parent id
   Writes a template-v1 theme. It does not run JavaScript.
+
+validate
+  create-openpress validate [directory]
+  Checks plugin.json or theme.json and required files. Does not upload.
+
+pack
+  create-openpress pack [directory]
+  --out <file.zip>       Write the zip to this path
+  Validates the package, then writes a zip an administrator can upload.
 
 compose
   Prints a Docker Compose file for ghcr.io images pinned to a version.
@@ -595,6 +756,8 @@ export function parseArgs(argv) {
     seed: false,
     force: false,
     databaseUrl: undefined,
+    parent: undefined,
+    out: undefined,
   };
   for (let index = 0; index < argv.length; index += 1) {
     const arg = argv[index];
@@ -610,6 +773,28 @@ export function parseArgs(argv) {
       const value = argv[index + 1];
       if (!value || value.startsWith('-')) throw new CliError('Pass a postgresql:// URL after --database-url.');
       flags.databaseUrl = value;
+      index += 1;
+      continue;
+    }
+    if (arg.startsWith('--parent=')) {
+      flags.parent = arg.slice('--parent='.length);
+      continue;
+    }
+    if (arg === '--parent') {
+      const value = argv[index + 1];
+      if (!value || value.startsWith('-')) throw new CliError('Pass a parent theme id after --parent.');
+      flags.parent = value;
+      index += 1;
+      continue;
+    }
+    if (arg.startsWith('--out=')) {
+      flags.out = arg.slice('--out='.length);
+      continue;
+    }
+    if (arg === '--out') {
+      const value = argv[index + 1];
+      if (!value || value.startsWith('-')) throw new CliError('Pass a zip path after --out.');
+      flags.out = value;
       index += 1;
       continue;
     }
@@ -646,14 +831,26 @@ export function parseArgs(argv) {
     if (flags.migrate || flags.seed || flags.skipInstall || flags.skipEnv || flags.install || flags.databaseUrl) {
       throw new CliError(`${first} does not take project setup options.`);
     }
-    return { command: first, pluginId: second, directory: third, force: flags.force, flags };
+    if (first === 'plugin' && flags.parent) throw new CliError('plugin does not take --parent.');
+    if (flags.out) throw new CliError(`${first} does not take --out.`);
+    return { command: first, pluginId: second, directory: third, force: flags.force, parent: flags.parent, flags };
+  }
+  if (first === 'validate' || first === 'pack') {
+    if (third !== undefined || rest.length > 0) throw new CliError(`Usage: create-openpress ${first} [directory]`);
+    if (flags.migrate || flags.seed || flags.skipInstall || flags.skipEnv || flags.install || flags.databaseUrl || flags.parent) {
+      throw new CliError(`${first} does not take project or theme setup options.`);
+    }
+    if (first === 'validate' && flags.out) throw new CliError('validate does not take --out.');
+    return { command: first, directory: second, out: flags.out, flags };
   }
   if (third !== undefined || rest.length > 0 || second !== undefined) {
     throw new CliError('Pass one project directory. Example: create-openpress ./my-site --yes');
   }
   if (flags.force) {
-    throw new CliError('The project command never overwrites files. --force applies only to create-openpress plugin.');
+    throw new CliError('The project command never overwrites files. --force applies only to create-openpress plugin and theme.');
   }
+  if (flags.parent) throw new CliError('--parent applies only to create-openpress theme.');
+  if (flags.out) throw new CliError('--out applies only to create-openpress pack.');
   return {
     command: 'scaffold',
     directory: first,
@@ -1010,9 +1207,20 @@ export async function main(argv = process.argv.slice(2), io = defaultIo(), extra
   }
   if (args.command === 'plugin' || args.command === 'theme') {
     const dir = resolve(args.directory || args.pluginId);
-    if (args.command === 'theme') scaffoldTheme(args.pluginId, dir, args.force);
+    if (args.command === 'theme') scaffoldTheme(args.pluginId, dir, args.force, args.parent);
     else scaffoldPlugin(args.pluginId, dir, args.force);
     io.log(`${args.command === 'theme' ? 'Theme' : 'Plugin'} scaffold written to ${dir}`);
+    return;
+  }
+  if (args.command === 'validate') {
+    const report = validatePackage(args.directory);
+    if (report.errors.length) throw new CliError(report.errors.join('\n'));
+    io.log(`${report.kind} ${report.id} is valid.`);
+    return;
+  }
+  if (args.command === 'pack') {
+    const packed = packPackage(args.directory, args.out);
+    io.log(`Wrote ${packed.out} (${packed.files} files).`);
     return;
   }
   const plan = await resolveScaffoldPlan(
