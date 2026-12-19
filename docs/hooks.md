@@ -4,6 +4,8 @@ Plugins register with `ctx.hooks.addAction` and `ctx.hooks.addFilter`. Core fire
 
 `user_has_cap` can turn an allowed check into a denial. A filter cannot grant a capability the user does not have.
 
+**Tools → Hooks** in `/admin` lists these core actions and filters, which active plugins registered a listener, and whether each plugin sandbox is running.
+
 ## Actions
 
 | Hook | When | Payload |

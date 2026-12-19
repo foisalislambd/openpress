@@ -178,6 +178,7 @@ Allowed keys include `siteTitle`, `siteDescription`, `activeTheme`, `homepageTyp
 |--------|------|-------------|
 | GET | `/plugins` | Installed plugins, permissions, core requirement, load error |
 | GET | `/plugins/registry` | Admin menus, editor blocks, widget types |
+| GET | `/plugins/hooks` | Core hooks, plugin listeners, and sandbox health |
 | GET | `/plugins/chrome` | Public assets, blocks, rendered sidebar and footer |
 | GET | `/plugins/files/:id/*file` | Enqueued CSS or JS inside that plugin |
 | ALL | `/plugins/:id/rest/*path` | Routes the plugin registered |

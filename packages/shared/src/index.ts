@@ -192,6 +192,19 @@ export {
   registerDynamicBlock,
 } from './block-registry';
 export type { BlockAttribute, BlockCategory, BlockDefinition, BlockEdit } from './block-registry';
+export {
+  BLOCK_STYLE_KEYS,
+  blockStyleCss,
+  blockStyleObject,
+  sanitizeBlockStyles,
+  sanitizeColor,
+  sanitizeFontSize,
+  sanitizeSpacing,
+  sanitizeThemeColor,
+  sanitizeThemeFont,
+  themeFontStack,
+} from './block-styles';
+export type { BlockStyleKey, BlockStyleProps } from './block-styles';
 export { formatSiteDate, weekStartsOnName } from './site-date';
 export type { SiteDateOptions } from './site-date';
 

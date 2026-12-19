@@ -1,7 +1,7 @@
 'use client';
 
 import { useState } from 'react';
-import { getBlockType } from '@openpress/shared';
+import { blockStyleObject, getBlockType } from '@openpress/shared';
 import { BlockToolbar } from './block-toolbar';
 import { SlashMenu } from './inserter';
 import { textOf, type CanvasBlock } from './tree';
@@ -108,6 +108,7 @@ function BlockFrame(props: {
   return (
     <div
       className={`op-gb-block ${isSelected ? 'is-selected' : ''}`}
+      style={blockStyleObject(block.props)}
       onDragOver={(event) => event.preventDefault()}
       onDrop={(event) => {
         event.preventDefault();
@@ -221,7 +222,17 @@ function BlockFrame(props: {
           onChange={(event) => props.onText(block.id, event.target.value)}
         />
       ) : null}
-      {edit === 'container' || block.children.length ? (
+      {block.type === 'details' ? (
+        <details className="op-gb-details" open>
+          <summary>{String(block.props.summary ?? 'Details')}</summary>
+          <div>
+            {block.children.map((child) => (
+              <BlockFrame key={child.id} {...props} block={child} />
+            ))}
+          </div>
+        </details>
+      ) : null}
+      {block.type !== 'details' && (edit === 'container' || block.children.length) ? (
         <div className={columns ? 'op-gb-columns' : undefined}>
           {block.children.map((child) => (
             <div key={child.id} className={columns ? 'op-gb-column' : undefined}>
@@ -230,7 +241,7 @@ function BlockFrame(props: {
           ))}
         </div>
       ) : null}
-      {isSelected && (block.type === 'columns' || block.type === 'group' || block.type === 'list' || block.type === 'gallery' || block.type === 'buttons') ? (
+      {isSelected && (block.type === 'columns' || block.type === 'group' || block.type === 'list' || block.type === 'gallery' || block.type === 'buttons' || block.type === 'details') ? (
         <button
           type="button"
           className="op-gb-textbtn"
@@ -248,6 +259,7 @@ function childType(type: string) {
   if (type === 'list') return 'bulletListItem';
   if (type === 'gallery') return 'image';
   if (type === 'buttons') return 'button';
+  if (type === 'details') return 'paragraph';
   return 'paragraph';
 }
 
@@ -256,6 +268,7 @@ function childLabel(type: string) {
   if (type === 'list') return 'list item';
   if (type === 'gallery') return 'image';
   if (type === 'buttons') return 'button';
+  if (type === 'details') return 'block';
   return 'block';
 }
 

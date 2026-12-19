@@ -64,6 +64,8 @@ Lists **built-in** themes (from git) and **uploaded** themes (from zip).
 2. Click **Activate** on the theme you want
 3. Uploaded themes can be **Deleted** (built-in themes cannot)
 
+**Customize** previews accent, background, font, and additional CSS in the site iframe before you publish. **Widgets** drags a widget to reorder it or drop it on another area.
+
 See [Themes guide](themes.md) for how to build a theme zip.
 
 ## Plugins (Admin only)
@@ -75,6 +77,10 @@ See [Themes guide](themes.md) for how to build a theme zip.
 Plugins run **on the server**. Only install plugins you trust.
 
 See [Plugins guide](plugins.md).
+
+## Tools
+
+**Tools → Hooks** lists core actions and filters, the active plugins listening on each hook, and sandbox health.
 
 ## Log out
 

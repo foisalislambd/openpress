@@ -31,7 +31,7 @@ export interface BlockDefinition {
   description: string;
   keywords: string[];
   attributes: Record<string, BlockAttribute>;
-  supports: { text?: boolean; align?: boolean; children?: boolean };
+    supports: { text?: boolean; align?: boolean; children?: boolean; styles?: boolean };
   edit: BlockEdit;
   inserter: boolean;
   transforms: string[];
@@ -83,7 +83,7 @@ function textBlock(
     attributes: partial.attributes,
     inserter: partial.inserter ?? true,
     edit: 'text',
-    supports: partial.supports ?? { text: true, align: true },
+    supports: partial.supports ?? { text: true, align: true, styles: true },
     transforms: partial.transforms ?? textTransforms,
   };
 }
@@ -115,7 +115,7 @@ const CORE: BlockDefinition[] = [
     description: 'Create a bulleted or numbered list.',
     keywords: ['bullet', 'ordered', 'numbered'],
     attributes: { ordered: { type: 'boolean', default: false } },
-    supports: { children: true },
+    supports: { children: true, styles: true },
     edit: 'container',
     inserter: true,
     transforms: textTransforms,
@@ -208,7 +208,7 @@ const CORE: BlockDefinition[] = [
     description: 'Display code snippets.',
     keywords: ['source'],
     attributes: { language: { type: 'string', default: '' } },
-    supports: { text: true },
+    supports: { text: true, styles: true },
   }),
   {
     name: 'image',
@@ -222,7 +222,7 @@ const CORE: BlockDefinition[] = [
       alt: { type: 'string', default: '' },
       caption: { type: 'string', default: '' },
     },
-    supports: { align: true },
+    supports: { align: true, styles: true },
     edit: 'media',
     inserter: true,
     transforms: [],
@@ -235,7 +235,7 @@ const CORE: BlockDefinition[] = [
     description: 'Display multiple images in a gallery.',
     keywords: ['images', 'photos'],
     attributes: { columns: { type: 'number', default: 3 } },
-    supports: { children: true },
+    supports: { children: true, styles: true },
     edit: 'container',
     inserter: true,
     transforms: [],
@@ -251,7 +251,7 @@ const CORE: BlockDefinition[] = [
       url: { type: 'string', default: '' },
       dim: { type: 'number', default: 50 },
     },
-    supports: { text: true, align: true, children: true },
+    supports: { text: true, align: true, children: true, styles: true },
     edit: 'media',
     inserter: true,
     transforms: [],
@@ -303,7 +303,7 @@ const CORE: BlockDefinition[] = [
     description: 'Display content in multiple columns.',
     keywords: ['row', 'layout'],
     attributes: {},
-    supports: { children: true },
+    supports: { children: true, styles: true },
     edit: 'container',
     inserter: true,
     transforms: [],
@@ -316,7 +316,7 @@ const CORE: BlockDefinition[] = [
     description: 'A single column.',
     keywords: [],
     attributes: {},
-    supports: { text: true, children: true },
+    supports: { text: true, children: true, styles: true },
     edit: 'container',
     inserter: false,
     transforms: [],
@@ -329,7 +329,7 @@ const CORE: BlockDefinition[] = [
     description: 'Gather blocks in a container.',
     keywords: ['container', 'section'],
     attributes: {},
-    supports: { text: true, align: true, children: true },
+    supports: { text: true, align: true, children: true, styles: true },
     edit: 'container',
     inserter: true,
     transforms: [],
@@ -397,8 +397,21 @@ const CORE: BlockDefinition[] = [
     description: 'Insert a table.',
     keywords: ['rows', 'columns'],
     attributes: { rows: { type: 'string', default: '[["",""],["",""]]' } },
-    supports: {},
+    supports: { styles: true },
     edit: 'table',
+    inserter: true,
+    transforms: [],
+  },
+  {
+    name: 'details',
+    title: 'Details',
+    category: 'text',
+    icon: 'chevron-down',
+    description: 'Hide and show extra content. Use it as an accordion.',
+    keywords: ['accordion', 'toggle', 'summary', 'collapse'],
+    attributes: { summary: { type: 'string', default: 'Details' } },
+    supports: { children: true, styles: true },
+    edit: 'container',
     inserter: true,
     transforms: [],
   },

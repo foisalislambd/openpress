@@ -123,10 +123,18 @@ The copy omits `.github` workflows, so pushing the generated project somewhere d
 ```bash
 node packages/create-openpress/bin/create-openpress.mjs plugin hello-note
 node packages/create-openpress/bin/create-openpress.mjs plugin hello-note ./hello-note --force
+node packages/create-openpress/bin/create-openpress.mjs theme harbor ./harbor
+node packages/create-openpress/bin/create-openpress.mjs theme harbor-child ./harbor-child --parent harbor
+node packages/create-openpress/bin/create-openpress.mjs validate ./harbor
+node packages/create-openpress/bin/create-openpress.mjs pack ./hello-note --out ./hello-note.zip
 node packages/create-openpress/bin/create-openpress.mjs compose 1.0.7 > /tmp/docker-compose.ghcr.yml
 ```
 
-`plugin` writes `plugin.json` and `index.js`. `--force` may replace those two files. It does not apply to a project directory.
+`plugin` writes `plugin.json` and `index.js`. `--force` may replace those files. It does not apply to a project directory.
+
+`theme` writes a `template-v1` theme: `theme.json`, `style.css`, and HTML templates. `--parent <id>` writes a child theme that overrides `templates/layout.html` and inherits the rest from the parent.
+
+`validate` checks `plugin.json` or `theme.json` and the required files. `pack` runs the same checks, then writes a zip an administrator can upload from Plugins or Themes.
 
 `compose` prints a Compose file that pins `ghcr.io/foisalislambd/openpress-api` and `ghcr.io/foisalislambd/openpress-web` to the version you pass. The version must be strict semver. The command does not contact a registry, start containers, or pull images. Those images exist only after the Release workflow publishes them.
 

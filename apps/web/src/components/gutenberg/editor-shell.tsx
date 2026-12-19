@@ -112,9 +112,17 @@ export function EditorShell({
   const history = useRef<CanvasBlock[][]>([]);
   const future = useRef<CanvasBlock[][]>([]);
   const blocksRef = useRef(blocks);
+  const focusCanvas = useRef(false);
   useEffect(() => {
     blocksRef.current = blocks;
   }, [blocks]);
+  useEffect(() => {
+    if (!focusCanvas.current) return;
+    const node = document.querySelector<HTMLTextAreaElement>('.op-gb-write');
+    if (!node) return;
+    node.focus();
+    focusCanvas.current = false;
+  }, [blocks, selected]);
 
   function commit(recipe: (current: CanvasBlock[]) => CanvasBlock[]) {
     setBlocks((current) => {
@@ -303,6 +311,7 @@ export function EditorShell({
                 className="op-gb-placeholder"
                 onClick={(event) => {
                   event.stopPropagation();
+                  focusCanvas.current = true;
                   insert('paragraph', null);
                 }}
               >

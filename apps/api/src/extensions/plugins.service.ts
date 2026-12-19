@@ -113,6 +113,39 @@ export class PluginsService implements OnModuleInit {
     });
   }
 
+  hookReport() {
+    const plugins = [...this.loaded.entries()].map(([id, plugin]) => {
+      const registrations = plugin.handle.registrations
+        .filter((item) => item.kind === 'action' || item.kind === 'filter')
+        .map((item) => ({
+          kind: item.kind,
+          hook: item.event ?? '',
+          priority: item.priority ?? 10,
+        }));
+      return {
+        id,
+        name: plugin.manifest.name,
+        version: plugin.manifest.version,
+        loaded: true,
+        sandbox: true,
+        error: this.errors.get(id) ?? null,
+        registrations,
+      };
+    });
+    const failed = [...this.errors.entries()]
+      .filter(([id]) => !this.loaded.has(id))
+      .map(([id, error]) => ({
+        id,
+        name: id,
+        version: '',
+        loaded: false,
+        sandbox: true,
+        error,
+        registrations: [] as { kind: string; hook: string; priority: number }[],
+      }));
+    return { plugins: [...plugins, ...failed] };
+  }
+
   async stage(file: Express.Multer.File) {
     if (!file?.buffer && !file?.path) throw new BadRequestException('No file uploaded');
     const zip = new AdmZip(file.buffer ?? file.path);

@@ -26,17 +26,17 @@ Audit of the NestJS + Next.js + PostgreSQL monorepo against WordPress core. Stat
 | Content query | Done | `buildContentQuery` is the only SQL builder for lists used by REST, GraphQL, and themes. Type, post type, taxonomy, meta, status, date, search, and order are structured. Meta and tax groups support AND/OR, nested clauses, and category children. Public queries cannot ask for drafts, and the current site is forced after filters. | No `REGEXP` compares. Better: filters change the object, never the SQL string. |
 | Cron | Done | `cron_events` in Postgres: one-shot and recurring, row locks, backoff, duplicate recurring hooks, and a one-year interval cap. An overdue job runs once and skips the missed intervals. Tools → Scheduled Events can run due events. BullMQ remains for imports and image work when Redis is set. | No visual calendar of every hook argument. Better: jobs survive without Redis and a long outage does not replay the backlog. |
 | Menus | Done | `nav_menus` / items / locations, scoped per site. Nested items, cycle checks, safe URLs. The Menus screen drags items to reorder them and nests an item when it is dropped to the right. | No live customizer preview of the drag. Better: a parent cycle cannot be stored. |
-| Widgets | Partial | Sidebar and footer instances. Core search, recent posts, categories, and text widgets render as data, not unsanitized HTML. | No customizer drag-and-drop. Better: core widgets are typed instead of PHP class instances. |
+| Widgets | Done | Sidebar and footer instances. Core search, recent posts, categories, and text widgets render as data, not unsanitized HTML. Appearance → Widgets drags a widget to reorder it or move it to another area. | Better: core widgets are typed instead of PHP class instances. |
 | Rewrite rules | Partial | Registry with anchored patterns, conflict detection against the active permalink structure, and middleware rewrites. Dated permalinks still use the existing resolver. | Not a full `WP_Rewrite` tag map. Better: a rule that matches `/admin` or `/api` is rejected. |
 | Users & profile | Partial | User meta, staff-only `_` keys, user list filters by role, search, and capability. Application passwords, sessions, TOTP, and passkeys already exist. | No front-end membership product. |
-| Hooks | Done | Plugins register capabilities, settings, collections, cron, post types, admin screens, blocks, and rewrite rules from the sandbox. Core fires the actions and filters in `docs/hooks.md`, including auth, mail, head, templates, and REST. `user_has_cap` can deny and cannot grant. | No hook-reference screen in wp-admin. |
-| Block editor | Partial | The canvas inserts the core text and layout blocks, plus pullquote and verse. It has a list view, an inspector for level and alignment, undo and redo, and copy and paste of a block. Patterns and reusable blocks stay. Preview HTML comes from the server document model. | No collaborative editing and no Gutenberg style panel. Embeds render as links, not third-party iframes. |
+| Hooks | Done | Plugins register capabilities, settings, collections, cron, post types, admin screens, blocks, and rewrite rules from the sandbox. Core fires the actions and filters in `docs/hooks.md`, including auth, mail, head, templates, and REST. `user_has_cap` can deny and cannot grant. Tools → Hooks lists those hooks, plugin listeners, and sandbox health. | |
+| Block editor | Partial | The canvas inserts the core text and layout blocks, plus pullquote, verse, columns, table, cover, and details. The inspector has a Styles panel for text color, background, font size, padding, margin, and border radius. Values are allowlisted before they are stored or rendered. It has a list view, undo and redo, and copy and paste of a block. Patterns and reusable blocks stay. Preview HTML comes from the server document model. | No collaborative editing. Embeds render as links, not third-party iframes. |
 | Content modeling | Done | Custom post types, taxonomies, field groups, patterns, pending review, and term meta on categories, tags, and custom terms. | |
 | Permalinks | Done | Structure templates route through Next.js middleware, including year/month/name. | |
 | Media | Done | Derivatives, crop, rotate, srcset, WebP/AVIF, focal point, optional S3. Attachment terms attach existing taxonomy terms to a file. A PDF upload renders page one with Poppler into a PNG thumbnail. | Poppler must be installed (`pdftoppm`). Without it the file is kept and the thumbnail is skipped. |
 | SEO, i18n, comments, import, REST `/wp/v2`, jobs, auth factors | Done | String catalog, gettext rows, and a `.po` compile that writes those rows, a JSON catalog, and a `.mo` file. Comments thread to five levels. `/wp/v2` adds comments and users. GraphQL can list approved comments. Marketplace UI is intentionally out of this repository. | Plural rules cover one-form languages and the English two-form rule, not every CLDR formula. |
 | Multisite | Partial | `sites`, `site_options`, and `site_users`. Network admin lists sites, activates, deactivates, and deletes them, edits network settings, and reviews users. The admin switcher sends `X-OpenPress-Site`. Public pages follow the request host. | No separate database per site and no domain-mapping wizard. Roles are per site; users stay network-wide. |
-| Full Gutenberg UI | Partial | The post editor uses a Gutenberg-style shell: top toolbar, writing canvas, slash and panel inserter, block toolbar, list view, and Block / Document settings. Blocks are registered with `registerBlockType` and still stored as OpenPress BlockNode JSON. | Full site editing, the pattern directory, collaboration, and PHP `parse_blocks` HTML stay out. |
+| Full Gutenberg UI | Partial | The post editor uses a Gutenberg-style shell: top toolbar, writing canvas, slash and panel inserter, block toolbar, list view, Block / Document settings, and a Styles panel. Blocks are registered with `registerBlockType` and still stored as OpenPress BlockNode JSON. | Full site editing, the pattern directory, collaboration, and PHP `parse_blocks` HTML stay out. |
 | PHP plugins / gettext `.po` | Partial | PHP stays out. A `.po` file compiles to gettext rows, JSON, and `.mo`. | Not a full gettext toolchain (no `msgfmt` plural expressions). |
 
 ## Where OpenPress should beat WordPress
@@ -137,6 +137,23 @@ Migration `008_core_parity.sql` adds `gettext_entries`, `reusable_blocks`, and `
 - Selected-block toolbar: drag, move, transform, alignment, duplicate, copy, group, and remove.
 - Core blocks are registered definitions. The server allowlist renders each type from its own module. Storage stays BlockNode JSON, so older posts still open.
 - Editor chrome uses the WordPress Gutenberg icon set (GPL-2.0-or-later), copied from `packages/icons`. The inserter toggle, document tools, list view, and block toolbar follow the current `edit-post` / `editor` header.
+
+### Shipped in the permissioned plugin and theme platform
+
+- Plugins can ship admin JavaScript. An `app` screen is an HTML bundle in an iframe with `sandbox="allow-scripts"` and no `allow-same-origin`. The frame cannot read `op_access` or `op_csrf`. `window.openpress.call` posts to the admin page, which repeats the call to that plugin's REST routes with the session cookie and CSRF header.
+- Blocks can ship an isolated editor the same way. The sandbox `render` function supplies the public HTML. Theme block styles add `is-style-<name>` on the public page.
+- Theme settings, menu locations, widget areas, block patterns, and block styles from the active theme, including a child theme, show up on Customize, Menus, Widgets, and Patterns.
+- Plugins with the `graphql` permission can add types, queries, and mutations. Resolvers run in the sandbox. Mutations require a signed-in session.
+- The sandbox boundary is unchanged: `ctx.db` still throws, `node:fs` stays blocked, and `user_has_cap` can deny but cannot grant.
+
+### Shipped in the editor, customizer, hooks, and CLI pass
+
+- Block inspector Styles panel. Text color, background, font size, padding, margin, and border radius are stored on the BlockNode and rendered only after an allowlist sanitizer. Unsafe CSS is dropped.
+- Details block, with columns, table, and cover already in the registry, wired into the inserter, slash commands, inspector, and public renderer.
+- Appearance → Customize previews accent, background, font, additional CSS, and site title in the iframe before Publish. Additional CSS is sanitized on save.
+- Appearance → Widgets drags widgets to reorder them and to move them across areas.
+- Tools → Hooks lists core actions and filters, plugin listeners, and sandbox health.
+- `create-openpress` scaffolds `template-v1` themes and child themes with `--parent`, and `validate` / `pack` check a manifest and write an upload zip.
 
 ### Next runs
 

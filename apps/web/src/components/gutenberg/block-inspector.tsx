@@ -1,7 +1,16 @@
 'use client';
 
-import { getBlockType } from '@openpress/shared';
+import { BLOCK_STYLE_KEYS, getBlockType, sanitizeBlockStyles } from '@openpress/shared';
 import type { CanvasBlock } from './tree';
+
+const STYLE_FIELDS: { key: (typeof BLOCK_STYLE_KEYS)[number]; label: string; placeholder: string }[] = [
+  { key: 'textColor', label: 'Text color', placeholder: '#1d2327' },
+  { key: 'backgroundColor', label: 'Background color', placeholder: '#f0f0f0' },
+  { key: 'fontSize', label: 'Font size', placeholder: '18px' },
+  { key: 'padding', label: 'Padding', placeholder: '12px' },
+  { key: 'margin', label: 'Margin', placeholder: '8px 0' },
+  { key: 'borderRadius', label: 'Border radius', placeholder: '4px' },
+];
 
 export function BlockInspector({
   block,
@@ -17,6 +26,7 @@ export function BlockInspector({
   }
   const definition = getBlockType(block.type);
   const attributes = Object.entries(definition?.attributes ?? {});
+  const showStyles = definition?.supports.styles !== false;
   return (
     <div className="op-gb-panel">
       <p className="op-gb-label">{definition?.title ?? block.type}</p>
@@ -63,6 +73,33 @@ export function BlockInspector({
               ))}
           </div>
         </div>
+      ) : null}
+      {showStyles ? (
+        <>
+          <p className="op-gb-cat">Styles</p>
+          {STYLE_FIELDS.map((field) => (
+            <label key={field.key} className="op-gb-field">
+              {field.label}
+              <input
+                type="text"
+                aria-label={field.label}
+                placeholder={field.placeholder}
+                value={String(block.props[field.key] ?? '')}
+                onChange={(event) => {
+                  const next = { ...block.props, [field.key]: event.target.value };
+                  const clean = sanitizeBlockStyles(next);
+                  if (!event.target.value.trim()) delete next[field.key];
+                  else if (!clean[field.key]) {
+                    onChange({ props: next });
+                    return;
+                  }
+                  onChange({ props: next });
+                }}
+              />
+            </label>
+          ))}
+          <p className="op-description">Colors accept hex, rgb, hsl, or a basic name. Spacing uses px, em, rem, or %.</p>
+        </>
       ) : null}
       <p className="op-gb-cat">Advanced</p>
       <label className="op-gb-field">

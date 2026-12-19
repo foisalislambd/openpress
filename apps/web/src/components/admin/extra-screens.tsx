@@ -1,7 +1,8 @@
 'use client';
 
 import Link from 'next/link';
-import { DragEvent, FormEvent, useEffect, useState } from 'react';
+import { DragEvent, FormEvent, useEffect, useRef, useState } from 'react';
+import { CUSTOMIZER_PREVIEW } from '@/components/customizer-preview';
 import type { Category, Content, Paginated, SiteSettings, User } from '@openpress/shared';
 import { api, apiFetch } from '@/lib/client-api';
 import { Button, Input, Label, Select, Textarea } from '@/components/ui';
@@ -48,6 +49,7 @@ export function CustomizeScreen() {
   const [settings, setSettings] = useState<SiteSettings | null>(null);
   const [themeSettings, setThemeSettings] = useState<{ key: string; label?: string; default?: string }[]>([]);
   const [saved, setSaved] = useState(false);
+  const preview = useRef<HTMLIFrameElement>(null);
 
   useEffect(() => {
     api<SiteSettings>('/settings')
@@ -62,6 +64,28 @@ export function CustomizeScreen() {
       .catch(() => {});
   }, []);
 
+  useEffect(() => {
+    if (!settings) return;
+    const mods = (settings.themeMods ?? {}) as Record<string, unknown>;
+    const message = {
+      type: CUSTOMIZER_PREVIEW,
+      accent: String(mods.accent ?? ''),
+      background: String(mods.background ?? ''),
+      font: String(mods.font ?? ''),
+      additionalCss: String(settings.additionalCss ?? ''),
+      siteTitle: settings.siteTitle,
+      siteDescription: settings.siteDescription,
+    };
+    const send = () => preview.current?.contentWindow?.postMessage(message, window.location.origin);
+    send();
+    function onReady(event: MessageEvent) {
+      if (event.origin !== window.location.origin) return;
+      if (event.data?.type === 'openpress-customizer-ready') send();
+    }
+    window.addEventListener('message', onReady);
+    return () => window.removeEventListener('message', onReady);
+  }, [settings]);
+
   async function save(event: FormEvent) {
     event.preventDefault();
     if (!settings) return;
@@ -75,6 +99,7 @@ export function CustomizeScreen() {
       }),
     });
     setSaved(true);
+    if (preview.current) preview.current.src = '/';
   }
 
   return (
@@ -122,7 +147,7 @@ export function CustomizeScreen() {
             }
           />
           <Label>Font</Label>
-          <Input
+          <Select
             className="mb-3"
             value={String((settings?.themeMods as { font?: string } | undefined)?.font ?? '')}
             onChange={(e) =>
@@ -132,7 +157,12 @@ export function CustomizeScreen() {
                 themeMods: { ...((settings.themeMods as object) ?? {}), font: e.target.value },
               })
             }
-          />
+          >
+            <option value="">Theme default</option>
+            <option value="sans">Sans</option>
+            <option value="serif">Serif</option>
+            <option value="mono">Mono</option>
+          </Select>
           {themeSettings.map((setting) => (
             <div key={setting.key}>
               <Label>{setting.label || setting.key}</Label>
@@ -156,10 +186,10 @@ export function CustomizeScreen() {
             value={String(settings?.additionalCss ?? '')}
             onChange={(e) => settings && setSettings({ ...settings, additionalCss: e.target.value })}
           />
-          {saved ? <Notice kind="success">Saved. The preview reloads published content.</Notice> : null}
+          {saved ? <Notice kind="success">Saved. The preview reloads published content.</Notice> : <p className="op-description">Changes preview on the right before you publish.</p>}
           <Button type="submit">Publish</Button>
         </form>
-        <iframe title="Site preview" src="/" className="h-[70vh] w-full bg-white" />
+        <iframe ref={preview} title="Site preview" src="/" className="h-[70vh] w-full bg-white" />
       </div>
     </Screen>
   );
@@ -787,6 +817,12 @@ export function ToolsScreen() {
           </tr>
           <tr>
             <td>
+              <Link href="/admin/tools/hooks">Hooks</Link>
+              <p className="op-description">See core actions and filters, plugin listeners, and sandbox status.</p>
+            </td>
+          </tr>
+          <tr>
+            <td>
               <Link href="/admin/tools/export-personal-data">Export Personal Data</Link>
               <p className="op-description">Download every post, page, comment, and file for one email address.</p>
             </td>
@@ -1356,6 +1392,7 @@ export function WidgetsScreen() {
   const [area, setArea] = useState('sidebar');
   const [areaIds, setAreaIds] = useState<string[]>(['sidebar', 'footer']);
   const [pluginWidgets, setPluginWidgets] = useState<{ type: string; title: string }[]>([]);
+  const [dragId, setDragId] = useState<string | null>(null);
 
   useEffect(() => {
     api<{ widgets?: { type: string; name: string }[] }>('/plugins/registry')
@@ -1373,7 +1410,11 @@ export function WidgetsScreen() {
           const stored = (loaded.widgets ?? {}) as WidgetAreas;
           const next: WidgetAreas = { sidebar: [], footer: [] };
           for (const [key, value] of Object.entries(stored)) {
-            if (Array.isArray(value)) next[key] = value;
+            if (!Array.isArray(value)) continue;
+            next[key] = value.map((item, index) => ({
+              ...item,
+              id: item.id || `${key}-${index}-${item.type}`,
+            }));
           }
           setAreas(next);
           if (loaded.activeTheme && loaded.activeTheme !== 'default') {
@@ -1406,10 +1447,35 @@ export function WidgetsScreen() {
     setSaved(true);
   }
 
+  function locate(id: string) {
+    for (const areaId of areaIds) {
+      const index = (areas[areaId] ?? []).findIndex((item) => item.id === id);
+      if (index >= 0) return { areaId, index };
+    }
+    return null;
+  }
+
+  function moveWidget(targetArea: string, targetId: string | null) {
+    if (!dragId) return;
+    const from = locate(dragId);
+    if (!from) return;
+    const next: WidgetAreas = {};
+    for (const areaId of new Set([...areaIds, ...Object.keys(areas)])) {
+      next[areaId] = [...(areas[areaId] ?? [])];
+    }
+    const [moved] = next[from.areaId].splice(from.index, 1);
+    const list = next[targetArea] ?? [];
+    const to = targetId ? list.findIndex((item) => item.id === targetId) : list.length;
+    list.splice(to < 0 ? list.length : to, 0, moved);
+    next[targetArea] = list;
+    setDragId(null);
+    save(next).catch(() => {});
+  }
+
   return (
     <Screen
       title="Widgets"
-      help="Add widgets to a theme area, then save. Titles and text widgets stay in site settings."
+      help="Add widgets to a theme area, then drag the handle to reorder them or move them to another area. Titles and text widgets stay in site settings."
     >
       {saved ? <Notice kind="success">Widgets saved.</Notice> : null}
       <div className="op-split">
@@ -1446,58 +1512,86 @@ export function WidgetsScreen() {
                 <option key={id} value={id}>{id}</option>
               ))}
             </Select>
+            <span className="text-[13px] text-[#646970]">New widgets are added to this area. Drag a widget onto another area to move it.</span>
           </div>
-          {(areas[area] ?? []).length === 0 ? <p>This area has no widgets.</p> : null}
-          <div className="space-y-3">
-            {(areas[area] ?? []).map((widget, index) => (
-              <div key={widget.id} className="op-postbox">
-                <h2 className="flex items-center justify-between px-3 py-2">
-                  {widget.title}
-                  <button
-                    type="button"
-                    className="text-[13px] font-normal text-[#b32d2e]"
-                    onClick={() =>
-                      save({
-                        ...areas,
-                        [area]: (areas[area] ?? []).filter((_, i) => i !== index),
-                      })
-                    }
-                  >
-                    Delete
-                  </button>
-                </h2>
-                <div className="space-y-2 p-3">
-                  <Label>Title</Label>
-                  <Input
-                    value={widget.title}
-                    onChange={(e) => {
-                      const list = (areas[area] ?? []).map((item, i) =>
-                        i === index ? { ...item, title: e.target.value } : item,
-                      );
-                      setAreas({ ...areas, [area]: list });
-                      setSaved(false);
+          {areaIds.map((areaId) => (
+            <div
+              key={areaId}
+              className="mb-4"
+              onDragOver={(event) => event.preventDefault()}
+              onDrop={(event) => {
+                event.preventDefault();
+                moveWidget(areaId, null);
+              }}
+            >
+              <h2 className="mb-2 text-[14px] font-semibold capitalize">{areaId}</h2>
+              {(areas[areaId] ?? []).length === 0 ? <p className="text-[13px] text-[#646970]">This area has no widgets. Drop a widget here.</p> : null}
+              <div className="space-y-3">
+                {(areas[areaId] ?? []).map((widget, index) => (
+                  <div
+                    key={widget.id}
+                    className="op-postbox"
+                    draggable
+                    onDragStart={() => setDragId(widget.id)}
+                    onDragOver={(event) => event.preventDefault()}
+                    onDrop={(event) => {
+                      event.preventDefault();
+                      event.stopPropagation();
+                      moveWidget(areaId, widget.id);
                     }}
-                  />
-                  {widget.type === 'text' ? (
-                    <>
-                      <Label>Content</Label>
-                      <Textarea
-                        rows={3}
-                        value={widget.text ?? ''}
+                  >
+                    <h2 className="flex items-center justify-between px-3 py-2">
+                      <span className="flex items-center gap-2">
+                        <span aria-hidden className="cursor-grab text-[#787c82]">≡</span>
+                        {widget.title}
+                      </span>
+                      <button
+                        type="button"
+                        className="text-[13px] font-normal text-[#b32d2e]"
+                        onClick={() =>
+                          save({
+                            ...areas,
+                            [areaId]: (areas[areaId] ?? []).filter((_, i) => i !== index),
+                          })
+                        }
+                      >
+                        Delete
+                      </button>
+                    </h2>
+                    <div className="space-y-2 p-3">
+                      <Label>Title</Label>
+                      <Input
+                        value={widget.title}
                         onChange={(e) => {
-                          const list = (areas[area] ?? []).map((item, i) =>
-                            i === index ? { ...item, text: e.target.value } : item,
+                          const list = (areas[areaId] ?? []).map((item, i) =>
+                            i === index ? { ...item, title: e.target.value } : item,
                           );
-                          setAreas({ ...areas, [area]: list });
+                          setAreas({ ...areas, [areaId]: list });
                           setSaved(false);
                         }}
                       />
-                    </>
-                  ) : null}
-                </div>
+                      {widget.type === 'text' ? (
+                        <>
+                          <Label>Content</Label>
+                          <Textarea
+                            rows={3}
+                            value={widget.text ?? ''}
+                            onChange={(e) => {
+                              const list = (areas[areaId] ?? []).map((item, i) =>
+                                i === index ? { ...item, text: e.target.value } : item,
+                              );
+                              setAreas({ ...areas, [areaId]: list });
+                              setSaved(false);
+                            }}
+                          />
+                        </>
+                      ) : null}
+                    </div>
+                  </div>
+                ))}
               </div>
-            ))}
-          </div>
+            </div>
+          ))}
           <p className="mt-3">
             <Button type="button" disabled={!settings} onClick={() => save()}>
               Save Widgets

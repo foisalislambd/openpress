@@ -122,17 +122,21 @@ export class WidgetsService {
     const record = value as Record<string, unknown>;
     await this.db.tx(async (sql) => {
       await sql.query('DELETE FROM widget_instances WHERE "siteId" = $1', [currentSiteId()]);
+      const used = new Set<string>();
       for (const [area, raw] of Object.entries(record)) {
         if (!/^[a-z][a-z0-9-]{0,30}$/.test(area) || !Array.isArray(raw)) continue;
         let position = 0;
         for (const item of raw) {
           if (!item || typeof item !== 'object') continue;
-          const row = item as { type?: string; title?: string; text?: string };
+          const row = item as { id?: string; type?: string; title?: string; text?: string };
           const type = String(row.type ?? 'text');
           if (!isCoreWidget(type) && !type.includes('/')) continue;
+          let id = typeof row.id === 'string' && /^[0-9a-f-]{36}$/i.test(row.id) ? row.id : newId();
+          if (used.has(id)) id = newId();
+          used.add(id);
           await sql.query(
             `INSERT INTO widget_instances (id, area, type, position, settings, "siteId") VALUES ($1, $2, $3, $4, $5::jsonb, $6)`,
-            [newId(), area, type, position, JSON.stringify(sanitizeWidgetSettings(type, { title: row.title ?? '', text: row.text ?? '' })), currentSiteId()],
+            [id, area, type, position, JSON.stringify(sanitizeWidgetSettings(type, { title: row.title ?? '', text: row.text ?? '' })), currentSiteId()],
           );
           position += 1;
         }
@@ -199,14 +203,15 @@ function areaOf(value: string) {
   return value;
 }
 
-function project(areas: Record<string, { type: string; settings: Record<string, unknown> }[]>) {
-  const map = (items: { type: string; settings: Record<string, unknown> }[]) =>
+function project(areas: Record<string, { id: string; type: string; settings: Record<string, unknown> }[]>) {
+  const map = (items: { id: string; type: string; settings: Record<string, unknown> }[]) =>
     items.map((item) => ({
+      id: item.id,
       type: item.type,
       title: String(item.settings.title ?? ''),
       text: String(item.settings.text ?? ''),
     }));
-  const projected: Record<string, { type: string; title: string; text: string }[]> = {};
+  const projected: Record<string, { id: string; type: string; title: string; text: string }[]> = {};
   for (const [area, items] of Object.entries(areas)) projected[area] = map(items);
   if (!projected.sidebar) projected.sidebar = [];
   if (!projected.footer) projected.footer = [];

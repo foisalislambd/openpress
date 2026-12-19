@@ -6,6 +6,7 @@
  */
 
 import './render-widgets';
+import { BLOCK_STYLE_KEYS, blockStyleCss, sanitizeBlockStyles } from './block-styles';
 import { renderServerBlock, serverBlockNames } from './render-types';
 
 const MAX_NODES = 2000;
@@ -42,7 +43,7 @@ export function serializeBlocks(blocks: BlockNode[]): string {
 }
 
 function serializeBlock(block: BlockNode, parent?: string): string {
-  const html = renderServerBlock(block, {
+  let html = renderServerBlock(block, {
     parent,
     inline: inlineHtml,
     children: (current) => (current.children ?? []).map((child) => serializeBlock(child, current.type)).join(''),
@@ -50,6 +51,8 @@ function serializeBlock(block: BlockNode, parent?: string): string {
     url: safeUrl,
     align: aligned,
   });
+  const css = blockStyleCss(block.props);
+  if (css) html = `<div class="op-block-style" style="${escapeHtml(css)}">${html}</div>`;
   const anchor = typeof block.props?.anchor === 'string' ? block.props.anchor : '';
   const className = typeof block.props?.className === 'string' ? block.props.className : '';
   const id = /^[A-Za-z][\w:-]{0,60}$/.test(anchor) ? ` id="${escapeHtml(anchor)}"` : '';
@@ -107,12 +110,17 @@ function readProps(value: unknown, errors: string[], path: string) {
     return {};
   }
   const props: Record<string, string | number | boolean> = {};
-  const entries = Object.entries(value as Record<string, unknown>).slice(0, 24);
+  const entries = Object.entries(value as Record<string, unknown>).slice(0, 32);
   for (const [key, raw] of entries) {
     if (!/^[a-zA-Z][a-zA-Z0-9_]{0,40}$/.test(key)) continue;
     if (typeof raw === 'string') props[key] = raw.slice(0, 5000);
     else if (typeof raw === 'boolean') props[key] = raw;
     else if (typeof raw === 'number' && Number.isFinite(raw)) props[key] = raw;
+  }
+  const styles = sanitizeBlockStyles(props);
+  for (const key of BLOCK_STYLE_KEYS) {
+    if (styles[key as keyof typeof styles]) props[key] = styles[key as keyof typeof styles] as string;
+    else delete props[key];
   }
   return props;
 }

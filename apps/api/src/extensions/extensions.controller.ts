@@ -31,6 +31,7 @@ import { PluginsService } from './plugins.service';
 import { WidgetsService } from '../widgets/widgets.service';
 import { InstalledThemesService } from './themes.service';
 import { HooksService } from '../hooks/hooks.service';
+import { CORE_HOOKS } from '../hooks/hook-catalog';
 import { sanitizeFooterHtml, sanitizeHeadHtml } from './head-html';
 import { isolatedAppCsp } from './isolated-app';
 import { ACCESS_COOKIE, readCookie } from '../auth/session-cookie';
@@ -55,6 +56,35 @@ export class PluginsController {
   @RequireCaps('activate_plugins')
   list() {
     return this.plugins.list();
+  }
+
+  @Get('hooks')
+  @UseGuards(JwtAuthGuard, CapabilitiesGuard)
+  @RequireCaps('activate_plugins')
+  hooksView() {
+    const report = this.plugins.hookReport();
+    const listeners = new Map<string, { pluginId: string; kind: string; priority: number }[]>();
+    for (const plugin of report.plugins) {
+      for (const registration of plugin.registrations) {
+        if (!registration.hook) continue;
+        const list = listeners.get(registration.hook) ?? [];
+        list.push({ pluginId: plugin.id, kind: registration.kind, priority: registration.priority });
+        listeners.set(registration.hook, list);
+      }
+    }
+    const catalog = CORE_HOOKS.map((hook) => ({
+      ...hook,
+      listeners: listeners.get(hook.name) ?? [],
+    }));
+    const extra = [...listeners.keys()]
+      .filter((name) => !CORE_HOOKS.some((hook) => hook.name === name))
+      .map((name) => ({
+        name,
+        kind: (listeners.get(name)?.[0]?.kind === 'filter' ? 'filter' : 'action') as 'action' | 'filter',
+        summary: 'Registered by a plugin',
+        listeners: listeners.get(name) ?? [],
+      }));
+    return { hooks: [...catalog, ...extra], plugins: report.plugins };
   }
 
   @Get('registry')

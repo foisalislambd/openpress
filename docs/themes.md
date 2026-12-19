@@ -107,6 +107,9 @@ Scaffold a theme with:
 
 ```bash
 node packages/create-openpress/bin/create-openpress.mjs theme harbor ./harbor
+node packages/create-openpress/bin/create-openpress.mjs theme harbor-child ./harbor-child --parent harbor
+node packages/create-openpress/bin/create-openpress.mjs validate ./harbor
+node packages/create-openpress/bin/create-openpress.mjs pack ./harbor --out ./harbor.zip
 ```
 
 The sample themes in this repo are `examples/themes/harbor` and `examples/themes/harbor-child`.

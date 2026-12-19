@@ -178,6 +178,7 @@ const MENU: MenuEntry[] = [
       { href: '/admin/tools/assistant', label: 'Assistant', roles: STAFF, exact: true },
       { href: '/admin/tools/export', label: 'Export', roles: STAFF, exact: true },
       { href: '/admin/tools/cron', label: 'Scheduled Events', roles: ['ADMIN'], exact: true },
+      { href: '/admin/tools/hooks', label: 'Hooks', roles: ['ADMIN'], exact: true },
       { href: '/admin/sites', label: 'Sites', roles: ['ADMIN'], exact: true },
       { href: '/admin/tools/site-health', label: 'Site Health', roles: ['ADMIN'], exact: true },
       { href: '/admin/tools/export-personal-data', label: 'Export Personal Data', roles: ['ADMIN'], exact: true },

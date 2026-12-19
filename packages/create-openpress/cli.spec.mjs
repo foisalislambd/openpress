@@ -15,12 +15,16 @@ import {
   parseDatabaseUrl,
   parsePnpmVersion,
   patchRootPackageJson,
+  packPackage,
   pluginFiles,
   redactSecrets,
   renderApiEnv,
   renderCompose,
   shouldSkipFile,
+  themeFiles,
+  validatePackage,
 } from './lib/scaffold.mjs';
+import { zipStore } from './lib/zip.mjs';
 
 const here = dirname(fileURLToPath(import.meta.url));
 const repoRoot = join(here, '../..');
@@ -70,6 +74,38 @@ test('scaffolds a plugin and refuses to overwrite it', async () => {
   await assert.rejects(() => main(['plugin', 'hello-note', dir], io), /already exists/);
   await main(['plugin', 'hello-note', dir, '--force'], io);
   assert.match(readFileSync(join(dir, 'plugin.json'), 'utf8'), /hello-note/);
+});
+
+test('scaffolds a template theme, a child theme, and packs a zip', async () => {
+  const files = themeFiles('harbor');
+  assert.match(files['theme.json'], /"engine": "template-v1"/);
+  assert.match(files['templates/layout.html'], /\{\{yield\}\}/);
+  const child = themeFiles('harbor-child', 'harbor');
+  assert.match(child['theme.json'], /"parent": "harbor"/);
+  assert.equal(child['templates/index.html'], undefined);
+  assert.throws(() => themeFiles('child', 'child'), /own id/);
+  const dir = mkdtempSync(join(tmpdir(), 'op-theme-'));
+  const io = captureIo();
+  await main(['theme', 'seaside', dir], io);
+  assert.match(readFileSync(join(dir, 'theme.json'), 'utf8'), /seaside/);
+  const childDir = mkdtempSync(join(tmpdir(), 'op-child-'));
+  await main(['theme', 'seaside-child', childDir, '--parent', 'seaside'], io);
+  assert.match(readFileSync(join(childDir, 'theme.json'), 'utf8'), /"parent": "seaside"/);
+  const valid = validatePackage(dir);
+  assert.deepEqual(valid.errors, []);
+  const packed = packPackage(dir, join(dir, 'seaside.zip'));
+  assert.equal(readFileSync(packed.out).subarray(0, 2).toString(), 'PK');
+  const pluginDir = mkdtempSync(join(tmpdir(), 'op-pack-plugin-'));
+  await main(['plugin', 'hello-pack', pluginDir], io);
+  await main(['validate', pluginDir], io);
+  assert.match(io.text(), /plugin hello-pack is valid/);
+  const zipPath = join(pluginDir, 'hello-pack.zip');
+  await main(['pack', pluginDir, '--out', zipPath], io);
+  assert.equal(readFileSync(zipPath).subarray(0, 2).toString(), 'PK');
+  writeFileSync(join(pluginDir, 'plugin.json'), '{"id":"BAD"}');
+  await assert.rejects(() => main(['validate', pluginDir], captureIo()), /lowercase/);
+  const stored = zipStore([{ name: 'plugin.json', data: '{"id":"ok"}' }]);
+  assert.equal(stored.subarray(0, 2).toString(), 'PK');
 });
 
 test('help and version do not require a directory', async () => {
