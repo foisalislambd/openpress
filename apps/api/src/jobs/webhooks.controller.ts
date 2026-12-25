@@ -1,5 +1,13 @@
 import { Body, Controller, Delete, Get, Param, Post, UseGuards } from '@nestjs/common';
-import { IsArray, IsOptional, IsString, IsUrl, MinLength } from 'class-validator';
+import {
+  ArrayMaxSize,
+  IsArray,
+  IsOptional,
+  IsString,
+  IsUrl,
+  MaxLength,
+  MinLength,
+} from 'class-validator';
 import { JwtAuthGuard } from '../auth/jwt-auth.guard';
 import { CapabilitiesGuard, RequireCaps } from '../auth/capabilities.guard';
 import { WebhooksService } from './webhooks.service';
@@ -7,13 +15,17 @@ import { WebhooksService } from './webhooks.service';
 class WebhookDto {
   @IsString()
   @MinLength(1)
+  @MaxLength(100)
   name!: string;
 
   @IsUrl({ require_tld: false })
+  @MaxLength(2000)
   url!: string;
 
   @IsOptional()
   @IsArray()
+  @ArrayMaxSize(10)
+  @IsString({ each: true })
   events?: string[];
 }
 

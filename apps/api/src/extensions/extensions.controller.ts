@@ -4,6 +4,7 @@ import {
   Body,
   Controller,
   Delete,
+  ForbiddenException,
   Get,
   Header,
   NotFoundException,
@@ -19,8 +20,8 @@ import {
   UseInterceptors,
 } from '@nestjs/common';
 import { JwtService } from '@nestjs/jwt';
-import { createReadStream, existsSync } from 'fs';
-import { normalize, resolve } from 'path';
+import { createReadStream, existsSync, lstatSync } from 'fs';
+import { normalize, resolve, sep } from 'path';
 import { Request, Response } from 'express';
 import { FileInterceptor } from '@nestjs/platform-express';
 import { memoryStorage } from 'multer';
@@ -35,6 +36,12 @@ import { CORE_HOOKS } from '../hooks/hook-catalog';
 import { sanitizeFooterHtml, sanitizeHeadHtml } from './head-html';
 import { isolatedAppCsp } from './isolated-app';
 import { ACCESS_COOKIE, readCookie } from '../auth/session-cookie';
+import { CurrentUser } from '../auth/current-user.decorator';
+import { JwtPayload } from '../auth/jwt.strategy';
+import { CapabilitiesService } from '../auth/capabilities.service';
+import { DbService } from '../db/db.service';
+import { validateSessionToken } from '../auth/session-token';
+import { currentSiteId } from '../sites/site-context';
 
 const zipUpload = FileInterceptor('file', {
   storage: memoryStorage(),
@@ -49,6 +56,8 @@ export class PluginsController {
     private widgets: WidgetsService,
     private hooks: HooksService,
     private jwt: JwtService,
+    private db: DbService,
+    private capabilities: CapabilitiesService,
   ) {}
 
   @Get()
@@ -120,12 +129,25 @@ export class PluginsController {
   @Get('files/:id/*file')
   file(@Param('id') id: string, @Param('file') file: string | string[], @Res() res: Response) {
     const relative = (Array.isArray(file) ? file.join('/') : file).replace(/^\/+/, '');
-    if (!relative || relative.includes('..')) throw new BadRequestException('Invalid asset path');
+    if (
+      !/^[a-z0-9][a-z0-9-_]{0,63}$/.test(id) ||
+      !relative ||
+      relative.includes('..') ||
+      relative.includes('%') ||
+      relative.includes('\\')
+    ) {
+      throw new BadRequestException('Invalid asset path');
+    }
     const registered = this.registry.assetFile(id, relative);
     if (!registered) throw new NotFoundException('Asset not found');
     const root = resolve(process.cwd(), 'plugins', id);
     const target = resolve(root, normalize(relative));
-    if (!target.startsWith(root) || !existsSync(target)) throw new NotFoundException('Asset not found');
+    // Separator-safe containment (a sibling "plugin-evil" dir must not pass
+    // a bare startsWith(root) check) and no symlink following.
+    if (!target.startsWith(root + sep) || !existsSync(target) || lstatSync(target).isSymbolicLink()) {
+      throw new NotFoundException('Asset not found');
+    }
+    res.setHeader('X-Content-Type-Options', 'nosniff');
     if (registered.kind === 'style') res.type('text/css');
     else res.type('application/javascript');
     createReadStream(target).pipe(res);
@@ -177,23 +199,45 @@ export class PluginsController {
     @Body() body: unknown,
     @Req() req: Request,
   ) {
-    const routePath = `/${(Array.isArray(path) ? path.join('/') : path).replace(/^\/+/, '')}`;
+    const rawPath = Array.isArray(path) ? path.join('/') : path;
+    if (rawPath.includes('%') || rawPath.includes('\\') || rawPath.split('/').includes('..')) {
+      throw new BadRequestException('Invalid plugin route path');
+    }
+    const routePath = `/${rawPath.replace(/^\/+/, '')}`;
     const route = this.registry.matchRoute(id, req.method, routePath);
     if (!route) throw new NotFoundException('Plugin route not found');
-    if (route.auth && !(await this.sessionUser(req))) throw new UnauthorizedException('Sign in required');
-    return route.handler({ query, body });
+    const session = await this.sessionUser(req);
+    if ((route.auth || route.capability) && !session) {
+      throw new UnauthorizedException('Sign in required');
+    }
+    // Handlers get the authenticated identity (never the token/session) so
+    // they can do per-user authorization; capability routes are enforced
+    // here in the parent, not left to plugin code.
+    const user = session
+      ? {
+          id: session.sub,
+          email: session.email,
+          role: session.role,
+          capabilities: await this.capabilities.list(session.sub).catch(() => [] as string[]),
+        }
+      : null;
+    if (route.capability && !(user?.capabilities ?? []).includes(route.capability)) {
+      throw new ForbiddenException(`Missing capability: ${route.capability}`);
+    }
+    return route.handler({ query, body, user });
   }
 
+  /**
+   * Strict access-token check via the shared auth helper: MFA tickets,
+   * OAuth state tokens, refresh tokens, tokens without sub/sid, and revoked
+   * sessions never count as signed in.
+   */
   private async sessionUser(req: Request) {
     const header = req.header('authorization') ?? '';
     const bearer = header.startsWith('Bearer ') ? header.slice(7) : '';
     const token = bearer || readCookie(req, ACCESS_COOKIE);
     if (!token) return null;
-    try {
-      return await this.jwt.verifyAsync(token);
-    } catch {
-      return null;
-    }
+    return validateSessionToken({ jwt: this.jwt, db: this.db }, token);
   }
 
   @Get(':id/collections/:name')
@@ -232,7 +276,9 @@ export class PluginsController {
   async settings(@Param('id') id: string, @Param('slug') slug: string) {
     const page = this.registry.page(id, slug);
     if (!page) throw new NotFoundException('Plugin page not found');
-    return { page, values: await this.plugins.getSettings(id) };
+    // The bundle entry path is server-side only (see AdminPage.entry).
+    const { entry: _entry, ...publicPage } = page;
+    return { page: publicPage, values: await this.plugins.getSettings(id) };
   }
 
   @Patch(':id/settings/:slug')
@@ -257,23 +303,23 @@ export class PluginsController {
   @UseGuards(JwtAuthGuard, CapabilitiesGuard)
   @RequireCaps('activate_plugins')
   @UseInterceptors(zipUpload)
-  stage(@UploadedFile() file: Express.Multer.File) {
-    return this.plugins.stage(file);
+  stage(@UploadedFile() file: Express.Multer.File, @CurrentUser() user: JwtPayload) {
+    return this.plugins.stage(file, { userId: user.sub, siteId: currentSiteId() });
   }
 
   @Post('stage/:token/commit')
   @UseGuards(JwtAuthGuard, CapabilitiesGuard)
   @RequireCaps('activate_plugins')
-  commit(@Param('token') token: string) {
-    return this.plugins.commit(token);
+  commit(@Param('token') token: string, @CurrentUser() user: JwtPayload) {
+    return this.plugins.commit(token, { userId: user.sub, siteId: currentSiteId() });
   }
 
   @Post('upload')
   @UseGuards(JwtAuthGuard, CapabilitiesGuard)
   @RequireCaps('activate_plugins')
   @UseInterceptors(zipUpload)
-  upload(@UploadedFile() file: Express.Multer.File) {
-    return this.plugins.stage(file);
+  upload(@UploadedFile() file: Express.Multer.File, @CurrentUser() user: JwtPayload) {
+    return this.plugins.stage(file, { userId: user.sub, siteId: currentSiteId() });
   }
 
   @Post(':id/rollback')
@@ -330,12 +376,35 @@ export class InstalledThemesController {
     return this.themes.bundle(id);
   }
 
+  @Post('stage')
+  @UseGuards(JwtAuthGuard, CapabilitiesGuard)
+  @RequireCaps('activate_plugins')
+  @UseInterceptors(zipUpload)
+  stage(@UploadedFile() file: Express.Multer.File, @CurrentUser() user: JwtPayload) {
+    return this.themes.stage(file, { userId: user.sub, siteId: currentSiteId() });
+  }
+
+  @Post('stage/:token/commit')
+  @UseGuards(JwtAuthGuard, CapabilitiesGuard)
+  @RequireCaps('activate_plugins')
+  commitStage(@Param('token') token: string, @CurrentUser() user: JwtPayload) {
+    return this.themes.commit(token, { userId: user.sub, siteId: currentSiteId() });
+  }
+
+  @Delete('stage/:token')
+  @UseGuards(JwtAuthGuard, CapabilitiesGuard)
+  @RequireCaps('activate_plugins')
+  discardStage(@Param('token') token: string, @CurrentUser() user: JwtPayload) {
+    return this.themes.discard(token, { userId: user.sub, siteId: currentSiteId() });
+  }
+
+  // Legacy direct install (no review pause); new clients use stage/commit.
   @Post('upload')
   @UseGuards(JwtAuthGuard, CapabilitiesGuard)
   @RequireCaps('activate_plugins')
   @UseInterceptors(zipUpload)
-  upload(@UploadedFile() file: Express.Multer.File) {
-    return this.themes.install(file);
+  upload(@UploadedFile() file: Express.Multer.File, @CurrentUser() user: JwtPayload) {
+    return this.themes.install(file, { userId: user.sub, siteId: currentSiteId() });
   }
 
   @Delete('installed/:id')

@@ -4,6 +4,9 @@ import Link from 'next/link';
 import { FormEvent, useEffect, useState, useSyncExternalStore } from 'react';
 import type { Comment, Content, Paginated, SiteSettings, User } from '@openpress/shared';
 import { api } from '@/lib/client-api';
+import { listItems } from '@/lib/paginated';
+import { fetchPendingCommentCount } from '@/components/admin/admin-bar';
+import { Notice } from '@/components/admin/screen';
 
 type WidgetKey = 'glance' | 'activity' | 'draft';
 
@@ -18,7 +21,8 @@ export default function DashboardPage() {
   const [pages, setPages] = useState<Paginated<Content> | null>(null);
   const [published, setPublished] = useState<Content[]>([]);
   const [comments, setComments] = useState<Comment[]>([]);
-  const [pending, setPending] = useState(0);
+  const [pending, setPending] = useState<number | null>(null);
+  const [loadError, setLoadError] = useState('');
   const [theme, setTheme] = useState('default');
   const [user, setUser] = useState<User | null>(null);
   const [screenOpen, setScreenOpen] = useState(false);
@@ -33,41 +37,63 @@ export default function DashboardPage() {
   const [pluginWidgets, setPluginWidgets] = useState<{ pluginId: string; id: string; title: string; html: string }[]>([]);
 
   useEffect(() => {
+    const report = (context: string) => (err: unknown) => {
+      console.error(context, err);
+      setLoadError((current) => current || (err instanceof Error ? err.message : context));
+    };
     api<{ dashboard?: { pluginId: string; id: string; title: string }[] }>('/plugins/registry')
       .then(async (registry) => {
         const widgets = await Promise.all(
           (registry.dashboard ?? []).map(async (widget) => {
-            const body = await api<{ html: string }>(`/plugins/${widget.pluginId}/dashboard/${widget.id}`).catch(() => ({ html: '' }));
+            const body = await api<{ html: string }>(
+              `/plugins/${encodeURIComponent(widget.pluginId)}/dashboard/${encodeURIComponent(widget.id)}`,
+            ).catch((err) => {
+              console.error(`Could not load dashboard widget ${widget.id}`, err);
+              return { html: '' };
+            });
             return { ...widget, html: body.html };
           }),
         );
         setPluginWidgets(widgets);
       })
-      .catch(() => setPluginWidgets([]));
+      .catch((err) => {
+        console.error('Could not load the plugin registry', err);
+        setPluginWidgets([]);
+      });
     api<User>('/auth/me')
       .then((me) => {
         setUser(me);
         if (me.role !== 'ADMIN' && me.role !== 'EDITOR') return;
-        api<Paginated<Content>>('/content?type=PAGE&perPage=1').then(setPages).catch(() => {});
-        api<Comment[]>('/comments')
-          .then((rows) =>
+        api<Paginated<Content>>('/content?type=PAGE&perPage=1')
+          .then(setPages)
+          .catch(report('Could not load the page count'));
+        // Recent comments only; accepts the paginated shape or a bare array.
+        api<unknown>('/comments?page=1&perPage=20')
+          .then((data) =>
             setComments(
-              rows.filter((row) => row.status === 'APPROVED' || row.status === 'PENDING').slice(0, 5),
+              listItems<Comment>(data)
+                .filter((row) => row.status === 'APPROVED' || row.status === 'PENDING')
+                .slice(0, 5),
             ),
           )
-          .catch(() => {});
-        api<Comment[]>('/comments?status=PENDING')
-          .then((rows) => setPending(rows.length))
-          .catch(() => {});
+          .catch(report('Could not load recent comments'));
+        fetchPendingCommentCount()
+          .then(setPending)
+          .catch((err) => {
+            console.error('Could not load the pending comment count', err);
+            setPending(null);
+          });
       })
-      .catch(() => {});
-    api<Paginated<Content>>('/content?type=POST&perPage=1').then(setPosts).catch(() => {});
+      .catch(report('Could not load your account'));
+    api<Paginated<Content>>('/content?type=POST&perPage=1')
+      .then(setPosts)
+      .catch(report('Could not load the post count'));
     api<Paginated<Content>>('/content?type=POST&status=PUBLISHED&perPage=5')
       .then((data) => setPublished(data.items))
-      .catch(() => {});
+      .catch(report('Could not load recently published posts'));
     api<SiteSettings>('/settings')
       .then((settings) => setTheme(settings.activeTheme || 'default'))
-      .catch(() => {});
+      .catch(report('Could not load site settings'));
   }, []);
 
   function toggleWidget(key: WidgetKey) {
@@ -133,6 +159,8 @@ export default function DashboardPage() {
           Screen Options
         </button>
       </div>
+
+      {loadError ? <Notice kind="error">{loadError}</Notice> : null}
 
       {screenOpen ? (
         <div className="mb-4 border border-[#c3c4c7] bg-white px-4 py-3 text-[13px]">
@@ -208,7 +236,7 @@ export default function DashboardPage() {
                     <Link className="text-[#3858e9] hover:text-[#183ad6]" href="/admin/comments">
                       <span className="dashicons dashicons-admin-comments" />
                       Moderate comments
-                      {pending > 0 ? ` (${pending})` : ''}
+                      {pending !== null && pending > 0 ? ` (${pending})` : ''}
                     </Link>
                   </li>
                 ) : null}
@@ -278,7 +306,7 @@ export default function DashboardPage() {
                 {isStaff ? (
                   <li>
                     <Link className="text-[#3858e9] hover:text-[#183ad6]" href="/admin/comments">
-                      {pending} in moderation
+                      {pending ?? '—'} in moderation
                     </Link>
                   </li>
                 ) : null}
@@ -297,7 +325,7 @@ export default function DashboardPage() {
               <ul className="mb-4 space-y-2 text-[13px]">
                 {published.map((post) => (
                   <li key={post.id} className="flex flex-wrap items-baseline justify-between gap-2">
-                    <Link className="text-[#3858e9] hover:text-[#183ad6]" href={`/admin/posts/${post.id}`}>
+                    <Link className="text-[#3858e9] hover:text-[#183ad6]" href={`/admin/posts/${encodeURIComponent(post.id)}`}>
                       {post.title}
                     </Link>
                     <time className="text-[#50575e]" dateTime={post.publishedAt ?? post.updatedAt}>
@@ -362,7 +390,7 @@ export default function DashboardPage() {
               {savedId ? (
                 <p>
                   Draft saved.{' '}
-                  <Link className="text-[#3858e9] hover:text-[#183ad6]" href={`/admin/posts/${savedId}`}>
+                  <Link className="text-[#3858e9] hover:text-[#183ad6]" href={`/admin/posts/${encodeURIComponent(savedId)}`}>
                     Edit
                   </Link>
                 </p>

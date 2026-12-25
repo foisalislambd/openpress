@@ -1,18 +1,24 @@
 import { Body, Controller, Delete, Get, Param, Patch, Post, Query, UseGuards } from '@nestjs/common';
-import { IsArray, IsBoolean, IsObject, IsOptional, IsString, MinLength } from 'class-validator';
+import { IsArray, IsBoolean, IsObject, IsOptional, IsString, MaxLength, MinLength } from 'class-validator';
 import { JwtAuthGuard } from '../auth/jwt-auth.guard';
 import { CapabilitiesGuard, RequireAnyCap, RequireCaps } from '../auth/capabilities.guard';
 import { ModelingService } from './modeling.service';
+import { CapabilitiesService } from '../auth/capabilities.service';
+import { CurrentUser } from '../auth/current-user.decorator';
+import { JwtPayload } from '../auth/jwt.strategy';
+import { ForbiddenException } from '@nestjs/common';
 import { SettingsService } from '../settings/settings.service';
 import { InstalledThemesService } from '../extensions/themes.service';
 
 class PostTypeDto {
   @IsString()
   @MinLength(1)
+  @MaxLength(200)
   slug!: string;
 
   @IsString()
   @MinLength(1)
+  @MaxLength(200)
   label!: string;
 
   @IsOptional()
@@ -42,9 +48,11 @@ class PostTypeDto {
 
 class TaxonomyDto {
   @IsString()
+  @MaxLength(200)
   slug!: string;
 
   @IsString()
+  @MaxLength(200)
   label!: string;
 
   @IsOptional()
@@ -66,10 +74,12 @@ class TaxonomyDto {
 
 class TermDto {
   @IsString()
+  @MaxLength(200)
   name!: string;
 
   @IsOptional()
   @IsString()
+  @MaxLength(200)
   slug?: string;
 
   @IsOptional()
@@ -83,6 +93,7 @@ class TermDto {
 
 class FieldGroupDto {
   @IsString()
+  @MaxLength(200)
   title!: string;
 
   @IsOptional()
@@ -99,6 +110,7 @@ class FieldDto {
   key!: string;
 
   @IsString()
+  @MaxLength(200)
   label!: string;
 
   @IsString()
@@ -112,6 +124,7 @@ class FieldDto {
 class PatternDto {
   @IsOptional()
   @IsString()
+  @MaxLength(200)
   title?: string;
 
   @IsOptional()
@@ -131,7 +144,15 @@ export class ModelingController {
     private modeling: ModelingService,
     private settings: SettingsService,
     private themes: InstalledThemesService,
+    private caps: CapabilitiesService,
   ) {}
+
+  /** Synced patterns render into public pages: admins only. Unsynced stay editor-level. */
+  private async assertPatternWrite(user: JwtPayload, synced: boolean) {
+    if (synced && !(await this.caps.allows(user.sub, 'manage_options'))) {
+      throw new ForbiddenException('Only admins can change synced patterns');
+    }
+  }
 
   @Get('post-types')
   postTypes() {
@@ -234,17 +255,22 @@ export class ModelingController {
   }
 
   @Post('patterns')
-  createPattern(@Body() dto: PatternDto) {
+  async createPattern(@Body() dto: PatternDto, @CurrentUser() user: JwtPayload) {
+    await this.assertPatternWrite(user, Boolean(dto.synced));
     return this.modeling.createPattern({ title: dto.title ?? '', content: dto.content, synced: dto.synced });
   }
 
   @Patch('patterns/:id')
-  updatePattern(@Param('id') id: string, @Body() dto: PatternDto) {
+  async updatePattern(@Param('id') id: string, @Body() dto: PatternDto, @CurrentUser() user: JwtPayload) {
+    const existing = await this.modeling.getPattern(id);
+    await this.assertPatternWrite(user, Boolean(dto.synced ?? existing?.synced));
     return this.modeling.updatePattern(id, dto);
   }
 
   @Delete('patterns/:id')
-  deletePattern(@Param('id') id: string) {
+  async deletePattern(@Param('id') id: string, @CurrentUser() user: JwtPayload) {
+    const existing = await this.modeling.getPattern(id);
+    await this.assertPatternWrite(user, Boolean(existing?.synced));
     return this.modeling.deletePattern(id);
   }
 }

@@ -77,8 +77,14 @@ export default function CronPage() {
                   type="button"
                   className="is-delete"
                   onClick={async () => {
-                    await api(`/cron/${item.id}`, { method: 'DELETE' });
-                    load();
+                    if (!confirm(`Delete the ${item.hook} scheduled event?`)) return;
+                    setError('');
+                    try {
+                      await api(`/cron/${encodeURIComponent(item.id)}`, { method: 'DELETE' });
+                      load();
+                    } catch (err) {
+                      setError(err instanceof Error ? err.message : 'Could not delete the event');
+                    }
                   }}
                 >
                   Delete
@@ -90,8 +96,8 @@ export default function CronPage() {
       </table>
       <form onSubmit={schedule} className="op-postbox mt-4 space-y-2 p-3">
         <h2>Add event</h2>
-        <Input placeholder="hook.name" value={hook} onChange={(e) => setHook(e.target.value)} />
-        <Input placeholder="Interval seconds, blank for once" value={intervalSeconds} onChange={(e) => setIntervalSeconds(e.target.value)} />
+        <Input aria-label="Hook name" placeholder="hook.name" value={hook} onChange={(e) => setHook(e.target.value)} />
+        <Input aria-label="Interval in seconds, blank for once" placeholder="Interval seconds, blank for once" value={intervalSeconds} onChange={(e) => setIntervalSeconds(e.target.value)} />
         <Button type="submit">Schedule</Button>
       </form>
     </Screen>

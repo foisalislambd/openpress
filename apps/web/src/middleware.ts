@@ -1,63 +1,98 @@
 import { NextResponse } from 'next/server';
 import type { NextRequest } from 'next/server';
 
+// Public-path lookups (redirects / permalinks / rewrite rules) must never
+// gate page rendering on a slow API: each lookup gets a short timeout and
+// the middleware fails open. Static assets and API-rewritten paths are
+// excluded in the matcher below so they pay no lookup at all.
+const LOOKUP_TIMEOUT_MS = 400;
+
+async function lookup<T>(url: string): Promise<T | null> {
+  try {
+    const response = await fetch(url, {
+      cache: 'no-store',
+      signal: AbortSignal.timeout(LOOKUP_TIMEOUT_MS),
+    });
+    if (!response.ok) return null;
+    return (await response.json()) as T;
+  } catch (err) {
+    // Timeout or API down: render the public site without the lookup.
+    console.error(`Middleware lookup failed for ${url}:`, err);
+    return null;
+  }
+}
+
 export async function middleware(request: NextRequest) {
   const { pathname } = request.nextUrl;
   if (pathname.startsWith('/admin') || pathname.startsWith('/api') || pathname.startsWith('/_next')) {
     return NextResponse.next();
   }
   const api = process.env.NEXT_PUBLIC_API_URL || 'http://localhost:4000';
-  try {
-    const response = await fetch(`${api}/api/redirects/lookup?path=${encodeURIComponent(pathname)}`, {
-      cache: 'no-store',
-    });
-    if (response.ok) {
-      const data = (await response.json()) as { to?: string | null; statusCode?: number };
-      const redirect = safeInternalPath(data.to, request);
-      if (redirect) return NextResponse.redirect(redirect, data.statusCode || 301);
+  const encodedPath = encodeURIComponent(pathname);
+
+  // Redirects and permalink resolution are independent; run them together.
+  const [redirectData, resolved] = await Promise.all([
+    lookup<{ to?: string | null; statusCode?: number }>(
+      `${api}/api/redirects/lookup?path=${encodedPath}`,
+    ),
+    lookup<{ action?: string; slug?: string; to?: string; statusCode?: number }>(
+      `${api}/api/permalinks/resolve?path=${encodedPath}`,
+    ),
+  ]);
+
+  const redirect = safeInternalPath(redirectData?.to, request);
+  if (redirect) return NextResponse.redirect(redirect, redirectData?.statusCode || 301);
+
+  if (resolved?.action === 'redirect' && resolved.to) {
+    const target = safeInternalPath(resolved.to, request);
+    if (target) return NextResponse.redirect(target, resolved.statusCode || 301);
+  }
+  if (resolved?.action === 'rewrite' && resolved.slug) {
+    const slugPath = safeInternalPath(`/${resolved.slug}`, request);
+    if (slugPath) {
+      const url = request.nextUrl.clone();
+      url.pathname = slugPath.pathname;
+      return NextResponse.rewrite(url);
     }
-    const permalinks = await fetch(`${api}/api/permalinks/resolve?path=${encodeURIComponent(pathname)}`, {
-      cache: 'no-store',
-    });
-    if (permalinks.ok) {
-      const resolved = (await permalinks.json()) as {
-        action?: string;
-        slug?: string;
-        to?: string;
-        statusCode?: number;
-      };
-      if (resolved.action === 'redirect' && resolved.to) {
-        const target = safeInternalPath(resolved.to, request);
-        if (target) return NextResponse.redirect(target, resolved.statusCode || 301);
-      }
-      if (resolved.action === 'rewrite' && resolved.slug) {
+  }
+  if (resolved) {
+    const matched = await lookup<{ rewriteTo?: string | null }>(
+      `${api}/api/rewrite/match?path=${encodedPath}`,
+    );
+    if (matched?.rewriteTo && matched.rewriteTo !== pathname) {
+      const target = safeInternalPath(matched.rewriteTo, request);
+      if (target) {
         const url = request.nextUrl.clone();
-        url.pathname = `/${resolved.slug}`;
+        url.pathname = target.pathname;
+        url.search = target.search;
         return NextResponse.rewrite(url);
       }
-      const rules = await fetch(`${api}/api/rewrite/match?path=${encodeURIComponent(pathname)}`, {
-        cache: 'no-store',
-      });
-      if (rules.ok) {
-        const matched = (await rules.json()) as { rewriteTo?: string | null };
-        if (matched.rewriteTo && matched.rewriteTo !== pathname && safeInternalPath(matched.rewriteTo, request)) {
-          const url = request.nextUrl.clone();
-          url.pathname = matched.rewriteTo;
-          return NextResponse.rewrite(url);
-        }
-      }
     }
-  } catch {
-    // The public site still renders when the lookup is unavailable.
   }
   return NextResponse.next();
 }
 
 function safeInternalPath(value: string | null | undefined, request: NextRequest) {
-  if (!value || !value.startsWith('/') || value.startsWith('//') || value.includes('\\') || value.includes('..')) return null;
-  return new URL(value, request.url);
+  if (!value || !value.startsWith('/') || value.startsWith('//') || value.includes('\\')) return null;
+  // Reject dot segments in any encoding (`..`, `%2e%2e`, `.%2e`, ...).
+  for (const segment of value.split(/[/?#]/)) {
+    let decoded: string;
+    try {
+      decoded = decodeURIComponent(segment);
+    } catch {
+      return null;
+    }
+    if (decoded === '.' || decoded === '..' || decoded.includes('\\')) return null;
+  }
+  const url = new URL(value, request.url);
+  if (url.origin !== request.nextUrl.origin) return null;
+  return url;
 }
 
 export const config = {
-  matcher: ['/((?!_next/static|_next/image|favicon.ico).*)'],
+  matcher: [
+    // Skip Next internals, API-rewritten paths (uploads/feed/sitemap/robots),
+    // and anything that looks like a static file (has an extension).
+    '/((?!_next/|api/|admin/|uploads/|feed$|sitemap\.xml$|robots\.txt$|favicon\.ico$|.*\.[a-zA-Z0-9]{1,10}$).*)',
+  ],
 };

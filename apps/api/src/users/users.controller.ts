@@ -10,7 +10,7 @@ import {
   Query,
   UseGuards,
 } from '@nestjs/common';
-import { Allow, IsArray, IsOptional, IsString, MaxLength, MinLength } from 'class-validator';
+import { Allow, ArrayMaxSize, IsArray, IsString, MaxLength, MinLength } from 'class-validator';
 import { JwtAuthGuard } from '../auth/jwt-auth.guard';
 import { CapabilitiesGuard, RequireAnyCap, RequireCaps } from '../auth/capabilities.guard';
 import { CurrentUser } from '../auth/current-user.decorator';
@@ -31,11 +31,15 @@ class MetaDto {
 
 class AccessDto {
   @IsArray()
+  @ArrayMaxSize(100)
   @IsString({ each: true })
+  @MaxLength(64, { each: true })
   grants!: string[];
 
   @IsArray()
+  @ArrayMaxSize(100)
   @IsString({ each: true })
+  @MaxLength(64, { each: true })
   denies!: string[];
 }
 
@@ -53,8 +57,16 @@ export class UsersController {
     @Query('role') role?: string,
     @Query('search') search?: string,
     @Query('capability') capability?: string,
+    @Query('page') page?: string,
+    @Query('perPage') perPage?: string,
   ) {
-    return this.users.findAll({ role, search, capability });
+    return this.users.findAll({
+      role,
+      search,
+      capability,
+      page: page === undefined ? undefined : Number(page),
+      perPage: perPage === undefined ? undefined : Number(perPage),
+    });
   }
 
   @Get(':id/meta')
@@ -77,14 +89,14 @@ export class UsersController {
 
   @Put(':id/access')
   @RequireCaps('edit_users')
-  access(@Param('id') id: string, @Body() dto: AccessDto) {
-    return this.caps.setUserAccess(id, dto.grants ?? [], dto.denies ?? []);
+  access(@Param('id') id: string, @Body() dto: AccessDto, @CurrentUser() user: JwtPayload) {
+    return this.caps.setUserAccess(user.sub, id, dto.grants ?? [], dto.denies ?? []);
   }
 
   @Get(':id')
   @RequireCaps('list_users')
-  findOne(@Param('id') id: string) {
-    return this.users.findOne(id);
+  findOne(@Param('id') id: string, @CurrentUser() user: JwtPayload) {
+    return this.users.findOne(id, user.sub);
   }
 
   @Post()

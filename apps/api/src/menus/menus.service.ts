@@ -3,8 +3,8 @@ import { Db, DbService } from '../db/db.service';
 import { isUndefinedTable } from '../db/errors';
 import { newId } from '../db/ids';
 import { FlatMenuItem, menuParentError, nestMenuItems, safeMenuUrl } from './menu-tree';
-import slugify from 'slugify';
 import { currentSiteId } from '../sites/site-context';
+import { findUniqueSlug, slugBase } from '../db/slug';
 
 @Injectable()
 export class MenusService {
@@ -16,8 +16,13 @@ export class MenusService {
       [currentSiteId()],
     );
     const items = await this.db.query<FlatMenuItem & { menuId: string }>(
-      `SELECT id, "menuId", "parentId", position, title, url, type, "objectId", target
-       FROM nav_menu_items ORDER BY position ASC, title ASC`,
+      `SELECT i.id, i."menuId", i."parentId", i.position, i.title, i.url, i.type, i."objectId", i.target
+       FROM nav_menu_items i
+       JOIN nav_menus m ON m.id = i."menuId"
+       WHERE m."siteId" = $1
+       ORDER BY i.position ASC, i.title ASC
+       LIMIT 2000`,
+      [currentSiteId()],
     );
     const locations = await this.locations();
     return {
@@ -56,7 +61,7 @@ export class MenusService {
   }
 
   async addItem(menuId: string, input: { title: string; url: string; parentId?: string | null; type?: string; objectId?: string | null }) {
-    const menu = await this.db.one('SELECT id FROM nav_menus WHERE id = $1', [menuId]);
+    const menu = await this.db.one('SELECT id FROM nav_menus WHERE id = $1 AND "siteId" = $2', [menuId, currentSiteId()]);
     if (!menu) throw new NotFoundException('Menu not found');
     const url = safeMenuUrl(input.url);
     if (!url) throw new BadRequestException('Menu URLs must be a site path or an http(s) link');
@@ -90,7 +95,11 @@ export class MenusService {
     if (!menu) throw new NotFoundException('Menu not found');
     const rows = await this.db.query<{ id: string }>('SELECT id FROM nav_menu_items WHERE "menuId" = $1', [menuId]);
     const known = new Set(rows.map((row) => row.id));
-    if (order.length !== known.size || order.some((item) => !known.has(item.id))) {
+    if (
+      order.length !== known.size ||
+      new Set(order.map((item) => item.id)).size !== order.length ||
+      order.some((item) => !known.has(item.id))
+    ) {
       throw new BadRequestException('Menu order must list every item once');
     }
     const next = order.map((item) => ({ id: item.id, parentId: item.parentId || null }));
@@ -112,8 +121,10 @@ export class MenusService {
 
   async updateItem(id: string, input: { title?: string; url?: string; parentId?: string | null; position?: number }) {
     const current = await this.db.one<FlatMenuItem & { menuId: string }>(
-      'SELECT id, "menuId", "parentId", position, title, url, type, "objectId", target FROM nav_menu_items WHERE id = $1',
-      [id],
+      `SELECT i.id, i."menuId", i."parentId", i.position, i.title, i.url, i.type, i."objectId", i.target
+       FROM nav_menu_items i JOIN nav_menus m ON m.id = i."menuId"
+       WHERE i.id = $1 AND m."siteId" = $2`,
+      [id, currentSiteId()],
     );
     if (!current) throw new NotFoundException('Menu item not found');
     const parentId = input.parentId === undefined ? current.parentId : input.parentId || null;
@@ -136,7 +147,11 @@ export class MenusService {
   }
 
   async removeItem(id: string) {
-    const removed = await this.db.one('DELETE FROM nav_menu_items WHERE id = $1 RETURNING id', [id]);
+    const removed = await this.db.one(
+      `DELETE FROM nav_menu_items WHERE id = $1
+         AND "menuId" IN (SELECT id FROM nav_menus WHERE "siteId" = $2) RETURNING id`,
+      [id, currentSiteId()],
+    );
     if (!removed) throw new NotFoundException('Menu item not found');
     await this.syncSettings();
     return removed;
@@ -147,7 +162,10 @@ export class MenusService {
       if (!/^[a-z][a-z0-9-]{0,40}$/.test(location) || raw === undefined) continue;
       const menuId = raw || null;
       if (menuId) {
-        const menu = await this.db.one('SELECT id FROM nav_menus WHERE id = $1', [menuId]);
+        const menu = await this.db.one('SELECT id FROM nav_menus WHERE id = $1 AND "siteId" = $2', [
+          menuId,
+          currentSiteId(),
+        ]);
         if (!menu) throw new BadRequestException('Menu was not found');
       }
       await this.db.query(
@@ -175,7 +193,7 @@ export class MenusService {
         const name = String((menu as { name?: string }).name ?? '').trim().slice(0, 80);
         if (!name) continue;
         const id = newId();
-        const slug = slugify(name, { lower: true, strict: true }) || 'menu';
+        const slug = slugBase(name, 'menu');
         let unique = slug;
         let n = 1;
         while (slugs.has(unique)) {
@@ -239,15 +257,9 @@ export class MenusService {
   }
 
   private async uniqueSlug(name: string) {
-    const base = slugify(name, { lower: true, strict: true }) || 'menu';
-    let slug = base;
-    let n = 1;
-    for (;;) {
-      const clash = await this.db.one('SELECT id FROM nav_menus WHERE slug = $1 AND "siteId" = $2', [slug, currentSiteId()]);
-      if (!clash) return slug;
-      n += 1;
-      slug = `${base}-${n}`;
-    }
+    return findUniqueSlug(name, 'menu', async (slug) =>
+      Boolean(await this.db.one('SELECT id FROM nav_menus WHERE slug = $1 AND "siteId" = $2', [slug, currentSiteId()])),
+    );
   }
 
   private async syncSettings() {
@@ -261,17 +273,26 @@ export class MenusService {
 
   private async writeSetting(key: string, value: unknown) {
     await this.db.query(
-      `INSERT INTO settings (key, value, autoload, "updatedAt")
-       VALUES ($1, $2::jsonb, true, now())
-       ON CONFLICT (key) DO UPDATE SET value = EXCLUDED.value, "updatedAt" = now()`,
-      [key, JSON.stringify(value)],
-    );
+      `INSERT INTO site_options ("siteId", key, value, autoload)
+       VALUES ($1, $2, $3::jsonb, true)
+       ON CONFLICT ("siteId", key) DO UPDATE SET value = EXCLUDED.value`,
+      [currentSiteId(), key, JSON.stringify(value)],
+    ).catch(() => undefined);
+    if (currentSiteId() === 'site_main') {
+      await this.db.query(
+        `INSERT INTO settings (key, value, autoload, "updatedAt")
+         VALUES ($1, $2::jsonb, true, now())
+         ON CONFLICT (key) DO UPDATE SET value = EXCLUDED.value, "updatedAt" = now()`,
+        [key, JSON.stringify(value)],
+      );
+    }
   }
 }
 
-async function insertTree(sql: Db, menuId: string, items: unknown[], parentId: string | null) {
+async function insertTree(sql: Db, menuId: string, items: unknown[], parentId: string | null, depth = 0) {
+  if (depth > 10) return;
   let position = 0;
-  for (const raw of items) {
+  for (const raw of items.slice(0, 500)) {
     if (!raw || typeof raw !== 'object') continue;
     const record = raw as { label?: string; title?: string; url?: string; children?: unknown[] };
     const title = String(record.title || record.label || '').trim().slice(0, 120);
@@ -284,7 +305,7 @@ async function insertTree(sql: Db, menuId: string, items: unknown[], parentId: s
       [id, menuId, parentId, position, title, url],
     );
     position += 1;
-    if (Array.isArray(record.children)) await insertTree(sql, menuId, record.children, id);
+    if (Array.isArray(record.children)) await insertTree(sql, menuId, record.children.slice(0, 200), id, depth + 1);
   }
 }
 

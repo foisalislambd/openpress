@@ -92,32 +92,58 @@ export class McpController {
       const library = await this.caps.allowsAny(user.sub, ['edit_posts', 'edit_pages']);
       const found = await this.content.findAll(
         {
-          search: String(args.query ?? ''),
+          search: String(args.query ?? '').slice(0, 200),
           type: args.type === 'PAGE' ? 'PAGE' : 'POST',
           perPage: '10',
         },
         !library,
+        // Drafts/private items are scoped to this viewer: contributors see
+        // their own, editors see all, everyone else published-public only.
+        library ? await this.content.viewerFor(user) : undefined,
       );
       return { content: found.items.map((item) => ({ id: item.id, title: item.title, slug: item.slug, status: item.status })) };
     }
     if (name === 'content.draft') {
+      // Capability check at the MCP layer as well as in ContentService
+      // (which also enforces create/edit/publish caps and ownership).
+      const type = args.type === 'PAGE' ? 'PAGE' : 'POST';
+      const needed = type === 'PAGE' ? 'edit_pages' : 'edit_posts';
+      if (!(await this.caps.allows(user.sub, needed))) {
+        throw new Error(`You cannot create ${type === 'PAGE' ? 'pages' : 'posts'}`);
+      }
       const created = await this.content.create(
-        { title: String(args.title ?? 'Untitled'), excerpt: String(args.excerpt ?? ''), type: args.type === 'PAGE' ? 'PAGE' : 'POST', status: 'DRAFT' },
+        {
+          title: String(args.title ?? 'Untitled').slice(0, 500),
+          excerpt: String(args.excerpt ?? '').slice(0, 10_000),
+          type,
+          status: 'DRAFT',
+        },
         user,
       );
       return { content: { id: created.id, slug: created.slug, status: created.status } };
     }
     if (name === 'content.schedule') {
+      if (!(await this.caps.allowsAny(user.sub, ['publish_posts', 'publish_pages']))) {
+        throw new Error('You cannot schedule content');
+      }
+      if (!(await this.caps.allowsAny(user.sub, ['edit_posts', 'edit_pages']))) {
+        throw new Error('You cannot edit content');
+      }
+      const scheduledAt = String(args.scheduledAt ?? '');
+      const when = new Date(scheduledAt);
+      if (!scheduledAt || Number.isNaN(when.getTime())) {
+        throw new Error('scheduledAt must be a valid date');
+      }
       const updated = await this.content.update(
-        String(args.id),
-        { status: 'SCHEDULED', scheduledAt: String(args.scheduledAt) } as never,
+        String(args.id ?? '').slice(0, 100),
+        { status: 'SCHEDULED', scheduledAt: when.toISOString() } as never,
         user,
       );
       return { content: { id: updated.id, status: updated.status, scheduledAt: updated.scheduledAt } };
     }
     if (name === 'media.search') {
       if (!(await this.caps.allows(user.sub, 'upload_files'))) throw new Error('You cannot view media');
-      const query = String(args.query ?? '').trim();
+      const query = String(args.query ?? '').trim().slice(0, 200);
       const rows = await this.db.query(
         `SELECT id, filename, url, alt, "mimeType"
          FROM media

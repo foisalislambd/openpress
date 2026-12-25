@@ -82,10 +82,12 @@ export function Select({
 
 export function Label({
   className,
+  htmlFor,
   ...props
 }: React.LabelHTMLAttributes<HTMLLabelElement>) {
   return (
     <label
+      htmlFor={htmlFor}
       className={cn('mb-1 block text-[14px] font-normal text-[#1d2327]', className)}
       {...props}
     />

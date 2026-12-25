@@ -64,7 +64,7 @@ export function coreWidgetView(
     id: instance.id,
     type: instance.type,
     title,
-    text: stringSetting(instance.settings.text),
+    text: kses(stringSetting(instance.settings.text).slice(0, 5000)),
   };
 }
 
@@ -81,7 +81,7 @@ export function sanitizeWidgetSettings(type: string, settings: Record<string, un
   const title = stringSetting(settings.title).slice(0, 120);
   if (title) next.title = title;
   if (type === 'text' || type.includes('/')) {
-    const text = kses(stringSetting(settings.text)).slice(0, 5000);
+    const text = kses(stringSetting(settings.text).slice(0, 5000));
     if (text) next.text = text;
   }
   return next;

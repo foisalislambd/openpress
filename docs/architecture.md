@@ -90,7 +90,7 @@ Only built-in theme committed to git. Exports `Layout`, `Home`, `Post`, `Page`, 
 
 ## Content format
 
-Body is **BlockNote JSON** stored in `Content.blocks`. Themes receive `blocks` and render them (default `BlockRenderer` or custom).
+Body is **BlockNode JSON** (OpenPress's own block document model) stored in `Content.blocks`. Themes receive `blocks` and render them (default `BlockRenderer` or custom).
 
 ## Security layers
 

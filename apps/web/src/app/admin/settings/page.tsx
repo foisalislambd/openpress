@@ -18,6 +18,7 @@ export default function SettingsPage() {
             <th scope="row">Site Title</th>
             <td>
               <Input
+                aria-label="Site Title"
                 value={settings.siteTitle}
                 onChange={(e) => set({ siteTitle: e.target.value })}
               />
@@ -27,6 +28,7 @@ export default function SettingsPage() {
             <th scope="row">Tagline</th>
             <td>
               <Textarea
+                aria-label="Tagline"
                 rows={2}
                 value={settings.siteDescription}
                 onChange={(e) => set({ siteDescription: e.target.value })}
@@ -37,7 +39,7 @@ export default function SettingsPage() {
           <tr>
             <th scope="row">Site Address</th>
             <td>
-              <Input value={origin} readOnly />
+              <Input aria-label="Site Address" value={origin} readOnly />
               <p className="op-description">OpenPress serves the site from this address.</p>
             </td>
           </tr>
@@ -45,6 +47,7 @@ export default function SettingsPage() {
             <th scope="row">Administration Email Address</th>
             <td>
               <Input
+                aria-label="Administration Email Address"
                 type="email"
                 value={String(settings.adminEmail ?? '')}
                 onChange={(e) => set({ adminEmail: e.target.value })}
@@ -55,6 +58,7 @@ export default function SettingsPage() {
             <th scope="row">Timezone</th>
             <td>
               <Select
+                aria-label="Timezone"
                 value={String(settings.timezone ?? 'UTC')}
                 onChange={(e) => set({ timezone: e.target.value })}
               >
@@ -72,6 +76,7 @@ export default function SettingsPage() {
             <th scope="row">Date Format</th>
             <td>
               <Select
+                aria-label="Date Format"
                 value={String(settings.dateFormat ?? 'F j, Y')}
                 onChange={(e) => set({ dateFormat: e.target.value })}
               >
@@ -86,6 +91,7 @@ export default function SettingsPage() {
             <th scope="row">Time Format</th>
             <td>
               <Select
+                aria-label="Time Format"
                 value={String(settings.timeFormat ?? 'g:i a')}
                 onChange={(e) => set({ timeFormat: e.target.value })}
               >
@@ -98,6 +104,7 @@ export default function SettingsPage() {
             <th scope="row">Week Starts On</th>
             <td>
               <Select
+                aria-label="Week Starts On"
                 value={String(settings.weekStartsOn ?? '1')}
                 onChange={(e) => set({ weekStartsOn: e.target.value })}
               >
@@ -111,6 +118,7 @@ export default function SettingsPage() {
             <th scope="row">Site Language</th>
             <td>
               <Select
+                aria-label="Site Language"
                 value={String(settings.siteLanguage ?? 'en')}
                 onChange={(e) => set({ siteLanguage: e.target.value })}
               >
@@ -136,6 +144,7 @@ export default function SettingsPage() {
             <th scope="row">New User Default Role</th>
             <td>
               <Select
+                aria-label="New User Default Role"
                 value={String(settings.defaultRole ?? 'AUTHOR')}
                 onChange={(e) => set({ defaultRole: e.target.value })}
               >

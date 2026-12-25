@@ -1,5 +1,5 @@
-import { readFile } from 'fs/promises';
-import { S3Client, PutObjectCommand, DeleteObjectCommand } from '@aws-sdk/client-s3';
+import { readFile, writeFile } from 'fs/promises';
+import { S3Client, PutObjectCommand, DeleteObjectCommand, GetObjectCommand } from '@aws-sdk/client-s3';
 
 export function storageDriver() {
   return (process.env.STORAGE_DRIVER || 'local').toLowerCase() === 's3' ? 's3' : 'local';
@@ -23,6 +23,9 @@ export async function publishObject(key: string, filePath: string, contentType: 
       Key: key,
       Body: body,
       ContentType: contentType,
+      ContentDisposition: 'inline',
+      CacheControl: 'public, max-age=31536000, immutable',
+      Metadata: { 'x-content-type-options': 'nosniff' },
     }),
   );
   return publicUrlFor(key);
@@ -47,4 +50,20 @@ function s3() {
       secretAccessKey: process.env.S3_SECRET_ACCESS_KEY || process.env.S3_SECRET_KEY || '',
     },
   });
+}
+
+/** Fetch an object back to a local path (S3-only deployments editing media). */
+export async function downloadObject(key: string, filePath: string): Promise<boolean> {
+  if (storageDriver() !== 's3' || !key) return false;
+  const bucket = process.env.S3_BUCKET;
+  if (!bucket) return false;
+  try {
+    const result = await s3().send(new GetObjectCommand({ Bucket: bucket, Key: key }));
+    const bytes = await result.Body?.transformToByteArray();
+    if (!bytes) return false;
+    await writeFile(filePath, bytes);
+    return true;
+  } catch {
+    return false;
+  }
 }

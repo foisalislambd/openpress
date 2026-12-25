@@ -39,14 +39,15 @@ export function validateBlocks(input: unknown, extraTypes: readonly string[] = [
 }
 
 export function serializeBlocks(blocks: BlockNode[]): string {
-  return blocks.map((block) => serializeBlock(block)).join('');
+  return blocks.slice(0, MAX_NODES).map((block) => serializeBlock(block)).join('');
 }
 
-function serializeBlock(block: BlockNode, parent?: string): string {
+function serializeBlock(block: BlockNode, parent?: string, depth = 0): string {
+  if (depth > MAX_DEPTH) return '';
   let html = renderServerBlock(block, {
     parent,
     inline: inlineHtml,
-    children: (current) => (current.children ?? []).map((child) => serializeBlock(child, current.type)).join(''),
+    children: (current) => (current.children ?? []).slice(0, 500).map((child) => serializeBlock(child, current.type, depth + 1)).join(''),
     escape: escapeHtml,
     url: safeUrl,
     align: aligned,
@@ -55,8 +56,13 @@ function serializeBlock(block: BlockNode, parent?: string): string {
   if (css) html = `<div class="op-block-style" style="${escapeHtml(css)}">${html}</div>`;
   const anchor = typeof block.props?.anchor === 'string' ? block.props.anchor : '';
   const className = typeof block.props?.className === 'string' ? block.props.className : '';
+  const safeClasses = className
+    .split(/\s+/)
+    .filter((name) => /^[A-Za-z_-][A-Za-z0-9_-]{0,60}$/.test(name))
+    .slice(0, 8)
+    .join(' ');
   const id = /^[A-Za-z][\w:-]{0,60}$/.test(anchor) ? ` id="${escapeHtml(anchor)}"` : '';
-  const cls = className ? ` class="${escapeHtml(className.slice(0, 200))}"` : '';
+  const cls = safeClasses ? ` class="${escapeHtml(safeClasses)}"` : '';
   if (!id && !cls) return html;
   return `<div${id}${cls}>${html}</div>`;
 }
@@ -175,11 +181,11 @@ function inlineHtml(content: unknown): string {
   return content.map((node) => renderInline(node)).join('');
 }
 
-function renderInline(node: unknown): string {
-  if (!node || typeof node !== 'object') return '';
+function renderInline(node: unknown, depth = 0): string {
+  if (!node || typeof node !== 'object' || depth > MAX_INLINE) return '';
   const record = node as { type?: string; text?: string; href?: string; styles?: Record<string, boolean>; content?: unknown[] };
   const text = escapeHtml(record.text ?? '');
-  const nested = Array.isArray(record.content) ? record.content.map((child) => renderInline(child)).join('') : '';
+  const nested = Array.isArray(record.content) ? record.content.slice(0, 500).map((child) => renderInline(child, depth + 1)).join('') : '';
   let body = record.type === 'link' ? nested || text : text;
   const styles = record.styles ?? {};
   if (styles.code) body = `<code>${body}</code>`;
@@ -197,6 +203,8 @@ function renderInline(node: unknown): string {
 export function safeUrl(value: string) {
   const trimmed = value.trim();
   if (!trimmed || trimmed.length > 2000) return '';
+  if (trimmed.includes('\\')) return '';
+  if (/[\u0000-\u0020\u007f]/.test(trimmed)) return '';
   if (trimmed.startsWith('/') && !trimmed.startsWith('//')) return trimmed;
   try {
     const url = new URL(trimmed);

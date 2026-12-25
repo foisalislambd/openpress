@@ -3,6 +3,7 @@ import { DbService } from '../db/db.service';
 import { isUndefinedTable, isUniqueViolation } from '../db/errors';
 import { newId } from '../db/ids';
 import { PRIMARY_SITE_ID, currentSiteId } from './site-context';
+import { AuditService } from '../platform/audit.service';
 
 const SLUG = /^[a-z0-9][a-z0-9-]{0,40}$/;
 const OPTION_KEY = /^[a-zA-Z][a-zA-Z0-9_]{0,63}$/;
@@ -18,7 +19,10 @@ export type SiteRow = {
 
 @Injectable()
 export class SitesService {
-  constructor(private db: DbService) {}
+  constructor(
+    private db: DbService,
+    private audit: AuditService,
+  ) {}
 
   async list() {
     try {
@@ -63,7 +67,7 @@ export class SitesService {
     return sites.find((site) => site.id === PRIMARY_SITE_ID)?.id ?? sites[0]?.id ?? PRIMARY_SITE_ID;
   }
 
-  async create(input: { name: string; slug: string; domain?: string }) {
+  async create(input: { name: string; slug: string; domain?: string }, actorId?: string) {
     const name = input.name.trim().slice(0, 80);
     const slug = input.slug.trim().toLowerCase();
     const domain = hostname(input.domain) ?? '';
@@ -72,19 +76,21 @@ export class SitesService {
     if (!name) throw new BadRequestException('Site name is required');
     if (!SLUG.test(slug) || slug === 'primary') throw new BadRequestException('Invalid site slug');
     try {
-      return await this.db.one<SiteRow>(
+      const site = await this.db.one<SiteRow>(
         `INSERT INTO sites (id, name, slug, domain, path)
          VALUES ($1, $2, $3, $4, '/')
          RETURNING id, name, slug, domain, path, status`,
         [newId(), name, slug, domain],
       );
+      if (actorId && site) await this.audit.record('site.created', { siteId: site.id, slug }, actorId);
+      return site;
     } catch (error) {
       if (isUniqueViolation(error)) throw new ConflictException('A site with that slug already exists');
       throw error;
     }
   }
 
-  async update(id: string, input: { name?: string; domain?: string; status?: string }) {
+  async update(id: string, input: { name?: string; domain?: string; status?: string }, actorId?: string) {
     if (input.status && input.status !== 'public' && input.status !== 'archived') {
       throw new BadRequestException('Invalid site status');
     }
@@ -108,6 +114,7 @@ export class SitesService {
       params,
     );
     if (!row) throw new NotFoundException('Site not found');
+    if (actorId) await this.audit.record('site.updated', { siteId: id, changed: Object.keys(input) }, actorId);
     return row;
   }
 
@@ -120,17 +127,20 @@ export class SitesService {
     return Object.fromEntries(rows.map((row) => [row.key, row.value]));
   }
 
-  async setOption(key: string, value: unknown) {
+  async setOption(key: string, value: unknown, actorId?: string) {
     if (!OPTION_KEY.test(key)) throw new BadRequestException('Invalid option key');
     await this.db.query(
       `INSERT INTO site_options ("siteId", key, value) VALUES ($1, $2, $3::jsonb)
        ON CONFLICT ("siteId", key) DO UPDATE SET value = EXCLUDED.value`,
       [currentSiteId(), key, JSON.stringify(value ?? null)],
     );
+    if (actorId) {
+      await this.audit.record('site.option_updated', { siteId: currentSiteId(), key }, actorId);
+    }
     return { key, value };
   }
 
-  async remove(id: string) {
+  async remove(id: string, actorId?: string) {
     if (id === PRIMARY_SITE_ID) throw new BadRequestException('The primary site cannot be deleted');
     const site = await this.db.one('SELECT id FROM sites WHERE id = $1', [id]);
     if (!site) throw new NotFoundException('Site not found');
@@ -145,8 +155,11 @@ export class SitesService {
       await sql.query('DELETE FROM rewrite_rules WHERE "siteId" = $1', [id]);
       await sql.query('DELETE FROM menu_locations WHERE "siteId" = $1', [id]);
       await sql.query('DELETE FROM transients WHERE "siteId" = $1', [id]);
+      await sql.query('DELETE FROM user_capabilities WHERE "siteId" = $1', [id]);
+      await sql.query('DELETE FROM site_options WHERE "siteId" = $1', [id]);
       await sql.query('DELETE FROM sites WHERE id = $1', [id]);
     });
+    if (actorId) await this.audit.record('site.deleted', { siteId: id }, actorId);
     return { id, deleted: true };
   }
 }

@@ -5,6 +5,8 @@ import { dirname, join } from 'node:path';
 import test from 'node:test';
 import {
   PUBLISHED_PACKAGES,
+  VERSIONED_PACKAGES,
+  checkPackageVersions,
   bumpDocument,
   bumpSemver,
   compareSemver,
@@ -160,6 +162,45 @@ test('sync still fails when the fallback declaration is missing', () => {
       () => syncPackageVersions('0.3.0', root),
       /Could not update FALLBACK_OPENPRESS_VERSION/,
     );
+  } finally {
+    rmSync(root, { recursive: true, force: true });
+  }
+});
+
+function fullVersionFixture(version, fallback) {
+  const root = mkdtempSync(join(tmpdir(), 'openpress-version-check-'));
+  for (const relative of VERSIONED_PACKAGES) {
+    const path = join(root, relative);
+    mkdirSync(dirname(path), { recursive: true });
+    writeFileSync(path, `${JSON.stringify({ name: 'fixture', version }, null, 2)}\n`);
+  }
+  const manifestPath = join(root, 'apps/api/src/extensions/plugin-manifest.ts');
+  mkdirSync(dirname(manifestPath), { recursive: true });
+  writeFileSync(manifestPath, `const FALLBACK_OPENPRESS_VERSION = '${fallback}';\n`);
+  return root;
+}
+
+test('check reports no drift when every package and the fallback match VERSION.md', () => {
+  const root = fullVersionFixture('1.1.0', '1.1.0');
+  try {
+    assert.deepEqual(checkPackageVersions('1.1.0', root), []);
+  } finally {
+    rmSync(root, { recursive: true, force: true });
+  }
+});
+
+test('check fails on package drift, fallback drift, and missing files', () => {
+  const root = fullVersionFixture('1.0.8', '1.0.8');
+  try {
+    const drift = checkPackageVersions('1.1.0', root);
+    assert.equal(drift.length, VERSIONED_PACKAGES.length + 1);
+    assert.match(drift.join('\n'), /package\.json is 1\.0\.8, VERSION\.md is 1\.1\.0/);
+    assert.match(drift.join('\n'), /FALLBACK_OPENPRESS_VERSION is 1\.0\.8/);
+    // Sync fixes exactly what check reports.
+    syncPackageVersions('1.1.0', root);
+    assert.deepEqual(checkPackageVersions('1.1.0', root), []);
+    rmSync(join(root, 'apps/web/package.json'));
+    assert.match(checkPackageVersions('1.1.0', root).join('\n'), /apps\/web\/package\.json is missing/);
   } finally {
     rmSync(root, { recursive: true, force: true });
   }

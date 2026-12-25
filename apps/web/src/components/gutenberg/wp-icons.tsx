@@ -1,8 +1,13 @@
 /**
- * Icons copied from WordPress Gutenberg (GPL-2.0-or-later).
+ * Icons copied from WordPress Gutenberg.
  * Source: https://github.com/WordPress/gutenberg/tree/trunk/packages/icons/src/library
  * The embed mark is embedContentIcon from packages/block-library/src/embed/icons.jsx.
  * Copyright the WordPress contributors.
+ *
+ * This file is licensed under the GNU General Public License, version 2 or
+ * (at your option) any later version (GPL-2.0-or-later) — not under the MIT
+ * License that covers the rest of OpenPress. The full GPL-2.0 text is in
+ * LICENSES/GPL-2.0.txt at the repository root; see also NOTICE.
  */
 
 const ICONS: Record<string, string> = {

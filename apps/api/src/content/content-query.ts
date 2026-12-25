@@ -5,6 +5,7 @@
 
 import { compileMetaQuery, compileTaxQuery, MetaClause, MetaGroup, TaxGroup } from '../query/meta-tax-query';
 import { ContentQueryError } from '../query/query-error';
+import { libraryScopeSql } from './content-access';
 
 export { ContentQueryError };
 export type { MetaClause, MetaGroup, TaxGroup };
@@ -33,6 +34,8 @@ export interface ContentQueryInput {
   order?: 'ASC' | 'DESC';
   sticky?: 'only' | 'exclude';
   publicOnly?: boolean;
+  /** Library viewer: restricts non-public rows to own/editor-visible content. */
+  viewer?: { userId: string; editOthers: boolean; editPages: boolean };
   page?: number | string;
   perPage?: number | string;
 }
@@ -48,7 +51,7 @@ export interface BuiltContentQuery {
 const TYPES = new Set(['POST', 'PAGE']);
 const STATUSES = new Set(['DRAFT', 'PENDING', 'PUBLISHED', 'SCHEDULED', 'TRASHED']);
 const VISIBILITY = new Set(['PUBLIC', 'PRIVATE', 'PASSWORD']);
-const SLUG = /^[a-z0-9][a-z0-9-]{0,80}$/i;
+const SLUG = /^[\p{L}\p{N}][\p{L}\p{N}-]{0,80}$/iu;
 const POST_TYPE = /^[a-z0-9][a-z0-9_-]{0,40}$/;
 const LOCALE = /^[a-zA-Z0-9_-]{2,16}$/;
 
@@ -84,6 +87,10 @@ export function buildContentQuery(input: ContentQueryInput): BuiltContentQuery {
   if (input.publicOnly) {
     clauses.push(`c.status = 'PUBLISHED'`);
     clauses.push(`c.visibility IN ('PUBLIC', 'PASSWORD')`);
+    // Non-public custom post types never leak publicly (post/page are builtin public).
+    clauses.push(
+      `(c."postType" IN ('post', 'page') OR EXISTS (SELECT 1 FROM post_types pt WHERE pt.slug = c."postType" AND pt.public = true))`,
+    );
   } else {
     const statuses = asList(input.status);
     if (statuses.some((status) => !STATUSES.has(status))) throw new ContentQueryError('Invalid status');
@@ -93,6 +100,15 @@ export function buildContentQuery(input: ContentQueryInput): BuiltContentQuery {
     const visibility = asList(input.visibility);
     if (visibility.some((item) => !VISIBILITY.has(item))) throw new ContentQueryError('Invalid visibility');
     if (visibility.length) add('c.visibility = ANY($?::text[])', visibility);
+  }
+
+  if (!input.publicOnly && input.viewer) {
+    clauses.push(
+      libraryScopeSql(input.viewer, (value) => {
+        params.push(value);
+        return `$${params.length}`;
+      }),
+    );
   }
 
   if (input.siteId) {
@@ -107,6 +123,7 @@ export function buildContentQuery(input: ContentQueryInput): BuiltContentQuery {
 
   let searchParam: number | null = null;
   if (input.search?.trim()) {
+    if (input.search.length > 200) throw new ContentQueryError('Search is too long');
     const like = `%${input.search.replace(/[\\%_]/g, (char) => `\\${char}`)}%`;
     const text = input.search.replace(/[^\p{L}\p{N}\s]+/gu, ' ').trim();
     if (text) {
@@ -130,7 +147,7 @@ export function buildContentQuery(input: ContentQueryInput): BuiltContentQuery {
       `EXISTS (
          SELECT 1 FROM "_ContentCategories" cc
          JOIN categories cat ON cat.id = cc."A"
-         WHERE cc."B" = c.id AND cat.slug = $?
+         WHERE cc."B" = c.id AND cat.slug = $? AND cat."siteId" = c."siteId"
        )`,
       slug,
     );
@@ -141,7 +158,7 @@ export function buildContentQuery(input: ContentQueryInput): BuiltContentQuery {
       `EXISTS (
          SELECT 1 FROM "_ContentTags" ct
          JOIN tags tag ON tag.id = ct."B"
-         WHERE ct."A" = c.id AND tag.slug = $?
+         WHERE ct."A" = c.id AND tag.slug = $? AND tag."siteId" = c."siteId"
        )`,
       slug,
     );
@@ -173,7 +190,7 @@ export function buildContentQuery(input: ContentQueryInput): BuiltContentQuery {
   const taxSql = compileTaxQuery(input.tax, push, input.siteId);
   if (taxSql) clauses.push(taxSql);
 
-  const page = clamp(input.page, 1, 1, 1_000_000);
+  const page = clamp(input.page, 1, 1, 1000);
   const perPage = clamp(input.perPage, 10, 1, 100);
   return {
     where: clauses.length ? `WHERE ${clauses.join(' AND ')}` : '',

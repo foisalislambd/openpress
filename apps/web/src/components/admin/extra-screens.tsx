@@ -7,6 +7,8 @@ import type { Category, Content, Paginated, SiteSettings, User } from '@openpres
 import { api, apiFetch } from '@/lib/client-api';
 import { Button, Input, Label, Select, Textarea } from '@/components/ui';
 import { Notice, Screen, SettingsForm } from '@/components/admin/screen';
+import { useStepUp } from '@/components/admin/step-up';
+import { listItems } from '@/lib/paginated';
 
 function field(label: string, control: React.ReactNode, hint?: string) {
   return (
@@ -21,15 +23,30 @@ function field(label: string, control: React.ReactNode, hint?: string) {
 }
 
 export function UpdatesScreen() {
+  const [version, setVersion] = useState('');
+  const [error, setError] = useState('');
+  useEffect(() => {
+    api<{ version?: string }>('/health')
+      .then((health) => setVersion(health.version ?? ''))
+      .catch((err) => {
+        console.error('Could not load the OpenPress version', err);
+        setError(err instanceof Error ? err.message : 'Could not check the version');
+      });
+  }, []);
   return (
     <Screen title="Updates">
+      {error ? <Notice kind="error">{error}</Notice> : null}
       <h2 className="mb-2">OpenPress</h2>
       <table className="op-list mb-6">
         <tbody>
           <tr>
             <td>
-              <strong>OpenPress 0.1.0</strong>
-              <p className="op-description">You have the latest version of OpenPress.</p>
+              <strong>{version ? `OpenPress ${version}` : 'OpenPress'}</strong>
+              <p className="op-description">
+                {version
+                  ? 'You have the latest version of OpenPress.'
+                  : 'The installed version could not be checked.'}
+              </p>
             </td>
           </tr>
         </tbody>
@@ -49,6 +66,7 @@ export function CustomizeScreen() {
   const [settings, setSettings] = useState<SiteSettings | null>(null);
   const [themeSettings, setThemeSettings] = useState<{ key: string; label?: string; default?: string }[]>([]);
   const [saved, setSaved] = useState(false);
+  const [error, setError] = useState('');
   const preview = useRef<HTMLIFrameElement>(null);
 
   useEffect(() => {
@@ -57,11 +75,14 @@ export function CustomizeScreen() {
         setSettings(loaded);
         if (!loaded.activeTheme || loaded.activeTheme === 'default') return;
         const theme = await api<{ settings?: { key: string; label?: string; default?: string }[] }>(
-          `/themes/installed/${loaded.activeTheme}`,
+          `/themes/installed/${encodeURIComponent(loaded.activeTheme)}`,
         );
         setThemeSettings(theme.settings ?? []);
       })
-      .catch(() => {});
+      .catch((err) => {
+        console.error('Could not load customizer settings', err);
+        setError(err instanceof Error ? err.message : 'Could not load customizer settings');
+      });
   }, []);
 
   useEffect(() => {
@@ -89,32 +110,41 @@ export function CustomizeScreen() {
   async function save(event: FormEvent) {
     event.preventDefault();
     if (!settings) return;
-    await api('/settings', {
-      method: 'PUT',
-      body: JSON.stringify({
-        siteTitle: settings.siteTitle,
-        siteDescription: settings.siteDescription,
-        themeMods: settings.themeMods,
-        additionalCss: settings.additionalCss,
-      }),
-    });
-    setSaved(true);
-    if (preview.current) preview.current.src = '/';
+    setError('');
+    setSaved(false);
+    try {
+      await api('/settings', {
+        method: 'PUT',
+        body: JSON.stringify({
+          siteTitle: settings.siteTitle,
+          siteDescription: settings.siteDescription,
+          themeMods: settings.themeMods,
+          additionalCss: settings.additionalCss,
+        }),
+      });
+      setSaved(true);
+      if (preview.current) preview.current.src = '/';
+    } catch (err) {
+      setError(err instanceof Error ? err.message : 'Could not publish the changes');
+    }
   }
 
   return (
     <Screen title="Customize">
+      {error ? <Notice kind="error">{error}</Notice> : null}
       <div className="grid min-h-[70vh] gap-0 border border-[#c3c4c7] lg:grid-cols-[300px_minmax(0,1fr)]">
         <form onSubmit={save} className="border-b border-[#c3c4c7] bg-[#f0f0f0] p-3 lg:border-b-0 lg:border-r">
           <h2 className="mb-3">Site Identity</h2>
           <Label>Site title</Label>
           <Input
+            aria-label="Site title"
             className="mb-3"
             value={settings?.siteTitle ?? ''}
             onChange={(e) => settings && setSettings({ ...settings, siteTitle: e.target.value })}
           />
           <Label>Tagline</Label>
           <Textarea
+            aria-label="Tagline"
             className="mb-3"
             rows={3}
             value={settings?.siteDescription ?? ''}
@@ -124,6 +154,7 @@ export function CustomizeScreen() {
           />
           <Label>Accent color</Label>
           <Input
+            aria-label="Accent color"
             className="mb-3"
             value={String((settings?.themeMods as { accent?: string } | undefined)?.accent ?? '')}
             onChange={(e) =>
@@ -136,6 +167,7 @@ export function CustomizeScreen() {
           />
           <Label>Background</Label>
           <Input
+            aria-label="Background"
             className="mb-3"
             value={String((settings?.themeMods as { background?: string } | undefined)?.background ?? '')}
             onChange={(e) =>
@@ -148,6 +180,7 @@ export function CustomizeScreen() {
           />
           <Label>Font</Label>
           <Select
+            aria-label="Font"
             className="mb-3"
             value={String((settings?.themeMods as { font?: string } | undefined)?.font ?? '')}
             onChange={(e) =>
@@ -167,6 +200,7 @@ export function CustomizeScreen() {
             <div key={setting.key}>
               <Label>{setting.label || setting.key}</Label>
               <Input
+                aria-label={setting.label || setting.key}
                 className="mb-3"
                 value={String((settings?.themeMods as Record<string, unknown> | undefined)?.[setting.key] ?? setting.default ?? '')}
                 onChange={(e) =>
@@ -181,6 +215,7 @@ export function CustomizeScreen() {
           ))}
           <Label>Additional CSS</Label>
           <Textarea
+            aria-label="Additional CSS"
             className="mb-3 font-mono"
             rows={6}
             value={String(settings?.additionalCss ?? '')}
@@ -223,18 +258,41 @@ export function MenusScreen() {
   const [menuId, setMenuId] = useState('');
   const [label, setLabel] = useState('');
   const [url, setUrl] = useState('/');
-  const [dragId, setDragId] = useState<string | null>(null);
+  // Ref, not state: a fast drag can fire drop before a state update from
+  // dragstart has flushed, and the drop handler would read a stale null.
+  const dragIdRef = useRef<string | null>(null);
   const [message, setMessage] = useState('');
   const [error, setError] = useState('');
+  // Same rapid-mutation guard as Widgets: latest menus in a ref (updated
+  // synchronously), order/location PUTs serialized, stale load responses
+  // ignored so they cannot clobber a newer optimistic change.
+  const menusRef = useRef<MenuRecord[]>([]);
+  const loadSeqRef = useRef(0);
+  const orderQueueRef = useRef<Promise<void>>(Promise.resolve());
+  const orderGenRef = useRef(0);
+  const failedOrderGenRef = useRef(0);
+  const mutationGenRef = useRef(0);
+
+  function applyMenus(next: MenuRecord[]) {
+    menusRef.current = next;
+    setMenus(next);
+  }
 
   function load() {
+    const seq = ++loadSeqRef.current;
+    const genAtStart = mutationGenRef.current;
     api<MenuList>('/menus')
       .then((loaded) => {
-        setMenus(loaded.menus);
+        if (seq !== loadSeqRef.current || genAtStart !== mutationGenRef.current) return;
+        applyMenus(loaded.menus);
         setLocations(loaded.locations);
         setMenuId((current) => current || loaded.menus[0]?.id || '');
       })
-      .catch((err) => setError(err instanceof Error ? err.message : 'Could not load menus'));
+      .catch((err) => {
+        if (seq === loadSeqRef.current) {
+          setError(err instanceof Error ? err.message : 'Could not load menus');
+        }
+      });
   }
 
   useEffect(load, []);
@@ -242,10 +300,13 @@ export function MenusScreen() {
     api<{ activeTheme?: string }>('/settings')
       .then(async (settings) => {
         if (!settings.activeTheme || settings.activeTheme === 'default') return;
-        const theme = await api<{ menuLocations?: { id: string; label: string }[] }>(`/themes/installed/${settings.activeTheme}`);
+        const theme = await api<{ menuLocations?: { id: string; label: string }[] }>(`/themes/installed/${encodeURIComponent(settings.activeTheme)}`);
         if (theme.menuLocations?.length) setCatalog(theme.menuLocations);
       })
-      .catch(() => {});
+      .catch((err) => {
+        console.error('Could not load theme menu locations', err);
+        setError(err instanceof Error ? err.message : 'Could not load theme menu locations');
+      });
   }, []);
 
   const menu = menus.find((item) => item.id === menuId) ?? menus[0];
@@ -254,28 +315,61 @@ export function MenusScreen() {
   async function addItem() {
     if (!menu || !label.trim()) return;
     setError('');
-    await api(`/menus/${menu.id}/items`, {
-      method: 'POST',
-      body: JSON.stringify({ title: label.trim(), url: url.trim() || '/', type: 'custom' }),
-    });
+    const title = label.trim();
+    // Clear synchronously so a rapid second click cannot re-add the same item.
     setLabel('');
+    try {
+      await api(`/menus/${encodeURIComponent(menu.id)}/items`, {
+        method: 'POST',
+        body: JSON.stringify({ title, url: url.trim() || '/', type: 'custom' }),
+      });
+    } catch (err) {
+      setLabel((current) => current || title);
+      throw err;
+    }
     setMessage('Item added.');
     load();
   }
 
-  async function saveOrder(next: { id: string; parentId: string | null }[]) {
-    if (!menu) return;
+  function saveOrder(
+    menuIdSnapshot: string,
+    next: { id: string; parentId: string | null }[],
+    optimistic: MenuRecord[],
+  ): Promise<void> {
     setError('');
-    await api(`/menus/${menu.id}/order`, { method: 'PUT', body: JSON.stringify({ items: next }) });
-    setMessage('Menu order saved.');
-    load();
+    applyMenus(optimistic);
+    const gen = ++orderGenRef.current;
+    mutationGenRef.current += 1;
+    const run = async () => {
+      if (gen <= failedOrderGenRef.current) return;
+      try {
+        await api(`/menus/${encodeURIComponent(menuIdSnapshot)}/order`, {
+          method: 'PUT',
+          body: JSON.stringify({ items: next }),
+        });
+        if (gen === orderGenRef.current) {
+          setMessage('Menu order saved.');
+          load();
+        }
+      } catch (err) {
+        failedOrderGenRef.current = orderGenRef.current;
+        setError(err instanceof Error ? err.message : 'Could not save the order');
+        load();
+      }
+    };
+    orderQueueRef.current = orderQueueRef.current.then(run, run);
+    return orderQueueRef.current;
   }
 
   function dropOn(targetId: string, event: DragEvent) {
     event.preventDefault();
+    const dragId = dragIdRef.current;
     if (!dragId || dragId === targetId) return;
     const nest = event.clientX - (event.currentTarget as HTMLElement).getBoundingClientRect().left > 48;
-    const next = [...rows];
+    // Build on the latest (possibly optimistic) order, not the render closure.
+    const currentMenu = menusRef.current.find((item) => item.id === menuId) ?? menusRef.current[0];
+    if (!currentMenu) return;
+    const next = [...menuRows(currentMenu.items)];
     const from = next.findIndex((row) => row.id === dragId);
     const [moved] = next.splice(from, 1);
     const to = next.findIndex((row) => row.id === targetId);
@@ -284,8 +378,32 @@ export function MenusScreen() {
       id: row.id,
       parentId: row.id === moved.id && nest && index > 0 ? next[index - 1].id : row.id === moved.id && !nest ? null : row.parentId,
     }));
-    setDragId(null);
-    saveOrder(order).catch((err) => setError(err instanceof Error ? err.message : 'Could not save the order'));
+    dragIdRef.current = null;
+    // Optimistic tree rebuild in the new order so a second rapid drag
+    // starts from this order instead of the pre-drag one.
+    const nodes = new Map<string, MenuNode>();
+    const collect = (items: MenuNode[]) => {
+      for (const item of items) {
+        nodes.set(item.id, item);
+        collect(item.children ?? []);
+      }
+    };
+    collect(currentMenu.items);
+    const roots: MenuNode[] = [];
+    const placed = new Map<string, MenuNode>();
+    for (const entry of order) {
+      const original = nodes.get(entry.id);
+      if (!original) continue;
+      const node: MenuNode = { ...original, parentId: entry.parentId, children: [] };
+      placed.set(entry.id, node);
+      const parent = entry.parentId ? placed.get(entry.parentId) : undefined;
+      if (parent) (parent.children ??= []).push(node);
+      else roots.push(node);
+    }
+    const optimistic = menusRef.current.map((item) =>
+      item.id === currentMenu.id ? { ...item, items: roots } : item,
+    );
+    void saveOrder(currentMenu.id, order, optimistic);
   }
 
   return (
@@ -293,7 +411,7 @@ export function MenusScreen() {
       {message ? <Notice kind="success">{message}</Notice> : null}
       {error ? <Notice kind="error">{error}</Notice> : null}
       <div className="mb-3 flex flex-wrap gap-2">
-        <select className="border border-[#8c8f94] px-2 py-1" value={menu?.id ?? ''} onChange={(event) => setMenuId(event.target.value)}>
+        <select aria-label="Menu to edit" className="border border-[#8c8f94] px-2 py-1" value={menu?.id ?? ''} onChange={(event) => setMenuId(event.target.value)}>
           {menus.map((item) => (
             <option key={item.id} value={item.id}>{item.name}</option>
           ))}
@@ -301,17 +419,22 @@ export function MenusScreen() {
         <Button
           type="button"
           onClick={async () => {
-            const created = await api<{ id: string }>('/menus', { method: 'POST', body: JSON.stringify({ name: 'Menu' }) });
-            setMenuId(created.id);
-            load();
+            setError('');
+            try {
+              const created = await api<{ id: string }>('/menus', { method: 'POST', body: JSON.stringify({ name: 'Menu' }) });
+              setMenuId(created.id);
+              load();
+            } catch (err) {
+              setError(err instanceof Error ? err.message : 'Could not create the menu');
+            }
           }}
         >
           New menu
         </Button>
       </div>
       <div className="mb-4 flex gap-2">
-        <Input placeholder="Label" value={label} onChange={(event) => setLabel(event.target.value)} />
-        <Input placeholder="URL" value={url} onChange={(event) => setUrl(event.target.value)} />
+        <Input aria-label="Menu item label" placeholder="Label" value={label} onChange={(event) => setLabel(event.target.value)} />
+        <Input aria-label="Menu item URL" placeholder="URL" value={url} onChange={(event) => setUrl(event.target.value)} />
         <Button type="button" onClick={() => addItem().catch((err) => setError(err instanceof Error ? err.message : 'Could not add the item'))}>
           Add to menu
         </Button>
@@ -321,7 +444,14 @@ export function MenusScreen() {
           <li
             key={row.id}
             draggable
-            onDragStart={() => setDragId(row.id)}
+            onDragStart={(event) => {
+              dragIdRef.current = row.id;
+              event.dataTransfer.setData('text/plain', row.id);
+              event.dataTransfer.effectAllowed = 'move';
+            }}
+            onDragEnd={() => {
+              dragIdRef.current = null;
+            }}
             onDragOver={(event) => event.preventDefault()}
             onDrop={(event) => dropOn(row.id, event)}
             className="flex items-center gap-3 border-b border-[#dcdcde] px-3 py-2 text-[13px]"
@@ -334,7 +464,9 @@ export function MenusScreen() {
               type="button"
               className="ml-auto is-delete"
               onClick={() => {
-                api(`/menus/items/${row.id}`, { method: 'DELETE' }).then(load).catch((err) => setError(err instanceof Error ? err.message : 'Could not remove the item'));
+                if (!confirm(`Remove “${row.title}” from the menu?`)) return;
+                setError('');
+                api(`/menus/items/${encodeURIComponent(row.id)}`, { method: 'DELETE' }).then(load).catch((err) => setError(err instanceof Error ? err.message : 'Could not remove the item'));
               }}
             >
               Remove
@@ -352,10 +484,23 @@ export function MenusScreen() {
                 type="checkbox"
                 checked={Boolean(menu) && locations[location.id] === menu?.id}
                 onChange={(event) => {
-                  api('/menus/locations', {
-                    method: 'PUT',
-                    body: JSON.stringify({ locations: { [location.id]: event.target.checked ? menu?.id ?? null : null } }),
-                  }).then(load);
+                  setError('');
+                  const value = event.target.checked ? menu?.id ?? null : null;
+                  mutationGenRef.current += 1;
+                  setLocations((current) => ({ ...current, [location.id]: value }));
+                  const run = async () => {
+                    try {
+                      await api('/menus/locations', {
+                        method: 'PUT',
+                        body: JSON.stringify({ locations: { [location.id]: value } }),
+                      });
+                      load();
+                    } catch (err) {
+                      setError(err instanceof Error ? err.message : 'Could not save the menu location');
+                      load();
+                    }
+                  };
+                  orderQueueRef.current = orderQueueRef.current.then(run, run);
                 }}
               />
               {location.label}
@@ -402,7 +547,7 @@ export function ThemeFileEditor() {
           </button>
         ))}
       </div>
-      <Textarea className="mb-3 font-mono" rows={16} value={source} onChange={(event) => setSource(event.target.value)} />
+      <Textarea aria-label={`${name} contents`} className="mb-3 font-mono" rows={16} value={source} onChange={(event) => setSource(event.target.value)} />
       <Button
         type="button"
         onClick={async () => {
@@ -485,6 +630,7 @@ export function AddMediaScreen() {
         <label className="op-title-action" style={{ cursor: 'pointer' }}>
           Select Files
           <input
+            aria-label="Select media files to upload"
             type="file"
             multiple
             accept="image/*,video/*,application/pdf"
@@ -542,7 +688,7 @@ export function AddPluginScreen() {
         <h2 className="px-3 py-2">Upload Plugin</h2>
         <div className="space-y-3 p-3">
           <p>If you have a plugin in a .zip format, you may install it by uploading it here. Nothing is installed until you confirm the permission review.</p>
-          <input type="file" accept=".zip" disabled={busy} onChange={(e) => upload(e.target.files?.[0])} />
+          <input aria-label="Plugin zip file" type="file" accept=".zip" disabled={busy} onChange={(e) => upload(e.target.files?.[0])} />
           <p className="op-description">{busy ? 'Checking the package…' : 'Choose a .zip file to review it.'}</p>
         </div>
       </div>
@@ -563,7 +709,7 @@ export function AddPluginScreen() {
                   setBusy(true);
                   setError('');
                   try {
-                    await api(`/plugins/stage/${review.token}/commit`, { method: 'POST' });
+                    await api(`/plugins/stage/${encodeURIComponent(review.token)}/commit`, { method: 'POST' });
                     setReview(null);
                     setMessage('Plugin installed and enabled.');
                   } catch (err) {
@@ -593,26 +739,36 @@ export function ProfileScreen() {
   const [password, setPassword] = useState('');
   const [saved, setSaved] = useState(false);
   const [error, setError] = useState('');
+  const { requestStepUp, stepUpDialog } = useStepUp();
 
   useEffect(() => {
-    api<User>('/auth/me').then((user) => {
-      setName(user.name);
-      setBio(user.bio ?? '');
-      setEmail(user.email);
-    }).catch(() => {});
+    api<User>('/auth/me')
+      .then((user) => {
+        setName(user.name);
+        setBio(user.bio ?? '');
+        setEmail(user.email);
+      })
+      .catch((err) => {
+        console.error('Could not load your profile', err);
+        setError(err instanceof Error ? err.message : 'Could not load your profile');
+      });
   }, []);
 
   async function save(event: FormEvent) {
     event.preventDefault();
     setError('');
     setSaved(false);
+    // Changing the password is credential-sensitive: the API requires the
+    // current password (or an authenticator code) in the same request.
+    const proof = password ? await requestStepUp('change your password') : null;
+    if (password && !proof) return;
     try {
       await api('/auth/profile', {
         method: 'PATCH',
         body: JSON.stringify({
           name,
           bio,
-          ...(password ? { password } : {}),
+          ...(password ? { password, ...proof } : {}),
         }),
       });
       setPassword('');
@@ -624,17 +780,18 @@ export function ProfileScreen() {
 
   return (
     <Screen title="Profile">
+      {stepUpDialog}
       <form onSubmit={save}>
         {error ? <Notice kind="error">{error}</Notice> : null}
         {saved ? <Notice kind="success">Profile updated.</Notice> : null}
         <table className="op-form">
           <tbody>
-            {field('Email', <Input value={email} disabled />)}
-            {field('Name', <Input value={name} onChange={(e) => setName(e.target.value)} required />)}
-            {field('Biographical info', <Textarea rows={4} value={bio} onChange={(e) => setBio(e.target.value)} />)}
+            {field('Email', <Input aria-label="Email" value={email} disabled />)}
+            {field('Name', <Input aria-label="Name" value={name} onChange={(e) => setName(e.target.value)} required />)}
+            {field('Biographical info', <Textarea aria-label="Biographical info" rows={4} value={bio} onChange={(e) => setBio(e.target.value)} />)}
             {field(
               'New password',
-              <Input type="password" value={password} onChange={(e) => setPassword(e.target.value)} autoComplete="new-password" />,
+              <Input aria-label="New password" type="password" value={password} onChange={(e) => setPassword(e.target.value)} autoComplete="new-password" />,
               'Leave blank to keep the current password.',
             )}
           </tbody>
@@ -651,13 +808,20 @@ function ApplicationPasswords() {
   const [name, setName] = useState('');
   const [created, setCreated] = useState('');
   const [error, setError] = useState('');
+  const { requestStepUp, stepUpDialog } = useStepUp();
 
   useEffect(() => {
-    api<typeof rows>('/auth/application-passwords').then(setRows).catch(() => {});
+    api<typeof rows>('/auth/application-passwords')
+      .then(setRows)
+      .catch((err) => {
+        console.error('Could not load application passwords', err);
+        setError(err instanceof Error ? err.message : 'Could not load application passwords');
+      });
   }, []);
 
   return (
     <div className="mt-6">
+      {stepUpDialog}
       <h2 className="mb-2">Application passwords</h2>
       <p className="op-description">
         Use these with HTTP Basic auth (email and the password) on the REST API. The password is shown once.
@@ -665,16 +829,18 @@ function ApplicationPasswords() {
       {error ? <Notice kind="error">{error}</Notice> : null}
       {created ? <Notice kind="success">New password: {created}</Notice> : null}
       <div className="mb-3 flex gap-2">
-        <Input placeholder="Name" value={name} onChange={(e) => setName(e.target.value)} />
+        <Input aria-label="Application password name" placeholder="Name" value={name} onChange={(e) => setName(e.target.value)} />
         <Button
           type="button"
           onClick={async () => {
+            const proof = await requestStepUp('create an application password');
+            if (!proof) return;
             setError('');
             setCreated('');
             try {
               const row = await api<{ id: string; name: string; createdAt: string; password: string }>(
                 '/auth/application-passwords',
-                { method: 'POST', body: JSON.stringify({ name: name || 'API' }) },
+                { method: 'POST', body: JSON.stringify({ name: name || 'API', ...proof }) },
               );
               setCreated(row.password);
               setName('');
@@ -707,8 +873,14 @@ function ApplicationPasswords() {
                   type="button"
                   className="is-delete"
                   onClick={async () => {
-                    await api(`/auth/application-passwords/${row.id}`, { method: 'DELETE' });
-                    setRows((current) => current.filter((item) => item.id !== row.id));
+                    if (!confirm(`Revoke the ${row.name} application password?`)) return;
+                    setError('');
+                    try {
+                      await api(`/auth/application-passwords/${encodeURIComponent(row.id)}`, { method: 'DELETE' });
+                      setRows((current) => current.filter((item) => item.id !== row.id));
+                    } catch (err) {
+                      setError(err instanceof Error ? err.message : 'Could not revoke the application password');
+                    }
                   }}
                 >
                   Revoke
@@ -737,7 +909,9 @@ export function AddUserScreen() {
           setForm((current) => ({ ...current, role }));
         }
       })
-      .catch(() => {});
+      .catch((err) =>
+        console.error('Could not load the default role; keeping Author', err),
+      );
   }, []);
   const [error, setError] = useState('');
   const [done, setDone] = useState(false);
@@ -765,12 +939,12 @@ export function AddUserScreen() {
       <form onSubmit={create}>
         <table className="op-form">
           <tbody>
-            {field('Name', <Input required value={form.name} onChange={(e) => setForm({ ...form, name: e.target.value })} />)}
-            {field('Email', <Input required type="email" value={form.email} onChange={(e) => setForm({ ...form, email: e.target.value })} />)}
-            {field('Password', <Input required type="password" minLength={8} value={form.password} onChange={(e) => setForm({ ...form, password: e.target.value })} />)}
+            {field('Name', <Input aria-label="Name" required value={form.name} onChange={(e) => setForm({ ...form, name: e.target.value })} />)}
+            {field('Email', <Input aria-label="Email" required type="email" value={form.email} onChange={(e) => setForm({ ...form, email: e.target.value })} />)}
+            {field('Password', <Input aria-label="Password" required type="password" minLength={8} value={form.password} onChange={(e) => setForm({ ...form, password: e.target.value })} />)}
             {field(
               'Role',
-              <Select value={form.role} onChange={(e) => setForm({ ...form, role: e.target.value })}>
+              <Select aria-label="Role" value={form.role} onChange={(e) => setForm({ ...form, role: e.target.value })}>
                 <option value="ADMIN">Administrator</option>
                 <option value="EDITOR">Editor</option>
                 <option value="AUTHOR">Author</option>
@@ -862,7 +1036,7 @@ export function ImportScreen() {
         for (let attempt = 0; attempt < 60; attempt += 1) {
           await new Promise((resolve) => setTimeout(resolve, 500));
           const job = await api<{ status: string; progress: number; total: number; message?: string; result?: { imported?: number } }>(
-            `/tools/imports/${started.jobId}`,
+            `/tools/imports/${encodeURIComponent(started.jobId)}`,
           );
           setMessage(`${job.message || job.status} (${job.progress}/${job.total})`);
           if (job.status === 'DONE') {
@@ -902,15 +1076,15 @@ export function ImportScreen() {
       {error ? <Notice kind="error">{error}</Notice> : null}
       {message ? <Notice kind="success">{message}</Notice> : null}
       <p>Upload an OpenPress export (.json) or a WordPress WXR file (.xml). WXR imports keep private, password, and scheduled posts, and show progress while attachments and comments come in.</p>
-      <input type="file" accept="application/json,.json,application/xml,.xml,text/xml" onChange={(e) => onFile(e.target.files?.[0])} />
+      <input aria-label="Import file" type="file" accept="application/json,.json,application/xml,.xml,text/xml" onChange={(e) => onFile(e.target.files?.[0])} />
       <div className="mt-4 max-w-lg space-y-2">
         <p className="op-description">JSON field mapper. Leave blank when the file already uses title, slug, and html or body. EmDash dumps and {'{ records, mapping }'} files are both accepted.</p>
         <Label>Title field</Label>
-        <Input value={mapTitle} onChange={(e) => setMapTitle(e.target.value)} placeholder="headline" />
+        <Input aria-label="Title field" value={mapTitle} onChange={(e) => setMapTitle(e.target.value)} placeholder="headline" />
         <Label>Body field</Label>
-        <Input value={mapBody} onChange={(e) => setMapBody(e.target.value)} placeholder="html" />
+        <Input aria-label="Body field" value={mapBody} onChange={(e) => setMapBody(e.target.value)} placeholder="html" />
         <Label>Slug field</Label>
-        <Input value={mapSlug} onChange={(e) => setMapSlug(e.target.value)} placeholder="slug" />
+        <Input aria-label="Slug field" value={mapSlug} onChange={(e) => setMapSlug(e.target.value)} placeholder="slug" />
       </div>
     </Screen>
   );
@@ -930,7 +1104,7 @@ export function ExportScreen() {
         let totalPages = 1;
         do {
           const batch = await api<Paginated<Content>>(
-            `/content?type=${type}&perPage=50&page=${page}`,
+            `/content?type=${encodeURIComponent(type)}&perPage=50&page=${encodeURIComponent(String(page))}`,
           );
           items.push(...batch.items);
           totalPages = batch.totalPages;
@@ -969,18 +1143,24 @@ export function ExportScreen() {
         type="button"
         variant="secondary"
         onClick={async () => {
-          const res = await apiFetch('/tools/export/wxr');
-          if (!res.ok) {
-            setError('WXR export failed');
-            return;
+          setError('');
+          try {
+            const res = await apiFetch('/tools/export/wxr');
+            if (!res.ok) {
+              setError('WXR export failed');
+              return;
+            }
+            const blob = await res.blob();
+            const url = URL.createObjectURL(blob);
+            const link = document.createElement('a');
+            link.href = url;
+            link.download = 'openpress-export.xml';
+            link.click();
+            URL.revokeObjectURL(url);
+          } catch (err) {
+            console.error('WXR export failed', err);
+            setError(err instanceof Error ? err.message : 'WXR export failed');
           }
-          const blob = await res.blob();
-          const url = URL.createObjectURL(blob);
-          const link = document.createElement('a');
-          link.href = url;
-          link.download = 'openpress-export.xml';
-          link.click();
-          URL.revokeObjectURL(url);
         }}
       >
         Download WXR
@@ -1094,13 +1274,20 @@ export function PersonalDataScreen({ mode }: { mode: 'export' | 'erase' }) {
           `Export downloaded (${data.counts.posts} posts, ${data.counts.pages} pages, ${data.counts.comments} comments, ${data.counts.media} files).`,
         );
       } else {
-        const users = await api<User[]>('/users');
-        const user = users.find((item) => item.email.toLowerCase() === email.trim().toLowerCase());
+        // Search server-side and accept either the paginated object shape
+        // ({items,total,page,perPage,totalPages}) or a bare array.
+        const data = await api<unknown>(
+          `/users?search=${encodeURIComponent(email.trim())}&page=1&perPage=100`,
+        );
+        const user = listItems<User>(data).find(
+          (item) => item.email.toLowerCase() === email.trim().toLowerCase(),
+        );
         if (!user) {
           setError('No user with that email.');
           return;
         }
-        await api(`/users/${user.id}`, { method: 'DELETE' });
+        if (!confirm(`Erase the account for ${user.email}? This cannot be undone.`)) return;
+        await api(`/users/${encodeURIComponent(user.id)}`, { method: 'DELETE' });
         setMessage('The account was erased.');
       }
     } catch (err) {
@@ -1117,7 +1304,7 @@ export function PersonalDataScreen({ mode }: { mode: 'export' | 'erase' }) {
           <tbody>
             {field(
               'Email address',
-              <Input type="email" required value={email} onChange={(e) => setEmail(e.target.value)} />,
+              <Input aria-label="Email address" type="email" required value={email} onChange={(e) => setEmail(e.target.value)} />,
               mode === 'erase'
                 ? 'This deletes the account. Accounts that still own content or media cannot be deleted.'
                 : 'Downloads every post, page, comment, and uploaded file for that account.',
@@ -1132,16 +1319,25 @@ export function PersonalDataScreen({ mode }: { mode: 'export' | 'erase' }) {
 
 export function WritingSettings() {
   const [categories, setCategories] = useState<Category[]>([]);
+  const [error, setError] = useState('');
   useEffect(() => {
-    api<Category[]>('/taxonomy/categories').then(setCategories).catch(() => {});
+    api<Category[]>('/taxonomy/categories')
+      .then(setCategories)
+      .catch((err) => {
+        console.error('Could not load categories', err);
+        setError(err instanceof Error ? err.message : 'Could not load categories');
+      });
   }, []);
   return (
-    <SettingsForm title="Writing Settings">
+    <>
+      {error ? <Notice kind="error">{error}</Notice> : null}
+      <SettingsForm title="Writing Settings">
       {(settings, set) => (
         <>
           {field(
             'Default category',
             <Select
+              aria-label="Default category"
               value={String(settings.defaultCategoryId ?? '')}
               onChange={(e) => set({ defaultCategoryId: e.target.value || null })}
             >
@@ -1155,24 +1351,32 @@ export function WritingSettings() {
           )}
         </>
       )}
-    </SettingsForm>
+      </SettingsForm>
+    </>
   );
 }
 
 export function ReadingSettings() {
   const [pages, setPages] = useState<Content[]>([]);
+  const [error, setError] = useState('');
   useEffect(() => {
     api<Paginated<Content>>('/content?type=PAGE&status=PUBLISHED&perPage=50')
       .then((data) => setPages(data.items))
-      .catch(() => {});
+      .catch((err) => {
+        console.error('Could not load pages', err);
+        setError(err instanceof Error ? err.message : 'Could not load pages');
+      });
   }, []);
   return (
-    <SettingsForm title="Reading Settings">
+    <>
+      {error ? <Notice kind="error">{error}</Notice> : null}
+      <SettingsForm title="Reading Settings">
       {(settings, set) => (
         <>
           {field(
             'Your homepage displays',
             <Select
+              aria-label="Your homepage displays"
               value={settings.homepageType}
               onChange={(e) =>
                 set({ homepageType: e.target.value as SiteSettings['homepageType'] })
@@ -1186,6 +1390,7 @@ export function ReadingSettings() {
             ? field(
                 'Homepage',
                 <Select
+                  aria-label="Homepage"
                   value={settings.homepageId ?? ''}
                   onChange={(e) => set({ homepageId: e.target.value || null })}
                 >
@@ -1201,6 +1406,7 @@ export function ReadingSettings() {
           {field(
             'Blog pages show at most',
             <Input
+              aria-label="Blog pages show at most"
               type="number"
               min={1}
               max={50}
@@ -1210,7 +1416,8 @@ export function ReadingSettings() {
           )}
         </>
       )}
-    </SettingsForm>
+      </SettingsForm>
+    </>
   );
 }
 
@@ -1278,6 +1485,7 @@ export function MediaSettings() {
           {field(
             'Thumbnail size',
             <Input
+              aria-label="Thumbnail size"
               type="number"
               value={Number(settings.thumbnailSize ?? 150)}
               onChange={(e) => set({ thumbnailSize: Number(e.target.value) })}
@@ -1287,6 +1495,7 @@ export function MediaSettings() {
           {field(
             'Medium size',
             <Input
+              aria-label="Medium size"
               type="number"
               value={Number(settings.mediumSize ?? 300)}
               onChange={(e) => set({ mediumSize: Number(e.target.value) })}
@@ -1295,6 +1504,7 @@ export function MediaSettings() {
           {field(
             'Large size',
             <Input
+              aria-label="Large size"
               type="number"
               value={Number(settings.largeSize ?? 1024)}
               onChange={(e) => set({ largeSize: Number(e.target.value) })}
@@ -1314,6 +1524,7 @@ export function PermalinkSettings() {
         field(
           'Permalink structure',
           <Select
+            aria-label="Permalink structure"
             value={String(settings.permalinkStructure ?? '/%postname%/')}
             onChange={(e) => set({ permalinkStructure: e.target.value })}
           >
@@ -1334,9 +1545,17 @@ export function PermalinkSettings() {
 
 function RewriteConflicts() {
   const [conflicts, setConflicts] = useState<{ path: string; rules: string[] }[]>([]);
+  const [error, setError] = useState('');
   useEffect(() => {
-    api<{ path: string; rules: string[] }[]>('/rewrite/conflicts').then(setConflicts).catch(() => setConflicts([]));
+    api<{ path: string; rules: string[] }[]>('/rewrite/conflicts')
+      .then(setConflicts)
+      .catch((err) => {
+        console.error('Could not check rewrite conflicts', err);
+        setConflicts([]);
+        setError(err instanceof Error ? err.message : 'Could not check rewrite conflicts');
+      });
   }, []);
+  if (error) return <Notice kind="error">{error}</Notice>;
   if (!conflicts.length) return null;
   return (
     <Notice kind="warning">
@@ -1347,17 +1566,24 @@ function RewriteConflicts() {
 
 export function PrivacySettings() {
   const [pages, setPages] = useState<Content[]>([]);
+  const [error, setError] = useState('');
   useEffect(() => {
     api<Paginated<Content>>('/content?type=PAGE&perPage=50')
       .then((data) => setPages(data.items))
-      .catch(() => {});
+      .catch((err) => {
+        console.error('Could not load pages', err);
+        setError(err instanceof Error ? err.message : 'Could not load pages');
+      });
   }, []);
   return (
-    <SettingsForm title="Privacy Settings">
+    <>
+      {error ? <Notice kind="error">{error}</Notice> : null}
+      <SettingsForm title="Privacy Settings">
       {(settings, set) =>
         field(
           'Privacy policy page',
           <Select
+            aria-label="Privacy policy page"
             value={String(settings.privacyPageId ?? '')}
             onChange={(e) => set({ privacyPageId: e.target.value || null })}
           >
@@ -1370,12 +1596,26 @@ export function PrivacySettings() {
           </Select>,
         )
       }
-    </SettingsForm>
+      </SettingsForm>
+    </>
   );
 }
 
 type WidgetItem = { id: string; type: string; title: string; text?: string };
 type WidgetAreas = Record<string, WidgetItem[]>;
+
+function parseWidgetAreas(settings: SiteSettings): WidgetAreas {
+  const stored = (settings.widgets ?? {}) as WidgetAreas;
+  const next: WidgetAreas = { sidebar: [], footer: [] };
+  for (const [key, value] of Object.entries(stored)) {
+    if (!Array.isArray(value)) continue;
+    next[key] = value.map((item, index) => ({
+      ...item,
+      id: item.id || `${key}-${index}-${item.type}`,
+    }));
+  }
+  return next;
+}
 
 const WIDGET_TYPES = [
   { type: 'search', title: 'Search' },
@@ -1392,40 +1632,65 @@ export function WidgetsScreen() {
   const [area, setArea] = useState('sidebar');
   const [areaIds, setAreaIds] = useState<string[]>(['sidebar', 'footer']);
   const [pluginWidgets, setPluginWidgets] = useState<{ type: string; title: string }[]>([]);
-  const [dragId, setDragId] = useState<string | null>(null);
+  // Ref, not state: a fast drag can fire drop before a state update from
+  // dragstart has flushed, and the drop handler would read a stale null.
+  const dragIdRef = useRef<string | null>(null);
+  const [error, setError] = useState('');
+  // Latest areas/settings in refs, updated synchronously on every mutation:
+  // rapid consecutive adds/drags/deletes must build on the previous change,
+  // not on the render closure captured before the first save finished.
+  const areasRef = useRef<WidgetAreas>({ sidebar: [], footer: [] });
+  const serverAreasRef = useRef<WidgetAreas>({ sidebar: [], footer: [] });
+  const settingsRef = useRef<SiteSettings | null>(null);
+  // PUTs are serialized through this chain so snapshots can never land on
+  // the server out of order and overwrite a newer change with an older one.
+  const saveQueueRef = useRef<Promise<void>>(Promise.resolve());
+  const saveGenRef = useRef(0);
+  const failedGenRef = useRef(0);
+  const widgetSeqRef = useRef(0);
+
+  function applyAreas(next: WidgetAreas) {
+    areasRef.current = next;
+    setAreas(next);
+  }
+
+  function applySettings(next: SiteSettings) {
+    settingsRef.current = next;
+    setSettings(next);
+  }
 
   useEffect(() => {
     api<{ widgets?: { type: string; name: string }[] }>('/plugins/registry')
       .then((registry) =>
         setPluginWidgets((registry.widgets ?? []).map((widget) => ({ type: widget.type, title: widget.name }))),
       )
-      .catch(() => setPluginWidgets([]));
+      .catch((err) => {
+        console.error('Could not load plugin widgets', err);
+        setPluginWidgets([]);
+      });
     let cancelled = false;
     async function load() {
       for (let attempt = 0; attempt < 3; attempt += 1) {
         try {
           const loaded = await api<SiteSettings>('/settings');
           if (cancelled) return;
-          setSettings(loaded);
-          const stored = (loaded.widgets ?? {}) as WidgetAreas;
-          const next: WidgetAreas = { sidebar: [], footer: [] };
-          for (const [key, value] of Object.entries(stored)) {
-            if (!Array.isArray(value)) continue;
-            next[key] = value.map((item, index) => ({
-              ...item,
-              id: item.id || `${key}-${index}-${item.type}`,
-            }));
-          }
-          setAreas(next);
+          applySettings(loaded);
+          const next = parseWidgetAreas(loaded);
+          serverAreasRef.current = next;
+          applyAreas(next);
           if (loaded.activeTheme && loaded.activeTheme !== 'default') {
-            const theme = await api<{ widgetAreas?: string[] }>(`/themes/installed/${loaded.activeTheme}`);
+            const theme = await api<{ widgetAreas?: string[] }>(`/themes/installed/${encodeURIComponent(loaded.activeTheme)}`);
             if (cancelled) return;
             const ids = theme.widgetAreas?.length ? theme.widgetAreas : ['sidebar', 'footer'];
             setAreaIds(ids);
             setArea(ids[0] || 'sidebar');
           }
           return;
-        } catch {
+        } catch (err) {
+          console.error('Could not load widget settings', err);
+          if (attempt === 2 && !cancelled) {
+            setError(err instanceof Error ? err.message : 'Could not load widget settings');
+          }
           await new Promise((resolve) => setTimeout(resolve, 400));
         }
       }
@@ -1436,40 +1701,78 @@ export function WidgetsScreen() {
     };
   }, []);
 
-  async function save(next: WidgetAreas = areas) {
-    if (!settings) return;
-    const updated = await api<SiteSettings>('/settings', {
-      method: 'PUT',
-      body: JSON.stringify({ widgets: next }),
-    });
-    setSettings(updated);
-    setAreas(next);
-    setSaved(true);
+  async function resyncWidgets() {
+    try {
+      const loaded = await api<SiteSettings>('/settings');
+      applySettings(loaded);
+      const next = parseWidgetAreas(loaded);
+      serverAreasRef.current = next;
+      applyAreas(next);
+    } catch (err) {
+      console.error('Could not resync widgets', err);
+    }
+  }
+
+  function save(next: WidgetAreas = areasRef.current): Promise<void> {
+    if (!settingsRef.current) return Promise.resolve();
+    // Optimistic: the change is visible (and is the base for the next rapid
+    // mutation) immediately, before the PUT completes.
+    applyAreas(next);
+    setError('');
+    setSaved(false);
+    const gen = ++saveGenRef.current;
+    const run = async () => {
+      // Snapshots queued behind a failed save were built on state the server
+      // never accepted; drop them instead of resurrecting phantom widgets.
+      if (gen <= failedGenRef.current) return;
+      try {
+        const updated = await api<SiteSettings>('/settings', {
+          method: 'PUT',
+          body: JSON.stringify({ widgets: next }),
+        });
+        serverAreasRef.current = next;
+        applySettings(updated);
+        if (gen === saveGenRef.current) setSaved(true);
+      } catch (err) {
+        console.error('Could not save widgets', err);
+        failedGenRef.current = saveGenRef.current;
+        // Roll back to the last server-accepted state right away so further
+        // clicks build on real state, then resync from the server.
+        applyAreas(serverAreasRef.current);
+        setSaved(false);
+        setError(err instanceof Error ? err.message : 'Could not save widgets');
+        void resyncWidgets();
+      }
+    };
+    saveQueueRef.current = saveQueueRef.current.then(run, run);
+    return saveQueueRef.current;
   }
 
   function locate(id: string) {
     for (const areaId of areaIds) {
-      const index = (areas[areaId] ?? []).findIndex((item) => item.id === id);
+      const index = (areasRef.current[areaId] ?? []).findIndex((item) => item.id === id);
       if (index >= 0) return { areaId, index };
     }
     return null;
   }
 
   function moveWidget(targetArea: string, targetId: string | null) {
+    const dragId = dragIdRef.current;
     if (!dragId) return;
     const from = locate(dragId);
     if (!from) return;
+    const current = areasRef.current;
     const next: WidgetAreas = {};
-    for (const areaId of new Set([...areaIds, ...Object.keys(areas)])) {
-      next[areaId] = [...(areas[areaId] ?? [])];
+    for (const areaId of new Set([...areaIds, ...Object.keys(current)])) {
+      next[areaId] = [...(current[areaId] ?? [])];
     }
     const [moved] = next[from.areaId].splice(from.index, 1);
     const list = next[targetArea] ?? [];
     const to = targetId ? list.findIndex((item) => item.id === targetId) : list.length;
     list.splice(to < 0 ? list.length : to, 0, moved);
     next[targetArea] = list;
-    setDragId(null);
-    save(next).catch(() => {});
+    dragIdRef.current = null;
+    void save(next);
   }
 
   return (
@@ -1477,6 +1780,7 @@ export function WidgetsScreen() {
       title="Widgets"
       help="Add widgets to a theme area, then drag the handle to reorder them or move them to another area. Titles and text widgets stay in site settings."
     >
+      {error ? <Notice kind="error">{error}</Notice> : null}
       {saved ? <Notice kind="success">Widgets saved.</Notice> : null}
       <div className="op-split">
         <div className="op-postbox">
@@ -1489,15 +1793,22 @@ export function WidgetsScreen() {
                   type="button"
                   variant="secondary"
                   disabled={!settings}
-                  onClick={() =>
-                    save({
-                      ...areas,
+                  onClick={() => {
+                    const current = areasRef.current;
+                    widgetSeqRef.current += 1;
+                    void save({
+                      ...current,
                       [area]: [
-                        ...(areas[area] ?? []),
-                        { id: `${widget.type}-${Date.now()}`, type: widget.type, title: widget.title, text: '' },
+                        ...(current[area] ?? []),
+                        {
+                          id: `${widget.type}-${Date.now()}-${widgetSeqRef.current}`,
+                          type: widget.type,
+                          title: widget.title,
+                          text: '',
+                        },
                       ],
-                    })
-                  }
+                    });
+                  }}
                 >
                   Add
                 </Button>
@@ -1507,7 +1818,7 @@ export function WidgetsScreen() {
         </div>
         <div>
           <div className="op-tablenav">
-            <Select value={area} onChange={(e) => setArea(e.target.value)}>
+            <Select aria-label="Widget area" value={area} onChange={(e) => setArea(e.target.value)}>
               {areaIds.map((id) => (
                 <option key={id} value={id}>{id}</option>
               ))}
@@ -1532,7 +1843,14 @@ export function WidgetsScreen() {
                     key={widget.id}
                     className="op-postbox"
                     draggable
-                    onDragStart={() => setDragId(widget.id)}
+                    onDragStart={(event) => {
+                      dragIdRef.current = widget.id;
+                      event.dataTransfer.setData('text/plain', widget.id);
+                      event.dataTransfer.effectAllowed = 'move';
+                    }}
+                    onDragEnd={() => {
+                      dragIdRef.current = null;
+                    }}
                     onDragOver={(event) => event.preventDefault()}
                     onDrop={(event) => {
                       event.preventDefault();
@@ -1548,12 +1866,14 @@ export function WidgetsScreen() {
                       <button
                         type="button"
                         className="text-[13px] font-normal text-[#b32d2e]"
-                        onClick={() =>
-                          save({
-                            ...areas,
-                            [areaId]: (areas[areaId] ?? []).filter((_, i) => i !== index),
-                          })
-                        }
+                        onClick={() => {
+                          if (!confirm(`Delete the ${widget.title} widget?`)) return;
+                          const current = areasRef.current;
+                          void save({
+                            ...current,
+                            [areaId]: (current[areaId] ?? []).filter((_, i) => i !== index),
+                          });
+                        }}
                       >
                         Delete
                       </button>
@@ -1561,12 +1881,14 @@ export function WidgetsScreen() {
                     <div className="space-y-2 p-3">
                       <Label>Title</Label>
                       <Input
+                        aria-label={`${widget.title} title`}
                         value={widget.title}
                         onChange={(e) => {
-                          const list = (areas[areaId] ?? []).map((item, i) =>
+                          const current = areasRef.current;
+                          const list = (current[areaId] ?? []).map((item, i) =>
                             i === index ? { ...item, title: e.target.value } : item,
                           );
-                          setAreas({ ...areas, [areaId]: list });
+                          applyAreas({ ...current, [areaId]: list });
                           setSaved(false);
                         }}
                       />
@@ -1574,13 +1896,15 @@ export function WidgetsScreen() {
                         <>
                           <Label>Content</Label>
                           <Textarea
+                            aria-label={`${widget.title} content`}
                             rows={3}
                             value={widget.text ?? ''}
                             onChange={(e) => {
-                              const list = (areas[areaId] ?? []).map((item, i) =>
+                              const current = areasRef.current;
+                              const list = (current[areaId] ?? []).map((item, i) =>
                                 i === index ? { ...item, text: e.target.value } : item,
                               );
-                              setAreas({ ...areas, [areaId]: list });
+                              applyAreas({ ...current, [areaId]: list });
                               setSaved(false);
                             }}
                           />

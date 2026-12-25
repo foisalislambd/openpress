@@ -28,27 +28,47 @@ test('admin cookie session can publish, render, rotate, and log out', async ({ p
   await page.goto(`/${slug}`);
   await expect(page.getByRole('heading', { name: title })).toBeVisible();
 
-  const rotated = await page.evaluate(async (api) => {
-    const csrf = sessionStorage.getItem('op_csrf');
-    const res = await fetch(`${api}/api/auth/refresh`, {
-      method: 'POST',
-      credentials: 'include',
-      headers: {
-        'Content-Type': 'application/json',
-        'X-OpenPress-Client': 'web',
-        'X-OpenPress-CSRF': csrf ?? '',
-      },
-      body: '{}',
-    });
-    const data = (await res.json()) as { csrfToken?: string };
-    if (data.csrfToken) sessionStorage.setItem('op_csrf', data.csrfToken);
-    return res.status;
-  }, API);
-  expect(rotated).toBeLessThan(300);
-  const csrf = await page.evaluate(() => sessionStorage.getItem('op_csrf'));
+  const rotate = () =>
+    page.evaluate(async (api) => {
+      const csrfRes = await fetch(`${api}/api/auth/csrf`, {
+        credentials: 'include',
+        headers: { 'X-OpenPress-Client': 'web' },
+      });
+      const csrf = ((await csrfRes.json()) as { csrfToken?: string }).csrfToken;
+      const res = await fetch(`${api}/api/auth/refresh`, {
+        method: 'POST',
+        credentials: 'include',
+        headers: {
+          'Content-Type': 'application/json',
+          'X-OpenPress-Client': 'web',
+          'X-OpenPress-CSRF': csrf ?? '',
+        },
+        body: '{}',
+      });
+      const data = (await res.json()) as { csrfToken?: string };
+      return { status: res.status, csrfToken: data.csrfToken ?? csrf };
+    }, API);
+  const refreshCookie = async () =>
+    (await page.context().cookies(API)).find((cookie) => cookie.name === 'op_refresh')?.value;
+
+  const rotation = await rotate();
+  expect(rotation.status).toBeLessThan(300);
+  // The CSRF token must not be persisted in web storage.
+  expect(await page.evaluate(() => sessionStorage.getItem('op_csrf'))).toBeNull();
+  const second = await refreshCookie();
+  expect(second).toBeTruthy();
+  expect(second).not.toBe(issued?.value);
+
+  // Rotate a second time. The first token is now two generations old:
+  // outside the 30s concurrent-tab grace that only covers the immediately
+  // previous token, so replaying it is reuse and must be rejected.
+  const rotation2 = await rotate();
+  expect(rotation2.status).toBeLessThan(300);
+  const csrf = rotation2.csrfToken;
   expect(csrf).toBeTruthy();
-  const current = (await page.context().cookies(API)).find((cookie) => cookie.name === 'op_refresh')?.value;
+  const current = await refreshCookie();
   expect(current).toBeTruthy();
+  expect(current).not.toBe(second);
   expect(current).not.toBe(issued?.value);
 
   const isolated = await request.newContext();
@@ -62,6 +82,27 @@ test('admin cookie session can publish, render, rotate, and log out', async ({ p
   });
   expect(reused.status()).toBe(401);
 
+  // Reuse revokes the whole session family: even the current token dies.
+  const familyRevoked = await isolated.post(`${API}/api/auth/refresh`, {
+    headers: {
+      'Content-Type': 'application/json',
+      Cookie: `op_refresh=${current}; op_csrf=${csrf}`,
+      'X-OpenPress-CSRF': csrf as string,
+    },
+    data: {},
+  });
+  expect(familyRevoked.status()).toBe(401);
+
+  // Sign in again to exercise the logout flow on a live session.
+  await page.goto('/admin/login');
+  await page.locator('#email').fill('admin@openpress.local');
+  await page.locator('#password').fill('admin12345');
+  await page.getByRole('button', { name: 'Log In' }).click();
+  await expect(page.getByText('Howdy, Admin')).toBeVisible();
+  const live = await refreshCookie();
+  expect(live).toBeTruthy();
+  expect(live).not.toBe(current);
+
   await page.goto('/admin');
   await page.getByText('Howdy, Admin').hover();
   await page.getByRole('menuitem', { name: 'Log Out' }).click();
@@ -72,7 +113,7 @@ test('admin cookie session can publish, render, rotate, and log out', async ({ p
   const revoked = await isolated.post(`${API}/api/auth/refresh`, {
     headers: {
       'Content-Type': 'application/json',
-      Cookie: `op_refresh=${current}; op_csrf=${csrf}`,
+      Cookie: `op_refresh=${live}; op_csrf=${csrf}`,
       'X-OpenPress-CSRF': csrf as string,
     },
     data: {},

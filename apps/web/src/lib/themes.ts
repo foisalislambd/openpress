@@ -15,8 +15,10 @@ const builtInThemes: Record<string, ThemeDefinition> = {
 export async function resolveTheme(id: string): Promise<ThemeDefinition> {
   if (builtInThemes[id]) return builtInThemes[id];
   try {
-    const res = await fetch(`${API_URL}/api/themes/installed/${id}`, {
-      next: { revalidate: 10 },
+    const res = await fetch(`${API_URL}/api/themes/installed/${encodeURIComponent(id)}`, {
+      // No data cache: theme activation/update must take effect on the
+      // next load (settings already point at the new theme by then).
+      cache: 'no-store',
     });
     if (res.ok) {
       const manifest = (await res.json()) as Omit<
@@ -41,8 +43,8 @@ export async function resolveTheme(id: string): Promise<ThemeDefinition> {
         return buildRuntimeTheme(manifest as RuntimeThemeManifest);
       }
     }
-  } catch {
-    // fall through to default
+  } catch (err) {
+    console.error(`Failed to resolve theme "${id}"; using the default theme.`, err);
   }
   return defaultTheme;
 }

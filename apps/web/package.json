@@ -1,6 +1,6 @@
 {
   "name": "@openpress/web",
-  "version": "1.0.8",
+  "version": "1.1.0",
   "private": true,
   "scripts": {
     "dev": "next dev -p 3000",
@@ -9,9 +9,6 @@
     "lint": "eslint"
   },
   "dependencies": {
-    "@blocknote/core": "^0.31.0",
-    "@blocknote/mantine": "^0.31.0",
-    "@blocknote/react": "^0.31.0",
     "@openpress/shared": "workspace:*",
     "@openpress/theme-default": "workspace:*",
     "@simplewebauthn/browser": "^14.0.0",
@@ -28,5 +25,6 @@
     "eslint-config-next": "16.4.6",
     "tailwindcss": "^4",
     "typescript": "^5"
-  }
+  },
+  "license": "MIT AND GPL-2.0-or-later"
 }

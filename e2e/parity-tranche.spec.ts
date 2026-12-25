@@ -11,7 +11,12 @@ async function login(page: Page) {
 }
 
 async function headers(page: Page) {
-  const csrf = await page.evaluate(() => sessionStorage.getItem('op_csrf'));
+  // CSRF token is memory-only in the web app; fetch a fresh one bound to
+  // this browser context's cookies instead of reading web storage.
+  const res = await page.request.get(`${API}/api/auth/csrf`, {
+    headers: { 'X-OpenPress-Client': 'web' },
+  });
+  const csrf = ((await res.json()) as { csrfToken?: string }).csrfToken;
   return {
     'Content-Type': 'application/json',
     'X-OpenPress-Client': 'web',

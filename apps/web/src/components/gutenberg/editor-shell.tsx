@@ -70,6 +70,7 @@ export function EditorShell({
   const [focus, setFocus] = useState(false);
   const [styles, setStyles] = useState<{ block: string; name: string; label: string }[]>([]);
   const [pluginBlocks, setPluginBlocks] = useState(0);
+  const [loadError, setLoadError] = useState('');
 
   useEffect(() => {
     api<{ blocks?: { pluginId: string; name: string; title: string; description?: string; editor?: boolean; attributes?: { key: string; type?: 'string' | 'number' | 'boolean'; label?: string }[] }[] }>(
@@ -99,14 +100,20 @@ export function EditorShell({
         }
         setPluginBlocks((count) => count + 1);
       })
-      .catch(() => {});
+      .catch((err) => {
+        console.error('Could not load plugin blocks', err);
+        setLoadError(err instanceof Error ? err.message : 'Could not load plugin blocks');
+      });
     api<{ activeTheme?: string }>('/settings')
       .then(async (settings) => {
         if (!settings.activeTheme || settings.activeTheme === 'default') return;
-        const theme = await api<{ styles?: { block: string; name: string; label: string }[] }>(`/themes/installed/${settings.activeTheme}`);
+        const theme = await api<{ styles?: { block: string; name: string; label: string }[] }>(`/themes/installed/${encodeURIComponent(settings.activeTheme)}`);
         setStyles(theme.styles ?? []);
       })
-      .catch(() => {});
+      .catch((err) => {
+        console.error('Could not load theme block styles', err);
+        setLoadError(err instanceof Error ? err.message : 'Could not load theme block styles');
+      });
   }, []);
   const [more, setMore] = useState(false);
   const history = useRef<CanvasBlock[][]>([]);
@@ -193,7 +200,10 @@ export function EditorShell({
           const created = asBlocks(pattern.content);
           commit((current) => created.reduce((list, block) => insertAfter(list, after, block), current));
         })
-        .catch(() => {});
+        .catch((err) => {
+          console.error('Could not insert the pattern', err);
+          setLoadError(err instanceof Error ? err.message : 'Could not insert the pattern');
+        });
       return;
     }
     const block = createBlock(type);
@@ -257,7 +267,16 @@ export function EditorShell({
           </span>
         </div>
       </header>
-      {notices ? <div className="op-gb-notices">{notices}</div> : null}
+      {notices || loadError ? (
+        <div className="op-gb-notices">
+          {loadError ? (
+            <p className="op-notice is-error" role="alert">
+              {loadError}
+            </p>
+          ) : null}
+          {notices}
+        </div>
+      ) : null}
       <div className="op-gb-body">
         {inserter && !focus ? (
           <Inserter onInsert={(type) => insert(type)} />

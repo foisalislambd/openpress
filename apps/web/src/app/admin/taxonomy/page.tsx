@@ -13,8 +13,12 @@ export default function TaxonomyPage() {
   const [error, setError] = useState('');
 
   const load = useCallback(() => {
-    api<Category[]>('/taxonomy/categories').then(setCategories).catch(() => {});
-    api<Tag[]>('/taxonomy/tags').then(setTags).catch(() => {});
+    api<Category[]>('/taxonomy/categories')
+      .then(setCategories)
+      .catch((err) => setError(err instanceof Error ? err.message : 'Could not load categories'));
+    api<Tag[]>('/taxonomy/tags')
+      .then(setTags)
+      .catch((err) => setError(err instanceof Error ? err.message : 'Could not load tags'));
   }, []);
 
   useEffect(load, [load]);
@@ -100,9 +104,16 @@ export default function TaxonomyPage() {
                   </span>
                 </div>
                 <button
+                  type="button"
                   onClick={async () => {
-                    await api(`/taxonomy/categories/${c.id}`, { method: 'DELETE' });
-                    load();
+                    if (!confirm(`Delete the ${c.name} category?`)) return;
+                    setError('');
+                    try {
+                      await api(`/taxonomy/categories/${encodeURIComponent(c.id)}`, { method: 'DELETE' });
+                      load();
+                    } catch (err) {
+                      setError(err instanceof Error ? err.message : 'Could not delete the category');
+                    }
                   }}
                   className="text-xs text-zinc-500 hover:text-red-600"
                 >
@@ -137,9 +148,16 @@ export default function TaxonomyPage() {
               >
                 {t.name}
                 <button
+                  type="button"
                   onClick={async () => {
-                    await api(`/taxonomy/tags/${t.id}`, { method: 'DELETE' });
-                    load();
+                    if (!confirm(`Delete the ${t.name} tag?`)) return;
+                    setError('');
+                    try {
+                      await api(`/taxonomy/tags/${encodeURIComponent(t.id)}`, { method: 'DELETE' });
+                      load();
+                    } catch (err) {
+                      setError(err instanceof Error ? err.message : 'Could not delete the tag');
+                    }
                   }}
                   className="text-zinc-400 hover:text-red-600"
                   aria-label={`Delete ${t.name}`}

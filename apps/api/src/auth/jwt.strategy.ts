@@ -5,6 +5,7 @@ import { ExtractJwt, Strategy } from 'passport-jwt';
 import type { Request } from 'express';
 import { DbService } from '../db/db.service';
 import { ACCESS_COOKIE, readCookie } from './session-cookie';
+import { validateSessionClaims } from './session-token';
 
 export interface JwtPayload {
   sub: string;
@@ -31,16 +32,12 @@ export class JwtStrategy extends PassportStrategy(Strategy) {
   }
 
   async validate(payload: JwtPayload) {
-    if (payload.purpose && payload.purpose !== 'access') {
-      throw new UnauthorizedException();
-    }
-    if (payload.sid) {
-      const session = await this.db.one<{ id: string }>(
-        'SELECT id FROM user_sessions WHERE id = $1 AND "userId" = $2 AND "revokedAt" IS NULL',
-        [payload.sid, payload.sub],
-      );
-      if (!session) throw new UnauthorizedException();
-    }
+    // Only a live access session counts. MFA tickets, OAuth state
+    // tokens, legacy tokens without purpose/sid, revoked sessions,
+    // and sessions past the absolute lifetime are all rejected; the
+    // shared helper keeps every other surface consistent with this.
+    const claims = await validateSessionClaims(this.db, payload);
+    if (!claims) throw new UnauthorizedException();
     return payload;
   }
 }

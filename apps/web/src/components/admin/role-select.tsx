@@ -4,10 +4,22 @@ import { useEffect, useState } from 'react';
 import { api } from '@/lib/client-api';
 import { Select } from '@/components/ui';
 
-export function RoleSelect({ value, onChange }: { value: string; onChange: (role: string) => void }) {
+export function RoleSelect({
+  value,
+  onChange,
+  label = 'Role',
+}: {
+  value: string;
+  onChange: (role: string) => void;
+  label?: string;
+}) {
   const [roles, setRoles] = useState<{ slug: string; label: string }[]>([]);
   useEffect(() => {
-    api<{ slug: string; label: string }[]>('/roles').then(setRoles).catch(() => {});
+    api<{ slug: string; label: string }[]>('/roles')
+      .then(setRoles)
+      .catch((err) =>
+        console.error('Could not load roles; showing the built-in roles', err),
+      );
   }, []);
   const options = roles.length
     ? roles
@@ -19,7 +31,7 @@ export function RoleSelect({ value, onChange }: { value: string; onChange: (role
         { slug: 'SUBSCRIBER', label: 'Subscriber' },
       ];
   return (
-    <Select value={value} onChange={(event) => onChange(event.target.value)}>
+    <Select aria-label={label} value={value} onChange={(event) => onChange(event.target.value)}>
       {options.map((role) => (
         <option key={role.slug} value={role.slug}>
           {role.label}

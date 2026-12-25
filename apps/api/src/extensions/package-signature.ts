@@ -15,17 +15,38 @@ export interface PackageSignature {
 
 const SIG_NAME = 'openpress-signature.json';
 
-/** Stable hash of every file except the signature itself. */
+/**
+ * Stable hash of every file except the signature itself. The canonical form
+ * is length-prefixed (file count, then per file: path byte length, path,
+ * content byte length, content sha256 hex) so filenames containing newlines
+ * or backslashes cannot make two different file sets hash alike. Note: this
+ * changed the hash format; packages signed with the old line-joined form
+ * verify as invalid and must be re-signed.
+ */
 export function hashPackageFiles(files: PackageFile[]) {
-  const lines = files
+  const entries = files
     .filter((file) => file.path !== SIG_NAME && file.path.length > 0)
     .map((file) => ({
       path: file.path.replace(/\\/g, '/').replace(/^\/+/, ''),
+      size: file.data.length,
       hex: createHash('sha256').update(file.data).digest('hex'),
     }))
-    .sort((a, b) => (a.path < b.path ? -1 : a.path > b.path ? 1 : 0))
-    .map((file) => `${file.path}\n${file.hex}`);
-  return createHash('sha256').update(lines.join('\n')).digest('hex');
+    .sort((a, b) => (a.path < b.path ? -1 : a.path > b.path ? 1 : 0));
+  const hash = createHash('sha256');
+  const prefix = (value: number) => {
+    const buffer = Buffer.alloc(4);
+    buffer.writeUInt32BE(value >>> 0, 0);
+    return buffer;
+  };
+  hash.update(prefix(entries.length));
+  for (const entry of entries) {
+    const pathBytes = Buffer.from(entry.path, 'utf8');
+    hash.update(prefix(pathBytes.length));
+    hash.update(pathBytes);
+    hash.update(prefix(entry.size));
+    hash.update(entry.hex, 'utf8');
+  }
+  return hash.digest('hex');
 }
 
 export function createSigningKey(name = 'openpress') {
@@ -46,20 +67,68 @@ export function signPackageHash(privatePem: string, hash: string): PackageSignat
   return { version: 1, algorithm: 'ed25519', keyId: keyIdOf(publicPem), hash, signature };
 }
 
+/** Returns false (never throws) for malformed keys, signatures, or shapes. */
 export function verifyPackageHash(publicPem: string, hash: string, signature: PackageSignature) {
-  if (signature.algorithm !== 'ed25519' || signature.hash !== hash) return false;
-  if (signature.keyId !== keyIdOf(publicPem)) return false;
-  return verify(null, Buffer.from(hash), createPublicKey(publicPem), Buffer.from(signature.signature, 'base64'));
+  try {
+    if (!signature || typeof signature !== 'object') return false;
+    if (signature.version !== 1 || signature.algorithm !== 'ed25519') return false;
+    if (typeof signature.hash !== 'string' || signature.hash !== hash) return false;
+    if (typeof signature.keyId !== 'string' || signature.keyId !== keyIdOf(publicPem)) return false;
+    if (typeof signature.signature !== 'string' || signature.signature.length > 512) return false;
+    const raw = Buffer.from(signature.signature, 'base64');
+    // An Ed25519 signature is exactly 64 bytes; reject anything else up front.
+    if (raw.length !== 64) return false;
+    return verify(null, Buffer.from(hash), createPublicKey(publicPem), raw);
+  } catch {
+    return false;
+  }
 }
 
+/**
+ * Semver comparison including prerelease precedence (1.0.0-beta < 1.0.0,
+ * numeric identifiers compare numerically and sort before alphanumeric).
+ * Build metadata is ignored. Unparseable input compares as 0.0.0.
+ */
 export function compareVersions(left: string, right: string) {
-  const parse = (value: string) => value.split('.').map((part) => Number(part.replace(/\D.*/, '')) || 0);
-  const a = parse(left);
-  const b = parse(right);
+  const a = parseSemver(left);
+  const b = parseSemver(right);
   for (let i = 0; i < 3; i += 1) {
-    if ((a[i] || 0) !== (b[i] || 0)) return (a[i] || 0) < (b[i] || 0) ? -1 : 1;
+    if (a.core[i] !== b.core[i]) return a.core[i] < b.core[i] ? -1 : 1;
+  }
+  if (a.prerelease.length === 0 && b.prerelease.length === 0) return 0;
+  if (a.prerelease.length === 0) return 1;
+  if (b.prerelease.length === 0) return -1;
+  const length = Math.max(a.prerelease.length, b.prerelease.length);
+  for (let i = 0; i < length; i += 1) {
+    const x = a.prerelease[i];
+    const y = b.prerelease[i];
+    if (x === undefined) return -1;
+    if (y === undefined) return 1;
+    if (x === y) continue;
+    const xNumeric = /^\d+$/.test(x);
+    const yNumeric = /^\d+$/.test(y);
+    if (xNumeric && yNumeric) return Number(x) < Number(y) ? -1 : 1;
+    if (xNumeric) return -1;
+    if (yNumeric) return 1;
+    return x < y ? -1 : 1;
   }
   return 0;
+}
+
+function parseSemver(value: string) {
+  const text = String(value ?? '').trim().split('+')[0];
+  const dash = text.indexOf('-');
+  const corePart = dash === -1 ? text : text.slice(0, dash);
+  const prereleasePart = dash === -1 ? '' : text.slice(dash + 1);
+  const core = corePart.split('.').map((part) => {
+    const parsed = Number.parseInt(part, 10);
+    return Number.isFinite(parsed) && parsed > 0 ? parsed : 0;
+  });
+  while (core.length < 3) core.push(0);
+  return {
+    core: core.slice(0, 3),
+    prerelease: prereleasePart ? prereleasePart.split('.').filter(Boolean) : [],
+  };
 }
 
 export const SIGNATURE_FILE = SIG_NAME;

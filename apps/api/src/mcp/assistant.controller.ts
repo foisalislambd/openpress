@@ -2,6 +2,8 @@ import { Body, Controller, Post, UseGuards } from '@nestjs/common';
 import { IsOptional, IsString, MaxLength } from 'class-validator';
 import { JwtAuthGuard } from '../auth/jwt-auth.guard';
 import { CapabilitiesGuard, RequireCaps } from '../auth/capabilities.guard';
+import { CurrentUser } from '../auth/current-user.decorator';
+import { JwtPayload } from '../auth/jwt.strategy';
 import { AssistantService } from './assistant.service';
 
 class CompleteDto {
@@ -22,7 +24,7 @@ export class AssistantController {
   constructor(private assistant: AssistantService) {}
 
   @Post('complete')
-  complete(@Body() dto: CompleteDto) {
-    return this.assistant.complete(dto);
+  complete(@Body() dto: CompleteDto, @CurrentUser() user: JwtPayload) {
+    return this.assistant.complete(dto, user?.sub);
   }
 }

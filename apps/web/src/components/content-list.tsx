@@ -86,13 +86,19 @@ export function ContentList({ type }: { type: 'POST' | 'PAGE' }) {
   useEffect(() => {
     api<User>('/auth/me')
       .then(setMe)
-      .catch(() => {});
+      .catch((err) => {
+        console.error('Could not load your account', err);
+        setError(err instanceof Error ? err.message : 'Could not load your account');
+      });
   }, []);
 
   function refreshMeta() {
-    api<TableMeta>(`/content/table?type=${type}`)
+    api<TableMeta>(`/content/table?type=${encodeURIComponent(type)}`)
       .then(setMeta)
-      .catch(() => {});
+      .catch((err) => {
+        console.error('Could not load list counts', err);
+        setError(err instanceof Error ? err.message : 'Could not load list counts');
+      });
   }
 
   useEffect(() => {
@@ -137,19 +143,20 @@ export function ContentList({ type }: { type: 'POST' | 'PAGE' }) {
         return;
       }
       if (action === 'delete') {
-        await Promise.all(selected.map((id) => api(`/content/${id}`, { method: 'DELETE' })));
+        if (!window.confirm(`Delete ${selected.length} ${noun}${selected.length === 1 ? '' : 's'} permanently?`)) return;
+        await Promise.all(selected.map((id) => api(`/content/${encodeURIComponent(id)}`, { method: 'DELETE' })));
         setNotice(`${selected.length} ${noun}${selected.length === 1 ? '' : 's'} permanently deleted.`);
       } else if (action === 'restore') {
         await Promise.all(
           selected.map((id) =>
-            api(`/content/${id}`, { method: 'PATCH', body: JSON.stringify({ status: 'DRAFT' }) }),
+            api(`/content/${encodeURIComponent(id)}`, { method: 'PATCH', body: JSON.stringify({ status: 'DRAFT' }) }),
           ),
         );
         setNotice(`${selected.length} ${noun}${selected.length === 1 ? '' : 's'} restored from the Trash.`);
       } else {
         await Promise.all(
           selected.map((id) =>
-            api(`/content/${id}`, { method: 'PATCH', body: JSON.stringify({ status: 'TRASHED' }) }),
+            api(`/content/${encodeURIComponent(id)}`, { method: 'PATCH', body: JSON.stringify({ status: 'TRASHED' }) }),
           ),
         );
         setNotice(`${selected.length} ${noun}${selected.length === 1 ? '' : 's'} moved to the Trash.`);
@@ -168,7 +175,7 @@ export function ContentList({ type }: { type: 'POST' | 'PAGE' }) {
     try {
       await Promise.all(
         selected.map((id) =>
-          api(`/content/${id}`, {
+          api(`/content/${encodeURIComponent(id)}`, {
             method: 'PATCH',
             body: JSON.stringify({ status: bulkStatus }),
           }),
@@ -214,7 +221,7 @@ export function ContentList({ type }: { type: 'POST' | 'PAGE' }) {
     if (!quick) return;
     setError('');
     try {
-      await api(`/content/${quick.id}`, {
+      await api(`/content/${encodeURIComponent(quick.id)}`, {
         method: 'PATCH',
         body: JSON.stringify({
           title: quickTitle,
@@ -347,13 +354,13 @@ export function ContentList({ type }: { type: 'POST' | 'PAGE' }) {
         </span>
         {totalPages > 1 ? (
           <span className="op-paging">
-            <button type="button" disabled={page <= 1} onClick={() => setPage((value) => value - 1)}>
+            <button type="button" aria-label="Previous page" disabled={page <= 1} onClick={() => setPage((value) => value - 1)}>
               ‹
             </button>
             <span>
               {page} of {totalPages}
             </span>
-            <button type="button" disabled={page >= totalPages} onClick={() => setPage((value) => value + 1)}>
+            <button type="button" aria-label="Next page" disabled={page >= totalPages} onClick={() => setPage((value) => value + 1)}>
               ›
             </button>
           </span>
@@ -505,7 +512,7 @@ export function ContentList({ type }: { type: 'POST' | 'PAGE' }) {
                 </th>
                 <td>
                   <strong>
-                    <Link href={`/admin/${noun}s/${item.id}`}>{item.title}</Link>
+                    <Link href={`/admin/${noun}s/${encodeURIComponent(item.id)}`}>{item.title}</Link>
                   </strong>
                   {item.sticky ? <span> — Sticky</span> : null}
                   {item.status !== 'PUBLISHED' ? (
@@ -515,7 +522,7 @@ export function ContentList({ type }: { type: 'POST' | 'PAGE' }) {
                   <div className="op-row-actions">
                     {view !== 'trash' ? (
                       <>
-                        <Link href={`/admin/${noun}s/${item.id}`}>Edit</Link>
+                        <Link href={`/admin/${noun}s/${encodeURIComponent(item.id)}`}>Edit</Link>
                         <button type="button" onClick={() => openQuick(item)}>
                           Quick Edit
                         </button>
@@ -523,7 +530,7 @@ export function ContentList({ type }: { type: 'POST' | 'PAGE' }) {
                           type="button"
                           className="is-delete"
                           onClick={() => {
-                            void api(`/content/${item.id}`, {
+                            void api(`/content/${encodeURIComponent(item.id)}`, {
                               method: 'PATCH',
                               body: JSON.stringify({ status: 'TRASHED' }),
                             })
@@ -534,7 +541,7 @@ export function ContentList({ type }: { type: 'POST' | 'PAGE' }) {
                           Trash
                         </button>
                         {item.status === 'PUBLISHED' ? (
-                          <Link href={item.permalink ?? `/${item.slug}`}>View</Link>
+                          <Link href={item.permalink ?? `/${encodeURIComponent(item.slug)}`}>View</Link>
                         ) : null}
                       </>
                     ) : (
@@ -542,7 +549,7 @@ export function ContentList({ type }: { type: 'POST' | 'PAGE' }) {
                         <button
                           type="button"
                           onClick={() => {
-                            void api(`/content/${item.id}`, {
+                            void api(`/content/${encodeURIComponent(item.id)}`, {
                               method: 'PATCH',
                               body: JSON.stringify({ status: 'DRAFT' }),
                             })
@@ -556,7 +563,8 @@ export function ContentList({ type }: { type: 'POST' | 'PAGE' }) {
                           type="button"
                           className="is-delete"
                           onClick={() => {
-                            void api(`/content/${item.id}`, { method: 'DELETE' })
+                            if (!window.confirm(`Delete “${item.title}” permanently?`)) return;
+                            void api(`/content/${encodeURIComponent(item.id)}`, { method: 'DELETE' })
                               .then(() => finishRow(`1 ${noun} permanently deleted.`))
                               .catch(failRow);
                           }}

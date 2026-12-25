@@ -1,5 +1,5 @@
 import { Body, Controller, Get, Param, Put, UseGuards } from '@nestjs/common';
-import { Allow, IsArray, IsBoolean, IsOptional, IsString, ValidateNested } from 'class-validator';
+import { Allow, ArrayMaxSize, IsArray, IsBoolean, IsOptional, IsString, MaxLength, ValidateNested } from 'class-validator';
 import { Type } from 'class-transformer';
 import { CurrentUser } from '../auth/current-user.decorator';
 import { JwtPayload } from '../auth/jwt.strategy';
@@ -10,6 +10,7 @@ import { NetworkService } from './network.service';
 class NetworkSettingsDto {
   @IsOptional()
   @IsString()
+  @MaxLength(120)
   networkTitle?: string;
 
   @IsOptional()
@@ -19,6 +20,7 @@ class NetworkSettingsDto {
 
 class MembershipDto {
   @IsString()
+  @MaxLength(64)
   siteId!: string;
 
   @Allow()
@@ -32,6 +34,7 @@ class NetworkUserDto {
 
   @IsOptional()
   @IsArray()
+  @ArrayMaxSize(100)
   @ValidateNested({ each: true })
   @Type(() => MembershipDto)
   memberships?: MembershipDto[];
@@ -50,8 +53,8 @@ export class NetworkController {
 
   @Put('settings')
   @RequireCaps('manage_network_options')
-  saveSettings(@Body() dto: NetworkSettingsDto) {
-    return this.network.saveSettings(dto);
+  saveSettings(@Body() dto: NetworkSettingsDto, @CurrentUser() user: JwtPayload) {
+    return this.network.saveSettings(dto, user.sub);
   }
 
   @Get('users')

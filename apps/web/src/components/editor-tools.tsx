@@ -23,11 +23,19 @@ export function MediaModal({
   onPick: (media: Media) => void;
 }) {
   const [items, setItems] = useState<Media[]>([]);
+  const [error, setError] = useState('');
   useEffect(() => {
     if (!open) return;
     api<{ items: Media[] }>('/media?perPage=40')
-      .then((data) => setItems(data.items))
-      .catch(() => setItems([]));
+      .then((data) => {
+        setItems(data.items);
+        setError('');
+      })
+      .catch((err) => {
+        console.error('Could not load the media library', err);
+        setItems([]);
+        setError(err instanceof Error ? err.message : 'Could not load the media library');
+      });
   }, [open]);
   if (!open) return null;
   return (
@@ -48,7 +56,8 @@ export function MediaModal({
             </button>
           ))}
         </div>
-        {items.length === 0 ? <p className="op-description">The library is empty.</p> : null}
+        {error ? <p className="op-description text-[#b32d2e]">{error}</p> : null}
+        {!error && items.length === 0 ? <p className="op-description">The library is empty.</p> : null}
       </div>
     </div>
   );
@@ -56,9 +65,16 @@ export function MediaModal({
 
 export function PatternInserter({ onInsert }: { onInsert: (blocks: unknown[]) => void }) {
   const [patterns, setPatterns] = useState<Pattern[]>([]);
+  const [error, setError] = useState('');
   useEffect(() => {
-    api<Pattern[]>('/modeling/patterns').then(setPatterns).catch(() => {});
+    api<Pattern[]>('/modeling/patterns')
+      .then(setPatterns)
+      .catch((err) => {
+        console.error('Could not load patterns', err);
+        setError(err instanceof Error ? err.message : 'Could not load patterns');
+      });
   }, []);
+  if (error) return <p className="text-[13px] text-[#b32d2e]">{error}</p>;
   if (patterns.length === 0) return null;
   return (
     <label className="block text-[13px]">
@@ -99,11 +115,20 @@ export function FieldGroups({
   onChange: (key: string, value: string) => void;
 }) {
   const [groups, setGroups] = useState<FieldGroup[]>([]);
+  const [error, setError] = useState('');
   useEffect(() => {
     api<FieldGroup[]>(`/modeling/field-groups?postType=${encodeURIComponent(postType)}`)
-      .then(setGroups)
-      .catch(() => setGroups([]));
+      .then((rows) => {
+        setGroups(rows);
+        setError('');
+      })
+      .catch((err) => {
+        console.error('Could not load field groups', err);
+        setGroups([]);
+        setError(err instanceof Error ? err.message : 'Could not load field groups');
+      });
   }, [postType]);
+  if (error) return <p className="text-[13px] text-[#b32d2e]">{error}</p>;
   if (groups.length === 0) return null;
   return (
     <div className="border border-[#c3c4c7] bg-white">
@@ -137,9 +162,12 @@ export function TranslationBox({ contentId, base = '/admin/posts' }: { contentId
   const [error, setError] = useState('');
   useEffect(() => {
     if (!contentId) return;
-    api<{ translations?: Translation[] }>(`/content/${contentId}`)
+    api<{ translations?: Translation[] }>(`/content/${encodeURIComponent(contentId)}`)
       .then((content) => setRows(content.translations ?? []))
-      .catch(() => {});
+      .catch((err) => {
+        console.error('Could not load translations', err);
+        setError(err instanceof Error ? err.message : 'Could not load translations');
+      });
   }, [contentId]);
   if (!contentId) return null;
   return (
@@ -148,23 +176,23 @@ export function TranslationBox({ contentId, base = '/admin/posts' }: { contentId
       <div className="space-y-2 p-3 text-[13px]">
         {rows.map((row) => (
           <p key={row.id}>
-            <a href={`${base}/${row.id}`}>{row.locale}</a>
+            <a href={`${base}/${encodeURIComponent(row.id)}`}>{row.locale}</a>
           </p>
         ))}
         {error ? <p className="text-[#b32d2e]">{error}</p> : null}
         <Label>New locale</Label>
-        <Input value={locale} onChange={(e) => setLocale(e.target.value)} />
+        <Input aria-label="New locale" value={locale} onChange={(e) => setLocale(e.target.value)} />
         <Button
           type="button"
           variant="secondary"
           onClick={async () => {
             setError('');
             try {
-              const created = await api<{ id: string }>(`/content/${contentId}/translations`, {
+              const created = await api<{ id: string }>(`/content/${encodeURIComponent(contentId)}/translations`, {
                 method: 'POST',
                 body: JSON.stringify({ locale }),
               });
-              window.location.href = `${base}/${created.id}`;
+              window.location.href = `${base}/${encodeURIComponent(created.id)}`;
             } catch (err) {
               setError(err instanceof Error ? err.message : 'Could not create that translation');
             }

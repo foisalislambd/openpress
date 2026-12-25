@@ -2,6 +2,9 @@ import Link from 'next/link';
 import React from 'react';
 import {
   formatSiteDate,
+  safeUrl,
+  sanitizeSpacing,
+  sanitizeThemeColor,
   type Content,
   type SiteSettings,
   type ThemeArchiveProps,
@@ -45,23 +48,23 @@ interface Tokens {
 
 function normalizeTokens(raw: Record<string, string>): Tokens {
   return {
-    background: raw.background ?? '#ffffff',
-    surface: raw.surface ?? '#f7f7f8',
-    text: raw.text ?? '#18181b',
-    muted: raw.muted ?? '#71717a',
-    accent: raw.accent ?? '#4f46e5',
-    accentText: raw.accentText ?? '#ffffff',
-    headerBackground: raw.headerBackground ?? raw.accent ?? '#4f46e5',
-    headerText: raw.headerText ?? '#ffffff',
+    background: sanitizeThemeColor(raw.background) || '#ffffff',
+    surface: sanitizeThemeColor(raw.surface) || '#f7f7f8',
+    text: sanitizeThemeColor(raw.text) || '#18181b',
+    muted: sanitizeThemeColor(raw.muted) || '#71717a',
+    accent: sanitizeThemeColor(raw.accent) || '#4f46e5',
+    accentText: sanitizeThemeColor(raw.accentText) || '#ffffff',
+    headerBackground: sanitizeThemeColor(raw.headerBackground) || sanitizeThemeColor(raw.accent) || '#4f46e5',
+    headerText: sanitizeThemeColor(raw.headerText) || '#ffffff',
     font:
       raw.font === 'serif'
         ? "Georgia, 'Times New Roman', serif"
         : raw.font === 'mono'
           ? "'Cascadia Code', Consolas, monospace"
           : "system-ui, -apple-system, 'Segoe UI', sans-serif",
-    radius: raw.radius ?? '0.75rem',
+    radius: sanitizeSpacing(raw.radius) || '0.75rem',
     layout: raw.layout === 'list' ? 'list' : 'cards',
-    maxWidth: raw.maxWidth ?? '56rem',
+    maxWidth: sanitizeSpacing(raw.maxWidth) || '56rem',
   };
 }
 
@@ -73,6 +76,7 @@ function formatDate(date?: string | null, settings?: SiteSettings) {
     weekStartsOn: typeof settings?.weekStartsOn === 'string' || typeof settings?.weekStartsOn === 'number'
       ? settings.weekStartsOn
       : undefined,
+    locale: typeof settings?.siteLanguage === 'string' ? settings.siteLanguage : undefined,
   });
 }
 
@@ -91,7 +95,7 @@ export function buildRuntimeTheme(
         }}
       >
         <h2 style={{ fontSize: '1.25rem', fontWeight: 700, margin: 0 }}>
-          <a href={`/${post.slug}`} style={{ color: t.text, textDecoration: 'none' }}>
+          <a href={safeUrl(post.permalink) ?? `/${encodeURIComponent(post.slug)}`} style={{ color: t.text, textDecoration: 'none' }}>
             {post.title}
           </a>
         </h2>
@@ -127,7 +131,7 @@ export function buildRuntimeTheme(
     );
   }
 
-  function Pager({ page, totalPages }: { page: number; totalPages: number }) {
+  function Pager({ page, totalPages, basePath }: { page: number; totalPages: number; basePath?: string }) {
     if (totalPages <= 1) return null;
     const link = {
       color: t.accent,
@@ -135,6 +139,9 @@ export function buildRuntimeTheme(
       fontWeight: 600,
       fontSize: '0.9rem',
     } as const;
+    const base = basePath && basePath.startsWith('/') ? basePath : '?';
+    const separator = base.includes('?') ? (base.endsWith('?') || base.endsWith('&') ? '' : '&') : '?';
+    const pageUrl = (target: number) => `${base}${separator}page=${target}`;
     return (
       <nav
         style={{
@@ -143,8 +150,8 @@ export function buildRuntimeTheme(
           marginTop: '2.5rem',
         }}
       >
-        {page > 1 ? <a href={`?page=${page - 1}`} style={link}>&larr; Newer</a> : <span />}
-        {page < totalPages ? <a href={`?page=${page + 1}`} style={link}>Older &rarr;</a> : <span />}
+        {page > 1 ? <a href={pageUrl(page - 1)} style={link}>&larr; Newer</a> : <span />}
+        {page < totalPages ? <a href={pageUrl(page + 1)} style={link}>Older &rarr;</a> : <span />}
       </nav>
     );
   }
@@ -154,9 +161,11 @@ export function buildRuntimeTheme(
       <div
         style={{
           minHeight: '100vh',
-          background: t.background,
+          // Customizer background/font (CSS vars) override theme tokens;
+          // inline token values alone would beat the preview stylesheet.
+          background: `var(--op-background, ${t.background})`,
           color: t.text,
-          fontFamily: t.font,
+          fontFamily: `var(--op-font, ${t.font})`,
           display: 'flex',
           flexDirection: 'column',
         }}
@@ -164,7 +173,7 @@ export function buildRuntimeTheme(
         {/* eslint-disable-next-line @next/next/no-css-tags */}
         <link
           rel="stylesheet"
-          href={`${API_URL}/api/themes/installed/${manifest.id}/style.css`}
+          href={`${API_URL}/api/themes/installed/${encodeURIComponent(manifest.id)}/style.css`}
         />
         <header
           style={{ background: t.headerBackground, color: t.headerText }}
@@ -204,7 +213,7 @@ export function buildRuntimeTheme(
               {pages.map((p) => (
                 <a
                   key={p.id}
-                  href={`/${p.slug}`}
+                  href={`/${encodeURIComponent(p.slug)}`}
                   style={{ color: t.headerText, opacity: 0.9, textDecoration: 'none', fontSize: '0.9rem' }}
                 >
                   {p.title}
@@ -237,7 +246,7 @@ export function buildRuntimeTheme(
             const privacy = pages.find((page) => page.id === settings.privacyPageId);
             return privacy ? (
               <p>
-                <a href={privacy.permalink || `/${privacy.slug}`} style={{ color: t.muted }}>
+                <a href={safeUrl(privacy.permalink) ?? `/${encodeURIComponent(privacy.slug)}`} style={{ color: t.muted }}>
                   Privacy Policy
                 </a>
               </p>
@@ -316,14 +325,14 @@ export function buildRuntimeTheme(
     );
   }
 
-  function Archive({ title, posts, settings }: ThemeArchiveProps) {
+  function Archive({ title, posts, settings, paginationBasePath }: ThemeArchiveProps) {
     return (
       <div>
         <h1 style={{ fontSize: '1.75rem', fontWeight: 800, marginBottom: '2rem' }}>
           {title}
         </h1>
         <PostGrid posts={posts} settings={settings} />
-        <Pager page={posts.page} totalPages={posts.totalPages} />
+        <Pager page={posts.page} totalPages={posts.totalPages} basePath={paginationBasePath} />
       </div>
     );
   }

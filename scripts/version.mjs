@@ -227,6 +227,50 @@ export function readVersionFile(path = VERSION_FILE) {
 const FALLBACK_VERSION_DECLARATION =
   /((?:export\s+)?const\s+FALLBACK_OPENPRESS_VERSION\b(?:\s*:\s*[^=]+?)?\s*=\s*)(['"])([^'"]*)\2/;
 
+/**
+ * Every VERSIONED_PACKAGES entry and the FALLBACK_OPENPRESS_VERSION constant
+ * must equal VERSION.md. Returns one human-readable line per drifted file;
+ * an empty array means the tree is in sync. This is what makes version drift
+ * fail CI instead of shipping a release whose packages self-report an older
+ * version.
+ */
+export function checkPackageVersions(version, root = ROOT) {
+  const parsed = parseSemver(version).raw;
+  const drift = [];
+  for (const relative of VERSIONED_PACKAGES) {
+    const path = join(root, relative);
+    if (!existsSync(path)) {
+      drift.push(`${relative} is missing (expected version ${parsed})`);
+      continue;
+    }
+    let json;
+    try {
+      json = JSON.parse(readFileSync(path, 'utf8'));
+    } catch {
+      drift.push(`${relative} is not valid JSON`);
+      continue;
+    }
+    if (json.version !== parsed) {
+      drift.push(`${relative} is ${json.version ?? '(no version)'}, VERSION.md is ${parsed}`);
+    }
+  }
+  const manifestRelative = 'apps/api/src/extensions/plugin-manifest.ts';
+  const manifestPath = join(root, manifestRelative);
+  if (!existsSync(manifestPath)) {
+    drift.push(`${manifestRelative} is missing (expected FALLBACK_OPENPRESS_VERSION ${parsed})`);
+  } else {
+    const match = FALLBACK_VERSION_DECLARATION.exec(readFileSync(manifestPath, 'utf8'));
+    if (!match) {
+      drift.push(`${manifestRelative} has no FALLBACK_OPENPRESS_VERSION declaration`);
+    } else if (match[3] !== parsed) {
+      drift.push(
+        `${manifestRelative} FALLBACK_OPENPRESS_VERSION is ${match[3]}, VERSION.md is ${parsed}`,
+      );
+    }
+  }
+  return drift;
+}
+
 export function syncPackageVersions(version, root = ROOT) {
   const parsed = parseSemver(version).raw;
   for (const relative of VERSIONED_PACKAGES) {
@@ -238,6 +282,9 @@ export function syncPackageVersions(version, root = ROOT) {
     writeFileSync(path, `${JSON.stringify(json, null, 2)}\n`);
   }
   const manifestPath = join(root, 'apps/api/src/extensions/plugin-manifest.ts');
+  if (!existsSync(manifestPath)) {
+    throw new Error('Could not update FALLBACK_OPENPRESS_VERSION in plugin-manifest.ts.');
+  }
   const manifest = readFileSync(manifestPath, 'utf8');
   const match = FALLBACK_VERSION_DECLARATION.exec(manifest);
   if (!match) {
@@ -255,6 +302,17 @@ function main() {
   if (command === 'check') {
     const doc = readVersionFile(args[0] || VERSION_FILE);
     console.log(`VERSION.md is valid: ${doc.version}`);
+    if (!args[0]) {
+      const drift = checkPackageVersions(doc.version);
+      if (drift.length > 0) {
+        throw new Error(
+          `Version drift: package versions do not match VERSION.md (${doc.version}).\n` +
+            drift.map((line) => `  - ${line}`).join('\n') +
+            '\nRun `node scripts/version.mjs sync` (or `pnpm release:bump patch|minor|major`) and commit the result.',
+        );
+      }
+      console.log(`All package.json versions and FALLBACK_OPENPRESS_VERSION match ${doc.version}.`);
+    }
     return;
   }
   if (command === 'parse') {
@@ -326,7 +384,8 @@ function main() {
       `major=${decision.major}`,
       `minor=${decision.minor}`,
       `previous_tag=${decision.previousTag}`,
-      `reason=${decision.reason}`,
+      // Single-line output value: never let a reason string break GITHUB_OUTPUT framing.
+      `reason=${decision.reason.replace(/[\r\n]+/g, ' ')}`,
     ];
     console.log(decision.reason);
     if (output) writeFileSync(output, `${lines.join('\n')}\n`, { flag: 'a' });

@@ -14,9 +14,15 @@ export function CommentForm({ contentId, closed }: { contentId: string; closed?:
   const [signedIn, setSignedIn] = useState(false);
 
   useEffect(() => {
+    // Skip the auth probe for anonymous visitors: only ask the API when the
+    // non-sensitive signed-in hint cookie is present.
+    if (!document.cookie.split('; ').some((part) => part === 'op_signed_in=1')) return;
     fetch(`${API_URL}/api/auth/me`, { credentials: 'include', headers: { 'X-OpenPress-Client': 'web' } })
       .then((res) => setSignedIn(res.ok))
-      .catch(() => setSignedIn(false));
+      .catch((err) => {
+        console.error('Failed to check sign-in state for the comment form.', err);
+        setSignedIn(false);
+      });
   }, []);
 
   if (closed) {
@@ -62,8 +68,9 @@ export function CommentForm({ contentId, closed }: { contentId: string; closed?:
             ? 'That comment was held as spam.'
             : 'Comment submitted and waiting for moderation.',
       );
-    } catch {
-      setError('Could not post that comment');
+    } catch (err) {
+      console.error('Comment submission failed.', err);
+      setError('Could not post that comment. Please check your connection and try again.');
     } finally {
       setBusy(false);
     }
@@ -81,6 +88,7 @@ export function CommentForm({ contentId, closed }: { contentId: string; closed?:
             value={name}
             onChange={(e) => setName(e.target.value)}
             placeholder="Name"
+            autoComplete="name"
             aria-label="Name"
             className="w-full rounded border border-zinc-300 px-3 py-2 text-sm"
           />
@@ -89,6 +97,7 @@ export function CommentForm({ contentId, closed }: { contentId: string; closed?:
             value={email}
             onChange={(e) => setEmail(e.target.value)}
             placeholder="Email (optional)"
+            autoComplete="email"
             aria-label="Email"
             className="w-full rounded border border-zinc-300 px-3 py-2 text-sm"
           />

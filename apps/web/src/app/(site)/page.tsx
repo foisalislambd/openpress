@@ -1,11 +1,29 @@
+import type { Metadata } from 'next';
 import {
   getComments,
   getPublicContentById,
   getPublicPosts,
   getSettings,
+  isNotFoundError,
 } from '@/lib/api';
 import { resolveTheme } from '@/lib/themes';
 import { renderTemplate } from '@/lib/templates';
+
+export async function generateMetadata(): Promise<Metadata> {
+  const settings = await getSettings();
+  return {
+    title: { absolute: settings.siteTitle },
+    description: settings.siteDescription || undefined,
+    alternates: { canonical: '/' },
+    openGraph: {
+      title: settings.siteTitle,
+      description: settings.siteDescription || undefined,
+      url: '/',
+      siteName: settings.siteTitle,
+      type: 'website',
+    },
+  };
+}
 
 export default async function HomePage({
   searchParams,
@@ -23,7 +41,10 @@ export default async function HomePage({
       const content = await getPublicContentById(settings.homepageId);
       const comments = await getComments(content.id);
       staticPage = { content, comments };
-    } catch {
+    } catch (error) {
+      // A deleted/unpublished homepage (404) falls back to latest posts; an
+      // API outage must surface as an error, not silently swap the homepage.
+      if (!isNotFoundError(error)) throw error;
       staticPage = null;
     }
   }
@@ -35,15 +56,10 @@ export default async function HomePage({
     });
   }
 
+  // No catch: API-down throws to the error boundary instead of a 200 empty home.
   const posts = await getPublicPosts({
     page: page ?? 1,
     perPage: settings.postsPerPage ?? 10,
-  }).catch(() => ({
-    items: [],
-    total: 0,
-    page: 1,
-    perPage: 10,
-    totalPages: 0,
-  }));
+  });
   return renderTemplate(theme, ['front-page', 'home'], theme.Home, { settings, posts });
 }

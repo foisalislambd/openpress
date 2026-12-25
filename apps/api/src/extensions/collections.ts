@@ -108,11 +108,14 @@ export interface CompiledFilter {
   offset: number;
 }
 
+export const MAX_COLLECTION_FILTER_DEPTH = 5;
+export const MAX_COLLECTION_FILTER_NODES = 50;
+
 export function compileCollectionFilter(schema: CollectionSchema, query: unknown, startIndex = 1): CompiledFilter {
   const record = query && typeof query === 'object' && !Array.isArray(query) ? (query as Record<string, unknown>) : {};
   const params: unknown[] = [];
   let index = startIndex;
-  const where = compileNode(normalizeWhere(schema, record.where), schema, params, () => {
+  const where = compileNode(normalizeWhere(schema, record.where, 0, { count: 0 }), schema, params, () => {
     const current = index;
     index += 1;
     return current;
@@ -129,12 +132,21 @@ function clampInt(value: unknown, fallback: number, min: number, max: number) {
   return Math.min(max, Math.max(min, parsed));
 }
 
-function normalizeWhere(schema: CollectionSchema, input: unknown): WhereNode | null {
+function normalizeWhere(
+  schema: CollectionSchema,
+  input: unknown,
+  depth: number,
+  budget: { count: number },
+): WhereNode | null {
+  // Plugin-shaped nesting must not recurse unbounded in the parent process.
+  if (depth > MAX_COLLECTION_FILTER_DEPTH) throw new Error('Collection filter is nested too deeply');
+  budget.count += 1;
+  if (budget.count > MAX_COLLECTION_FILTER_NODES) throw new Error('Collection filter has too many conditions');
   if (input == null) return null;
   if (!input || typeof input !== 'object' || Array.isArray(input)) throw new Error('Filter must be an object');
   const record = input as Record<string, unknown>;
-  if (Array.isArray(record.and)) return { and: record.and.map((item) => normalizeWhere(schema, item)).filter((item): item is WhereNode => item !== null) };
-  if (Array.isArray(record.or)) return { or: record.or.map((item) => normalizeWhere(schema, item)).filter((item): item is WhereNode => item !== null) };
+  if (Array.isArray(record.and)) return { and: record.and.slice(0, MAX_COLLECTION_FILTER_NODES).map((item) => normalizeWhere(schema, item, depth + 1, budget)).filter((item): item is WhereNode => item !== null) };
+  if (Array.isArray(record.or)) return { or: record.or.slice(0, MAX_COLLECTION_FILTER_NODES).map((item) => normalizeWhere(schema, item, depth + 1, budget)).filter((item): item is WhereNode => item !== null) };
   const nodes: WhereNode[] = [];
   for (const [key, raw] of Object.entries(record)) {
     if (key === 'and' || key === 'or') continue;
@@ -167,14 +179,21 @@ function coerceCompare(field: FieldDef, key: string, op: string, value: unknown)
   return coerceField(key, { ...field, required: false, values: undefined }, value);
 }
 
-function compileNode(node: WhereNode | null, schema: CollectionSchema, params: unknown[], next: () => number): string {
+function compileNode(
+  node: WhereNode | null,
+  schema: CollectionSchema,
+  params: unknown[],
+  next: () => number,
+  depth = 0,
+): string {
   if (!node) return '';
+  if (depth > MAX_COLLECTION_FILTER_DEPTH) throw new Error('Collection filter is nested too deeply');
   if ('and' in node) {
-    const parts = node.and.map((child) => compileNode(child, schema, params, next)).filter(Boolean);
+    const parts = node.and.map((child) => compileNode(child, schema, params, next, depth + 1)).filter(Boolean);
     return parts.length ? `(${parts.join(' AND ')})` : '';
   }
   if ('or' in node) {
-    const parts = node.or.map((child) => compileNode(child, schema, params, next)).filter(Boolean);
+    const parts = node.or.map((child) => compileNode(child, schema, params, next, depth + 1)).filter(Boolean);
     return parts.length ? `(${parts.join(' OR ')})` : '';
   }
   const field = schema.fields[node.field];

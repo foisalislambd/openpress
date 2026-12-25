@@ -1,11 +1,19 @@
 import React from 'react';
-import { formatSiteDate, type Comment, type Content, type SiteSettings } from '@openpress/shared';
+import {
+  formatSiteDate,
+  safeMediaUrl,
+  safeUrl,
+  type Comment,
+  type Content,
+  type SiteSettings,
+} from '@openpress/shared';
 
 export function formatDate(date?: string | null, settings?: SiteSettings) {
   return formatSiteDate(date, {
     dateFormat: typeof settings?.dateFormat === 'string' ? settings.dateFormat : undefined,
     timeFormat: typeof settings?.timeFormat === 'string' ? settings.timeFormat : undefined,
     timeZone: typeof settings?.timezone === 'string' ? settings.timezone : undefined,
+    locale: typeof settings?.siteLanguage === 'string' ? settings.siteLanguage : undefined,
     weekStartsOn: typeof settings?.weekStartsOn === 'string' || typeof settings?.weekStartsOn === 'number'
       ? settings.weekStartsOn
       : undefined,
@@ -13,13 +21,17 @@ export function formatDate(date?: string | null, settings?: SiteSettings) {
 }
 
 export function PostCard({ post, settings }: { post: Content; settings?: SiteSettings }) {
+  const href = safeUrl(post.permalink) ?? `/${encodeURIComponent(post.slug)}`;
+  const cover = post.coverImage
+    ? safeMediaUrl(post.coverImage, { allowDataImage: true })
+    : undefined;
   return (
     <article className="group rounded-2xl border border-zinc-200 bg-white p-6 transition-shadow hover:shadow-lg dark:border-zinc-800 dark:bg-zinc-900">
-      {post.coverImage ? (
-        <a href={post.permalink || `/${post.slug}`} className="mb-4 block overflow-hidden rounded-xl">
+      {cover ? (
+        <a href={href} className="mb-4 block overflow-hidden rounded-xl">
           {/* eslint-disable-next-line @next/next/no-img-element */}
           <img
-            src={post.coverImage}
+            src={cover}
             alt={post.title}
             className="aspect-[16/9] w-full object-cover transition-transform group-hover:scale-105"
           />
@@ -27,13 +39,13 @@ export function PostCard({ post, settings }: { post: Content; settings?: SiteSet
       ) : null}
       <div className="flex flex-wrap gap-2 text-xs font-medium text-indigo-600 dark:text-indigo-400">
         {post.categories?.map((c) => (
-          <a key={c.id} href={`/category/${c.slug}`} className="hover:underline">
+          <a key={c.id} href={`/category/${encodeURIComponent(c.slug)}`} className="hover:underline">
             {c.name}
           </a>
         ))}
       </div>
       <h2 className="mt-2 text-xl font-bold tracking-tight text-zinc-900 dark:text-zinc-50">
-        <a href={post.permalink || `/${post.slug}`} className="hover:text-indigo-600 dark:hover:text-indigo-400">
+        <a href={href} className="hover:text-indigo-600 dark:hover:text-indigo-400">
           {post.title}
         </a>
       </h2>
@@ -91,9 +103,15 @@ export function Pagination({
   basePath: string;
 }) {
   if (totalPages <= 1) return null;
-  const sep = basePath.includes('?') ? '&' : '?';
+  // basePath may already carry a query (e.g. "/search?q=term"), so join with
+  // "&" then, "?" for a bare path, and nothing when it ends in "?" or "&".
+  const sep = basePath.endsWith('?') || basePath.endsWith('&')
+    ? ''
+    : basePath.includes('?')
+      ? '&'
+      : '?';
   return (
-    <nav className="mt-10 flex items-center justify-center gap-4 text-sm font-medium">
+    <nav aria-label="Pagination" className="mt-10 flex items-center justify-center gap-4 text-sm font-medium">
       {page > 1 ? (
         <a href={`${basePath}${sep}page=${page - 1}`} className="rounded-lg border border-zinc-300 px-4 py-2 hover:bg-zinc-100 dark:border-zinc-700 dark:hover:bg-zinc-800">
           Newer

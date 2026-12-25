@@ -26,6 +26,11 @@ export class DbService implements Db, OnModuleDestroy {
     this.pool = new Pool({
       connectionString,
       options: '-c timezone=UTC',
+      max: Number(process.env.DB_POOL_MAX) || 10,
+      connectionTimeoutMillis: 10_000,
+      idleTimeoutMillis: 30_000,
+      statement_timeout: Number(process.env.DB_STATEMENT_TIMEOUT_MS) || 30_000,
+      query_timeout: Number(process.env.DB_QUERY_TIMEOUT_MS) || 35_000,
     });
     // An idle connection can error after Postgres restarts. Handle it here
     // so Node does not treat it as an uncaught exception.

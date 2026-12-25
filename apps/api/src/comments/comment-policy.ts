@@ -5,15 +5,20 @@ export function linkCount(body: string) {
 }
 
 /**
- * Guest comments with two or more links are treated as spam.
- * Logged-in authors are approved. Other guests wait when moderation is on.
+ * Link spam (>=2 links) is spam for everyone except trusted commenters.
+ * Only trusted roles or previously-approved commenters skip moderation;
+ * a bare subscriber account does not auto-approve.
  */
 export function initialCommentStatus(input: {
   body: string;
   authenticated: boolean;
   moderation: boolean;
+  /** Editor/admin/moderator, or a user with an earlier approved comment. */
+  trusted?: boolean;
+  previouslyApproved?: boolean;
 }): 'APPROVED' | 'PENDING' | 'SPAM' {
-  if (!input.authenticated && linkCount(input.body) >= 2) return 'SPAM';
-  if (input.authenticated) return 'APPROVED';
+  const trusted = input.trusted ?? input.authenticated;
+  if (!trusted && linkCount(input.body) >= 2) return 'SPAM';
+  if (trusted || input.previouslyApproved) return 'APPROVED';
   return input.moderation ? 'PENDING' : 'APPROVED';
 }

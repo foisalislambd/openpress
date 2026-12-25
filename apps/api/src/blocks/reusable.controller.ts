@@ -1,5 +1,5 @@
 import { Body, Controller, Delete, Get, Param, Post, UseGuards } from '@nestjs/common';
-import { IsArray, IsString, MinLength } from 'class-validator';
+import { IsArray, IsString, MaxLength, MinLength } from 'class-validator';
 import { JwtAuthGuard } from '../auth/jwt-auth.guard';
 import { CapabilitiesGuard, RequireCaps } from '../auth/capabilities.guard';
 import { DbService } from '../db/db.service';
@@ -11,6 +11,7 @@ import { BadRequestException, NotFoundException } from '@nestjs/common';
 class ReusableDto {
   @IsString()
   @MinLength(1)
+  @MaxLength(120)
   title!: string;
 
   @IsArray()
@@ -26,7 +27,7 @@ export class ReusableBlocksController {
   @Get()
   list() {
     return this.db.query(
-      'SELECT id, title, blocks, "updatedAt" FROM reusable_blocks WHERE "siteId" = $1 ORDER BY title',
+      'SELECT id, title, blocks, "updatedAt" FROM reusable_blocks WHERE "siteId" = $1 ORDER BY title LIMIT 200',
       [currentSiteId()],
     );
   }

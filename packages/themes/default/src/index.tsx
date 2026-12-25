@@ -1,10 +1,13 @@
 import React from 'react';
-import type {
-  ThemeArchiveProps,
-  ThemeDefinition,
-  ThemeHomeProps,
-  ThemeLayoutProps,
-  ThemeSingleProps,
+import {
+  safeMediaUrl,
+  safeUrl,
+  sanitizeHtml,
+  type ThemeArchiveProps,
+  type ThemeDefinition,
+  type ThemeHomeProps,
+  type ThemeLayoutProps,
+  type ThemeSingleProps,
 } from '@openpress/shared';
 import { BlockRenderer } from './blocks';
 import { CommentForm } from './comment-form';
@@ -12,6 +15,14 @@ import { CommentList, Pagination, PostCard, formatDate } from './components';
 
 type MenuItem = { label: string; url: string; children?: MenuItem[] };
 type NavMenu = { name?: string; items?: MenuItem[] };
+type Widget = {
+  id: string;
+  title: string;
+  text?: string;
+  items?: { label: string; href: string }[];
+  form?: { action: string; name: string; placeholder: string };
+};
+
 
 function menusOf(settings: ThemeLayoutProps['settings']) {
   return Array.isArray(settings.menus) ? (settings.menus as NavMenu[]) : [];
@@ -26,8 +37,74 @@ function itemsFor(settings: ThemeLayoutProps['settings'], location: 'primary' | 
   if (items.length > 0 || location === 'footer') return items;
   return [
     { label: 'Home', url: '/' },
-    ...pages.map((page) => ({ label: page.title, url: `/${page.slug}` })),
+    ...pages.map((page) => ({ label: page.title, url: `/${encodeURIComponent(page.slug)}` })),
   ];
+}
+
+/** Menu/widget link with a scheme allowlist; unsafe URLs render as plain text. */
+function SafeLink({
+  href,
+  className,
+  children,
+}: {
+  href: string;
+  className?: string;
+  children: React.ReactNode;
+}) {
+  const url = safeUrl(href);
+  if (!url) return <span className={className}>{children}</span>;
+  return (
+    <a href={url} className={className}>
+      {children}
+    </a>
+  );
+}
+
+function WidgetArea({ widgets }: { widgets: Widget[] }) {
+  return (
+    <>
+      {widgets.map((widget) => {
+        const formAction = widget.form ? safeUrl(widget.form.action) : undefined;
+        return (
+          <section key={widget.id}>
+            <h2 className="mb-1 font-semibold text-zinc-800 dark:text-zinc-200">{widget.title}</h2>
+            {widget.form && formAction ? (
+              <form action={formAction}>
+                <label className="sr-only" htmlFor={`widget-${widget.id}-${widget.form.name}`}>
+                  {widget.form.placeholder || widget.title}
+                </label>
+                <input
+                  id={`widget-${widget.id}-${widget.form.name}`}
+                  name={widget.form.name}
+                  placeholder={widget.form.placeholder}
+                  className="w-full rounded border px-2 py-1"
+                />
+              </form>
+            ) : null}
+            {widget.text ? (
+              // Widget text may contain HTML (text/plugin widgets): render it
+              // only through the shared allowlist sanitizer, never raw.
+              <div
+                className="whitespace-pre-line"
+                dangerouslySetInnerHTML={{ __html: sanitizeHtml(widget.text) }}
+              />
+            ) : null}
+            {widget.items?.length ? (
+              <ul className="space-y-1">
+                {widget.items.map((item) => (
+                  <li key={`${item.href}-${item.label}`}>
+                    <SafeLink href={item.href} className="hover:text-indigo-600">
+                      {item.label}
+                    </SafeLink>
+                  </li>
+                ))}
+              </ul>
+            ) : null}
+          </section>
+        );
+      })}
+    </>
+  );
 }
 
 function Layout({ settings, pages, children }: ThemeLayoutProps) {
@@ -39,12 +116,16 @@ function Layout({ settings, pages, children }: ThemeLayoutProps) {
     footer?: string[];
     widgets?: { footer?: string[]; sidebar?: string[] };
     areas?: {
-      sidebar?: { id: string; title: string; text?: string; items?: { label: string; href: string }[]; form?: { action: string; name: string; placeholder: string } }[];
-      footer?: { id: string; title: string; text?: string; items?: { label: string; href: string }[]; form?: { action: string; name: string; placeholder: string } }[];
+      sidebar?: Widget[];
+      footer?: Widget[];
     };
   };
-    return (
-    <div className="op-site flex min-h-screen flex-col text-zinc-900 dark:text-zinc-100">
+  const privacy = pages.find((page) => page.id === settings.privacyPageId);
+  const privacyHref = privacy
+    ? safeUrl(privacy.permalink) ?? `/${encodeURIComponent(privacy.slug)}`
+    : undefined;
+  return (
+    <div className="flex min-h-screen flex-col text-zinc-900 dark:text-zinc-100">
       {chrome.head?.map((tag, index) => (
         <span key={`head-${index}`} dangerouslySetInnerHTML={{ __html: tag }} />
       ))}
@@ -54,16 +135,20 @@ function Layout({ settings, pages, children }: ThemeLayoutProps) {
             <img src="/openpress-icon.svg" alt="" width={24} height={24} style={{ width: 24, height: 24, flex: '0 0 auto' }} />
             <span data-op-site-title>{settings.siteTitle}</span>
           </a>
-          <nav className="flex flex-wrap items-center gap-4 text-sm font-medium text-zinc-600 dark:text-zinc-300">
+          <nav aria-label="Primary" className="flex flex-wrap items-center gap-4 text-sm font-medium text-zinc-600 dark:text-zinc-300">
             {items.map((item) => (
               <span key={`${item.url}-${item.label}`} className="inline-flex items-center gap-2">
-                <a href={item.url} className="hover:text-indigo-600">
+                <SafeLink href={item.url} className="hover:text-indigo-600">
                   {item.label}
-                </a>
+                </SafeLink>
                 {item.children?.map((child) => (
-                  <a key={`${child.url}-${child.label}`} href={child.url} className="text-zinc-500 hover:text-indigo-600">
+                  <SafeLink
+                    key={`${child.url}-${child.label}`}
+                    href={child.url}
+                    className="text-zinc-500 hover:text-indigo-600"
+                  >
                     {child.label}
-                  </a>
+                  </SafeLink>
                 ))}
               </span>
             ))}
@@ -76,72 +161,67 @@ function Layout({ settings, pages, children }: ThemeLayoutProps) {
         <div>{children}</div>
         {chrome.areas?.sidebar?.length ? (
           <aside className="space-y-4 text-sm text-zinc-600">
-            {chrome.areas.sidebar.map((widget) => (
-              <section key={widget.id}>
-                <h2 className="mb-1 font-semibold text-zinc-800 dark:text-zinc-200">{widget.title}</h2>
-                {widget.form ? (
-                  <form action={widget.form.action}>
-                    <input name={widget.form.name} placeholder={widget.form.placeholder} className="w-full rounded border px-2 py-1" />
-                  </form>
-                ) : null}
-                {widget.text ? <p>{widget.text}</p> : null}
-                {widget.items?.length ? (
-                  <ul className="space-y-1">
-                    {widget.items.map((item) => (
-                      <li key={item.href}>
-                        <a href={item.href} className="hover:text-indigo-600">{item.label}</a>
-                      </li>
-                    ))}
-                  </ul>
-                ) : null}
-              </section>
-            ))}
+            <WidgetArea widgets={chrome.areas.sidebar} />
           </aside>
         ) : chrome.widgets?.sidebar?.length ? (
           <aside className="space-y-3 text-sm text-zinc-600">
-            {chrome.widgets.sidebar.map((html) => (
-              <p key={html}>{html}</p>
+            {chrome.widgets.sidebar.map((html, index) => (
+              <div
+                key={`sidebar-widget-${index}`}
+                className="whitespace-pre-line"
+                dangerouslySetInnerHTML={{ __html: sanitizeHtml(html) }}
+              />
             ))}
           </aside>
         ) : null}
       </main>
       <footer className="border-t border-zinc-200 py-6 text-center text-sm text-zinc-500 dark:border-zinc-800">
-        {chrome.assets?.map((asset) =>
-          asset.kind === 'style' ? (
-            <link key={asset.handle} rel="stylesheet" href={asset.href} />
+        {chrome.assets?.map((asset) => {
+          const href = safeUrl(asset.href);
+          if (!href) return null;
+          return asset.kind === 'style' ? (
+            <link key={asset.handle} rel="stylesheet" href={href} />
           ) : (
-            <script key={asset.handle} src={asset.href} defer />
-          ),
-        )}
+            <script key={asset.handle} src={href} defer />
+          );
+        })}
         {footerItems.length ? (
-          <nav className="mb-3 flex justify-center gap-4">
+          <nav aria-label="Footer" className="mb-3 flex justify-center gap-4">
             {footerItems.map((item) => (
-              <a key={`${item.url}-${item.label}`} href={item.url}>
+              <SafeLink key={`${item.url}-${item.label}`} href={item.url}>
                 {item.label}
-              </a>
+              </SafeLink>
             ))}
           </nav>
         ) : null}
-        {chrome.footer?.map((text) => (
-          <p key={text} className="mb-2">
+        {chrome.footer?.map((text, index) => (
+          <p key={`footer-line-${index}`} className="mb-2 whitespace-pre-line">
             {text}
           </p>
         ))}
-        {chrome.widgets?.footer?.map((html) => (
-          <p key={html} className="mb-2">
-            {html}
+        {chrome.areas?.footer?.length ? (
+          <div className="mx-auto mb-3 max-w-4xl space-y-4 px-4 text-left text-sm text-zinc-600">
+            <WidgetArea widgets={chrome.areas.footer} />
+          </div>
+        ) : (
+          chrome.widgets?.footer?.map((html, index) => (
+            <div
+              key={`footer-widget-${index}`}
+              className="mb-2 whitespace-pre-line"
+              dangerouslySetInnerHTML={{ __html: sanitizeHtml(html) }}
+            />
+          ))
+        )}
+        {privacy && privacyHref ? (
+          <p className="mb-2">
+            <a href={privacyHref}>Privacy Policy</a>
           </p>
-        ))}
-        {(() => {
-          const privacy = pages.find((page) => page.id === settings.privacyPageId);
-          return privacy ? (
-            <p className="mb-2">
-              <a href={privacy.permalink || `/${privacy.slug}`}>Privacy Policy</a>
-            </p>
-          ) : null;
-        })()}
+        ) : null}
         {settings.siteTitle} &mdash; powered by{' '}
-        <a href="https://github.com" className="font-medium hover:text-indigo-600">
+        <a
+          href="https://github.com/foisalislambd/openpress"
+          className="font-medium hover:text-indigo-600"
+        >
           OpenPress
         </a>
       </footer>
@@ -167,12 +247,15 @@ function Home({ settings, posts }: ThemeHomeProps) {
 }
 
 function Post({ content, comments, settings }: ThemeSingleProps) {
+  const cover = content.coverImage
+    ? safeMediaUrl(content.coverImage, { allowDataImage: true })
+    : undefined;
   return (
     <article>
       <header className="mb-8">
         <div className="flex flex-wrap gap-2 text-sm font-medium text-indigo-600 dark:text-indigo-400">
           {content.categories?.map((c) => (
-            <a key={c.id} href={`/category/${c.slug}`} className="hover:underline">
+            <a key={c.id} href={`/category/${encodeURIComponent(c.slug)}`} className="hover:underline">
               {c.name}
             </a>
           ))}
@@ -185,10 +268,10 @@ function Post({ content, comments, settings }: ThemeSingleProps) {
             {formatDate(content.publishedAt, settings)}
           </time>
         </div>
-        {content.coverImage ? (
+        {cover ? (
           /* eslint-disable-next-line @next/next/no-img-element */
           <img
-            src={content.coverImage}
+            src={cover}
             alt={content.title}
             className="mt-6 w-full rounded-2xl object-cover"
           />
@@ -200,7 +283,7 @@ function Post({ content, comments, settings }: ThemeSingleProps) {
           {content.tags.map((t) => (
             <a
               key={t.id}
-              href={`/tag/${t.slug}`}
+              href={`/tag/${encodeURIComponent(t.slug)}`}
               className="rounded-full bg-zinc-200 px-3 py-1 text-xs font-medium text-zinc-700 hover:bg-zinc-300 dark:bg-zinc-800 dark:text-zinc-300"
             >
               #{t.name}
@@ -231,11 +314,18 @@ function LanguageSwitch({ content }: { content: ThemeSingleProps['content'] }) {
   if (translations.length < 2) return null;
   return (
     <nav aria-label="Languages" className="mt-3 flex flex-wrap gap-2 text-sm">
-      {translations.map((item) => (
-        <a key={item.locale} href={item.permalink} hrefLang={item.locale} className="rounded border border-zinc-300 px-2 py-0.5">
-          {item.locale}
-        </a>
-      ))}
+      {translations.map((item) => {
+        const href = safeUrl(item.permalink);
+        return href ? (
+          <a key={item.locale} href={href} hrefLang={item.locale} className="rounded border border-zinc-300 px-2 py-0.5">
+            {item.locale}
+          </a>
+        ) : (
+          <span key={item.locale} className="rounded border border-zinc-300 px-2 py-0.5">
+            {item.locale}
+          </span>
+        );
+      })}
     </nav>
   );
 }
@@ -256,7 +346,7 @@ function ArchiveTag(props: ThemeArchiveProps) {
   );
 }
 
-function Archive({ title, posts, settings }: ThemeArchiveProps) {
+function Archive({ title, posts, settings, paginationBasePath }: ThemeArchiveProps) {
   return (
     <div>
       <h1 className="mb-8 text-3xl font-extrabold tracking-tight">{title}</h1>
@@ -265,7 +355,11 @@ function Archive({ title, posts, settings }: ThemeArchiveProps) {
           <PostCard key={post.id} post={post} settings={settings} />
         ))}
       </div>
-      <Pagination page={posts.page} totalPages={posts.totalPages} basePath="?" />
+      <Pagination
+        page={posts.page}
+        totalPages={posts.totalPages}
+        basePath={paginationBasePath ?? '?'}
+      />
     </div>
   );
 }

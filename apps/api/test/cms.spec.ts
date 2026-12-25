@@ -116,7 +116,11 @@ describe('api scopes', () => {
   it('limits keys to the scopes they were given', () => {
     assert.equal(scopeAllows(['content:read'], 'GET', '/api/content'), true);
     assert.equal(scopeAllows(['content:read'], 'POST', '/api/content'), false);
-    assert.equal(scopeAllows(['content:read'], 'POST', '/api/graphql'), true);
+    // Read-only keys may not POST GraphQL (mutations ride POST); write keys may.
+    assert.equal(scopeAllows(['content:read'], 'POST', '/api/graphql'), false);
+    assert.equal(scopeAllows(['content:write'], 'POST', '/api/graphql'), true);
+    assert.equal(scopeAllows(['content:read'], 'GET', '/api/graphql'), true);
+    assert.equal(scopeAllows(['content:read'], 'GET', '/api/content/../auth/me'), false);
     assert.equal(scopeAllows(['mcp'], 'POST', '/api/mcp'), true);
     assert.equal(scopeAllows(['*'], 'POST', '/api/auth/login'), false);
     assert.equal(scopeAllows(['media:write'], 'POST', '/api/media/upload'), true);

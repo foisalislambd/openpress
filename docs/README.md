@@ -29,7 +29,7 @@ Welcome to the OpenPress docs. Pick a guide below.
 - [Code of Conduct](../CODE_OF_CONDUCT.md) — community standards
 - [Security](../SECURITY.md) — how to report vulnerabilities
 - [Changelog](../CHANGELOG.md) — release history
-- [Distribution](distribution.md) — MIT license, GitHub releases, self-hosting, themes, plugins, fork/rebrand
+- [Distribution](distribution.md) — licensing (MIT + GPL-2.0-or-later icons), GitHub releases, self-hosting, themes, plugins, fork/rebrand
 
 ## Quick links
 

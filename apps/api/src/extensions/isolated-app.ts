@@ -15,7 +15,13 @@ export function isolatedParentOrigin(origin: string | undefined) {
 
 export function resolvePluginFile(root: string, relative: string) {
   const file = String(relative || '').replace(/^\/+/, '');
-  if (!FILE_RE.test(file) || file.includes('..') || (!file.endsWith('.html') && !file.endsWith('.js'))) {
+  if (
+    !FILE_RE.test(file) ||
+    file.includes('..') ||
+    file.includes('%') ||
+    file.includes('\\') ||
+    (!file.endsWith('.html') && !file.endsWith('.js'))
+  ) {
     throw new Error('Invalid plugin file');
   }
   const base = resolve(root);
@@ -49,10 +55,43 @@ export function readBridgeCall(data: unknown) {
   return { id, method, path, body: record.body };
 }
 
+/**
+ * Strict plugin REST path validator, shared by the API and (via the web
+ * copy) the isolated-app bridge. Percent-encoding is rejected outright:
+ * `/%2e%2e/...` must never reach a URL parser that would normalize it into
+ * a traversal out of /api/plugins/<id>/rest/.
+ */
 export function isPluginPath(path: string) {
-  if (!path.startsWith('/') || path.length > 200) return false;
-  if (path.includes('..') || path.includes('\\') || path.includes('//') || path.includes('?') || path.includes('#')) return false;
+  if (typeof path !== 'string' || !path.startsWith('/') || path.length > 200) return false;
+  if (
+    path.includes('..') ||
+    path.includes('%') ||
+    path.includes('\\') ||
+    path.includes('//') ||
+    path.includes('?') ||
+    path.includes('#') ||
+    /[\u0000-\u0020\u007f]/.test(path)
+  ) {
+    return false;
+  }
   return /^\/[a-zA-Z0-9/_-]*$/.test(path);
+}
+
+/**
+ * Validator for plugin-relative bundle files (app-screen entry, block
+ * editor). Unlike REST paths these are real filenames, so a single dot
+ * extension is required — the strict REST validator above rejects
+ * `/admin/inbox.html`, which silently dropped every app screen and block
+ * editor at registration. Segments may not be `.`/`..`, start with a dot,
+ * or contain percent-encoding, backslashes, or empty parts, so the result
+ * can never traverse out of the plugin directory; `resolvePluginFile`
+ * re-checks containment when the file is served.
+ */
+export function isPluginFilePath(path: string) {
+  if (typeof path !== 'string' || !path.startsWith('/') || path.length > 200) return false;
+  if (!/\.(html|js)$/.test(path)) return false;
+  const segments = path.slice(1).split('/');
+  return segments.every((segment) => /^[a-zA-Z0-9_-]+(\.[a-zA-Z0-9]+)?$/.test(segment));
 }
 
 export function readBlockChange(data: unknown, keys: string[]) {

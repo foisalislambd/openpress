@@ -21,7 +21,7 @@ Or pack a tarball in that checkout and run the packed CLI. This still does not p
 
 ```bash
 pnpm --filter create-openpress pack --pack-destination /tmp/openpress-cli
-tar -xzf /tmp/openpress-cli/create-openpress-1.0.7.tgz -C /tmp/openpress-cli
+tar -xzf /tmp/openpress-cli/create-openpress-*.tgz -C /tmp/openpress-cli
 node /tmp/openpress-cli/package/bin/create-openpress.mjs "/tmp/my site" --yes --skip-install
 ```
 
@@ -114,7 +114,7 @@ pnpm --filter @openpress/web start
 
 `pnpm db:migrate` applies `apps/api/db/migrations/*.sql` in order. The local seed creates `admin@openpress.local` / `admin12345`. Change that password before anyone else can reach the site.
 
-`docker-compose.prod.yml` in the generated project builds API and web images from that source. Change its JWT values before exposing it.
+`docker-compose.prod.yml` in the generated project builds API, worker, and web images from that source and migrates before starting. Set `POSTGRES_PASSWORD`, `JWT_SECRET`, `JWT_REFRESH_SECRET`, `WEB_ORIGIN`, `API_PUBLIC_URL`, and `NEXT_PUBLIC_API_URL` in the environment before exposing it — do not edit secrets into the file.
 
 The copy omits `.github` workflows, so pushing the generated project somewhere does not run OpenPress's Release workflow.
 
@@ -127,7 +127,7 @@ node packages/create-openpress/bin/create-openpress.mjs theme harbor ./harbor
 node packages/create-openpress/bin/create-openpress.mjs theme harbor-child ./harbor-child --parent harbor
 node packages/create-openpress/bin/create-openpress.mjs validate ./harbor
 node packages/create-openpress/bin/create-openpress.mjs pack ./hello-note --out ./hello-note.zip
-node packages/create-openpress/bin/create-openpress.mjs compose 1.0.7 > /tmp/docker-compose.ghcr.yml
+node packages/create-openpress/bin/create-openpress.mjs compose 1.1.0 > /tmp/docker-compose.ghcr.yml
 ```
 
 `plugin` writes `plugin.json` and `index.js`. `--force` may replace those files. It does not apply to a project directory.

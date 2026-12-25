@@ -29,7 +29,7 @@ Tarball, without publishing:
 
 ```bash
 pnpm --filter create-openpress pack --pack-destination /tmp/openpress-cli
-tar -xzf /tmp/openpress-cli/create-openpress-1.0.7.tgz -C /tmp/openpress-cli
+tar -xzf /tmp/openpress-cli/create-openpress-*.tgz -C /tmp/openpress-cli
 node /tmp/openpress-cli/package/bin/create-openpress.mjs "/tmp/my site" --yes --skip-install
 ```
 
@@ -45,7 +45,9 @@ Choose one option.
 docker compose up -d
 ```
 
-Uses `postgresql://openpress:openpress@localhost:5432/openpress`.
+Uses `postgresql://openpress:openpress@localhost:5432/openpress`. The port is
+bound to `127.0.0.1` only: these are published development credentials, so
+never expose this database or reuse the password anywhere shared.
 
 ### Option B — Embedded Postgres (no Docker)
 
@@ -75,13 +77,20 @@ cp apps/web/.env.example apps/web/.env
 | `JWT_REFRESH_SECRET` | Refresh token secret |
 | `PORT` | API port (default `4000`) |
 | `UPLOAD_DIR` | Media upload folder (default `./uploads`) |
-| `WEB_ORIGIN` | Optional CORS origin for production |
+| `WEB_ORIGIN` | Public site origin; required in production |
+| `API_PUBLIC_URL` | Public API origin; set in production |
+| `REDIS_URL` | Optional; enables the separate worker for imports/derivatives |
+
+The full list (S3, OAuth, SMTP, WebAuthn, AI, demo mode) is commented in
+`apps/api/.env.example`.
 
 ### Web (`apps/web/.env`)
 
 | Variable | Description |
 |----------|-------------|
-| `NEXT_PUBLIC_API_URL` | API URL (default `http://localhost:4000`) |
+| `NEXT_PUBLIC_API_URL` | Public API URL (default `http://localhost:4000`). Inlined at **build** time |
+| `NEXT_PUBLIC_SITE_URL` | Public site origin |
+| `OPENPRESS_CODE_THEMES` | Web-only switch for `react-v1` themes (see `.env.example`) |
 
 ## 4. Migrate and seed
 

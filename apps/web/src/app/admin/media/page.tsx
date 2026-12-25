@@ -154,7 +154,10 @@ export default function MediaPage() {
   }
 
   async function remove(ids: string[]) {
-    if (!ids.length) return;
+    if (!ids.length) {
+      setError('Select at least one file first.');
+      return;
+    }
     if (!confirm(ids.length === 1 ? 'Delete this file permanently?' : `Delete ${ids.length} files permanently?`)) return;
     setError('');
     try {
@@ -193,13 +196,23 @@ export default function MediaPage() {
       <span>
         {data?.total ?? 0} item{(data?.total ?? 0) === 1 ? '' : 's'}
       </span>
-      <button type="button" disabled={page <= 1} onClick={() => setPage((value) => value - 1)}>
+      <button
+        type="button"
+        aria-label="Previous page"
+        disabled={page <= 1}
+        onClick={() => setPage((value) => value - 1)}
+      >
         ‹
       </button>
       <span>
         {page} of {totalPages}
       </span>
-      <button type="button" disabled={page >= totalPages} onClick={() => setPage((value) => value + 1)}>
+      <button
+        type="button"
+        aria-label="Next page"
+        disabled={page >= totalPages}
+        onClick={() => setPage((value) => value + 1)}
+      >
         ›
       </button>
       <label>
@@ -277,6 +290,7 @@ export default function MediaPage() {
         id="upload"
         type="file"
         multiple
+        aria-label="Upload media files"
         accept="image/*,video/*,audio/*,application/pdf"
         className="hidden"
         onChange={(event) => upload(event.target.files)}
@@ -300,10 +314,20 @@ export default function MediaPage() {
           </Button>
         </div>
         <div className="op-media-mode">
-          <button type="button" className={mode === 'list' ? 'is-current' : undefined} onClick={() => setMode('list')}>
+          <button
+            type="button"
+            aria-pressed={mode === 'list'}
+            className={mode === 'list' ? 'is-current' : undefined}
+            onClick={() => setMode('list')}
+          >
             List
           </button>
-          <button type="button" className={mode === 'grid' ? 'is-current' : undefined} onClick={() => setMode('grid')}>
+          <button
+            type="button"
+            aria-pressed={mode === 'grid'}
+            className={mode === 'grid' ? 'is-current' : undefined}
+            onClick={() => setMode('grid')}
+          >
             Grid
           </button>
           {pager}
@@ -351,11 +375,24 @@ export default function MediaPage() {
                         {item.alt || item.filename}
                       </button>
                       <div className="op-row-actions">
-                        <Link href={`/admin/media/${item.id}`}>Edit</Link>
+                        <Link href={`/admin/media/${encodeURIComponent(item.id)}`}>Edit</Link>
                         <a href={absolute(item.url)} target="_blank" rel="noreferrer">
                           View
                         </a>
-                        <button type="button" onClick={() => navigator.clipboard.writeText(absolute(item.url))}>
+                        <button
+                          type="button"
+                          onClick={async () => {
+                            try {
+                              await navigator.clipboard.writeText(absolute(item.url));
+                              setError('');
+                              setNotice('URL copied.');
+                            } catch (err) {
+                              console.error('Failed to copy media URL', err);
+                              setNotice('');
+                              setError('Could not copy the URL.');
+                            }
+                          }}
+                        >
                           Copy URL
                         </button>
                         <button type="button" className="is-delete" onClick={() => remove([item.id])}>
@@ -372,7 +409,7 @@ export default function MediaPage() {
             ))}
             {items.length === 0 ? (
               <tr>
-                <td colSpan={5}>No media files found.</td>
+                <td colSpan={5}>{error ? 'Media could not be loaded.' : 'No media files found.'}</td>
               </tr>
             ) : null}
           </tbody>
@@ -380,6 +417,9 @@ export default function MediaPage() {
       ) : (
         <div className="grid items-start gap-4 lg:grid-cols-[minmax(0,1fr)_260px]">
           <div className="op-media-grid">
+            {items.length === 0 ? (
+              <p className="op-description">{error ? 'Media could not be loaded.' : 'No media files found.'}</p>
+            ) : null}
             {items.map((item) => (
               <div
                 key={item.id}
@@ -405,7 +445,7 @@ export default function MediaPage() {
                   </div>
                 )}
                 <div className="op-media-actions">
-                  <Link href={`/admin/media/${item.id}`} onClick={(event) => event.stopPropagation()}>
+                  <Link href={`/admin/media/${encodeURIComponent(item.id)}`} onClick={(event) => event.stopPropagation()}>
                     Edit
                   </Link>
                   <button
@@ -448,12 +488,20 @@ export default function MediaPage() {
                   <button
                     type="button"
                     onClick={async () => {
-                      const updated = await api<Media>(`/media/${selectedItem.id}`, {
-                        method: 'PATCH',
-                        body: JSON.stringify({ alt, caption }),
-                      });
-                      setSelectedItem(updated);
-                      setTick((value) => value + 1);
+                      setError('');
+                      try {
+                        const updated = await api<Media>(`/media/${encodeURIComponent(selectedItem.id)}`, {
+                          method: 'PATCH',
+                          body: JSON.stringify({ alt, caption }),
+                        });
+                        setSelectedItem(updated);
+                        setNotice('Attachment details saved.');
+                        setTick((value) => value + 1);
+                      } catch (err) {
+                        console.error('Failed to save attachment details', err);
+                        setNotice('');
+                        setError(err instanceof Error ? err.message : 'Could not save attachment details');
+                      }
                     }}
                   >
                     Save details
@@ -465,7 +513,7 @@ export default function MediaPage() {
                         {(['x', 'y', 'width', 'height'] as const).map((key) => (
                           <input
                             key={key}
-                            aria-label={key}
+                            aria-label={`Crop ${key}`}
                             className="border border-[#8c8f94] px-1 py-0.5"
                             value={crop[key]}
                             onChange={(event) => setCrop({ ...crop, [key]: event.target.value })}
@@ -475,17 +523,37 @@ export default function MediaPage() {
                       <button
                         type="button"
                         onClick={async () => {
-                          const updated = await api<Media>(`/media/${selectedItem.id}/crop`, {
-                            method: 'POST',
-                            body: JSON.stringify({
-                              x: Number(crop.x),
-                              y: Number(crop.y),
-                              width: Number(crop.width),
-                              height: Number(crop.height),
-                            }),
-                          });
-                          setSelectedItem(updated);
-                          setTick((value) => value + 1);
+                          const values = {
+                            x: Number(crop.x),
+                            y: Number(crop.y),
+                            width: Number(crop.width),
+                            height: Number(crop.height),
+                          };
+                          if (
+                            !Object.values(values).every((value) => Number.isFinite(value)) ||
+                            values.x < 0 ||
+                            values.y < 0 ||
+                            values.width <= 0 ||
+                            values.height <= 0
+                          ) {
+                            setNotice('');
+                            setError('Crop needs x/y of 0 or more and a positive width and height.');
+                            return;
+                          }
+                          setError('');
+                          try {
+                            const updated = await api<Media>(`/media/${encodeURIComponent(selectedItem.id)}/crop`, {
+                              method: 'POST',
+                              body: JSON.stringify(values),
+                            });
+                            setSelectedItem(updated);
+                            setNotice('Crop applied.');
+                            setTick((value) => value + 1);
+                          } catch (err) {
+                            console.error('Failed to crop media', err);
+                            setNotice('');
+                            setError(err instanceof Error ? err.message : 'Could not crop this file');
+                          }
                         }}
                       >
                         Apply crop

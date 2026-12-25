@@ -7,10 +7,16 @@ import { codeThemesEnabled, themeSourceError } from './code-theme-policy';
 // Loader for uploaded full-code React themes ("react-v1" engine).
 // The API bundles the theme's JSX source into a single CommonJS file;
 // here we evaluate it server-side, providing React from the host app.
+// The vm context and the source denylist (code-theme-policy.ts) are
+// defense-in-depth only, NOT a sandbox: theme code runs in this process
+// and can reach the host runtime through React itself. That is why the
+// loader is off unless OPENPRESS_CODE_THEMES=1 in every environment and
+// an enabled code theme must be treated as trusted admin code.
 
 const API_URL = process.env.NEXT_PUBLIC_API_URL ?? 'http://localhost:4000';
 
 const cache = new Map<string, ThemeDefinition>();
+const CACHE_LIMIT = 8;
 
 function requireShim(name: string) {
   if (name === 'react') return React;
@@ -25,15 +31,23 @@ export async function loadCodeTheme(
   version: string,
   updatedAt: number,
 ): Promise<ThemeDefinition | null> {
-  const cacheKey = `${id}@${version}:${updatedAt}`;
-  const cached = cache.get(cacheKey);
-  if (cached) return cached;
-
+  // Gate before the cache too: disabling the flag must stop serving a
+  // previously loaded code theme, not just stop loading new ones.
   if (!codeThemesEnabled()) return null;
 
+  const cacheKey = `${id}@${version}:${updatedAt}`;
+  const cached = cache.get(cacheKey);
+  if (cached) {
+    cache.delete(cacheKey);
+    cache.set(cacheKey, cached);
+    return cached;
+  }
+
   try {
-    const res = await fetch(`${API_URL}/api/themes/installed/${id}/bundle.js`, {
-      next: { revalidate: 10 },
+    const res = await fetch(`${API_URL}/api/themes/installed/${encodeURIComponent(id)}/bundle.js`, {
+      // No data cache: the in-process cache is keyed by version+updatedAt,
+      // so a cached fetch could pair a new key with the old bundle.
+      cache: 'no-store',
     });
     if (!res.ok) return null;
     const source = await res.text();
@@ -88,7 +102,17 @@ export async function loadCodeTheme(
       Page: exported.Page,
       Archive: exported.Archive,
     };
+    // Bound the cache: evict oldest entries (Map keeps insertion order) and
+    // drop superseded versions of the same theme so updates cannot leak.
+    for (const key of [...cache.keys()]) {
+      if (key.startsWith(`${id}@`) && key !== cacheKey) cache.delete(key);
+    }
     cache.set(cacheKey, theme);
+    while (cache.size > CACHE_LIMIT) {
+      const oldest = cache.keys().next().value;
+      if (oldest === undefined) break;
+      cache.delete(oldest);
+    }
     return theme;
   } catch (err) {
     console.error(`Failed to load code theme "${id}":`, err);

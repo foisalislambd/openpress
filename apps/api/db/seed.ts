@@ -81,6 +81,16 @@ async function main() {
     [randomUUID(), 'admin@openpress.local', 'Admin', passwordHash],
   );
   const adminId = admin.rows[0].id;
+  // The seed admin is the network admin. The column arrives with
+  // migration 012; on an unmigrated database the runtime backfill
+  // promotes the earliest ADMIN on first login instead.
+  const hasNetworkAdmin = await pool.query(
+    `SELECT 1 FROM information_schema.columns
+     WHERE table_name = 'users' AND column_name = 'networkAdmin'`,
+  );
+  if (hasNetworkAdmin.rowCount) {
+    await pool.query('UPDATE users SET "networkAdmin" = true WHERE id = $1', [adminId]);
+  }
 
   const category = await pool.query<{ id: string }>(
     `INSERT INTO categories (id, name, slug, description)

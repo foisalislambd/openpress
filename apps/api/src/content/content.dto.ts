@@ -1,4 +1,4 @@
-import { Allow, IsArray, IsBoolean, IsIn, IsISO8601, IsObject, IsOptional, IsString, Matches, MaxLength, MinLength } from 'class-validator';
+import { Allow, ArrayMaxSize, IsArray, IsBoolean, IsIn, IsISO8601, IsObject, IsOptional, IsString, Matches, MaxLength, MinLength } from 'class-validator';
 
 const TYPES = ['POST', 'PAGE'] as const;
 const STATUSES = ['DRAFT', 'PENDING', 'PUBLISHED', 'SCHEDULED', 'TRASHED'] as const;
@@ -8,10 +8,12 @@ const COMMENT_STATUS = ['open', 'closed'] as const;
 export class CreateContentDto {
   @IsString()
   @MinLength(1)
+  @MaxLength(300)
   title: string;
 
   @IsOptional()
   @IsString()
+  @MaxLength(200)
   slug?: string;
 
   @IsOptional()
@@ -42,10 +44,12 @@ export class CreateContentDto {
 
   @IsOptional()
   @IsString()
+  @MaxLength(5000)
   excerpt?: string;
 
   @IsOptional()
   @IsArray()
+  @ArrayMaxSize(2000)
   blocks?: unknown[];
 
   @IsOptional()
@@ -54,6 +58,7 @@ export class CreateContentDto {
 
   @IsOptional()
   @IsString()
+  @MaxLength(2000)
   coverImage?: string;
 
   @IsOptional()
@@ -62,18 +67,22 @@ export class CreateContentDto {
 
   @IsOptional()
   @IsArray()
+  @ArrayMaxSize(100)
   categoryIds?: string[];
 
   @IsOptional()
   @IsArray()
+  @ArrayMaxSize(100)
   tagIds?: string[];
 
   @IsOptional()
   @IsArray()
+  @ArrayMaxSize(100)
   termIds?: string[];
 
   @IsOptional()
   @IsString()
+  @MaxLength(41)
   postType?: string;
 
   @IsOptional()
@@ -83,6 +92,7 @@ export class CreateContentDto {
 
   @IsOptional()
   @IsString()
+  @MaxLength(64)
   translationGroup?: string;
 
   @IsOptional()
@@ -113,22 +123,27 @@ export class QueryContentDto {
 
   @IsOptional()
   @IsString()
+  @MaxLength(200)
   search?: string;
 
   @IsOptional()
   @IsString()
+  @MaxLength(120)
   category?: string;
 
   @IsOptional()
   @IsString()
+  @MaxLength(120)
   tag?: string;
 
   @IsOptional()
   @IsString()
+  @MaxLength(41)
   postType?: string;
 
   @IsOptional()
   @IsString()
+  @MaxLength(16)
   locale?: string;
 
   @IsOptional()
@@ -149,6 +164,7 @@ export class QueryContentDto {
 
   @IsOptional()
   @IsString()
+  @MaxLength(64)
   authorId?: string;
 
   @IsOptional()
@@ -173,10 +189,12 @@ export class QueryContentDto {
 
   @IsOptional()
   @IsString()
+  @MaxLength(64)
   metaKey?: string;
 
   @IsOptional()
   @IsString()
+  @MaxLength(500)
   metaValue?: string;
 
   @IsOptional()
@@ -186,11 +204,13 @@ export class QueryContentDto {
   /** JSON meta_query object or list. */
   @IsOptional()
   @IsString()
+  @MaxLength(4000)
   metaQuery?: string;
 
   /** JSON tax_query object. */
   @IsOptional()
   @IsString()
+  @MaxLength(4000)
   taxQuery?: string;
 }
 
@@ -204,13 +224,16 @@ export class UnlockDto {
 export class AutosaveDto {
   @IsString()
   @MinLength(1)
+  @MaxLength(300)
   title: string;
 
   @IsOptional()
   @IsString()
+  @MaxLength(5000)
   excerpt?: string;
 
   @IsArray()
+  @ArrayMaxSize(2000)
   blocks: unknown[];
 }
 

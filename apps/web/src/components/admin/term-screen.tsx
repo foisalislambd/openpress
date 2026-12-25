@@ -20,7 +20,12 @@ export function TermScreen({ kind }: { kind: 'categories' | 'tags' }) {
   const singular = kind === 'categories' ? 'Category' : 'Tag';
 
   const load = useCallback(() => {
-    api<(Category | Tag)[]>(path).then(setItems).catch(() => {});
+    api<(Category | Tag)[]>(path)
+      .then(setItems)
+      .catch((err) => {
+        console.error(`Could not load ${path}`, err);
+        setError(err instanceof Error ? err.message : 'Could not load terms');
+      });
   }, [path]);
 
   useEffect(load, [load]);
@@ -56,7 +61,7 @@ export function TermScreen({ kind }: { kind: 'categories' | 'tags' }) {
         : {}),
     };
     try {
-      await api(editing ? `${path}/${editing}` : path, {
+      await api(editing ? `${path}/${encodeURIComponent(editing)}` : path, {
         method: editing ? 'PATCH' : 'POST',
         body: JSON.stringify(body),
       });
@@ -134,7 +139,7 @@ export function TermScreen({ kind }: { kind: 'categories' | 'tags' }) {
                           if (!confirm(`Delete “${item.name}”?`)) return;
                           setError('');
                           try {
-                            await api(`${path}/${item.id}`, { method: 'DELETE' });
+                            await api(`${path}/${encodeURIComponent(item.id)}`, { method: 'DELETE' });
                             load();
                           } catch (err) {
                             setError(

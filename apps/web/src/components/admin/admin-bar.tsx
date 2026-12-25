@@ -6,9 +6,42 @@ import { ReactNode, useEffect, useState } from 'react';
 import type { Comment, SiteSettings, User } from '@openpress/shared';
 import { OpenPressMark } from '@/components/brand/openpress-mark';
 import { api, clearTokens } from '@/lib/client-api';
+import { normalizePage } from '@/lib/paginated';
 import './admin-bar.css';
 
 const DOCS = 'https://github.com/foisalislambd/openpress/tree/main/docs';
+
+// Pending count from GET /comments/count?status=PENDING ({count,status}).
+// Older APIs without that route fall back to the paginated list total
+// ({items,total,page,perPage,totalPages}), or the bare-array length.
+// Shell, admin bar and dashboard share one short-lived cached request.
+let pendingCache: { at: number; promise: Promise<number> } | null = null;
+
+export function fetchPendingCommentCount(): Promise<number> {
+  const now = Date.now();
+  if (pendingCache && now - pendingCache.at < 15_000) return pendingCache.promise;
+  const promise = api<{ count?: number }>('/comments/count?status=PENDING')
+    .then((data) => {
+      if (typeof data.count !== 'number') throw new Error('No comment count in response');
+      return data.count;
+    })
+    .catch((err: unknown) => {
+      const status = (err as Error & { status?: number })?.status;
+      if (status !== 404 && status !== undefined) throw err;
+      return api<unknown>('/comments?status=PENDING&page=1&perPage=100').then(
+        (data) => normalizePage<Comment>(data, 100).total,
+      );
+    });
+  pendingCache = { at: now, promise };
+  promise.catch(() => {
+    if (pendingCache?.promise === promise) pendingCache = null;
+  });
+  return promise;
+}
+
+export function invalidatePendingCommentCount() {
+  pendingCache = null;
+}
 
 function can(user: User, cap: string, roles: string[]) {
   if (user.capabilities?.includes(cap)) return true;
@@ -63,7 +96,8 @@ export function AdminBar({
 }) {
   const router = useRouter();
   const [siteTitle, setSiteTitle] = useState('OpenPress');
-  const [pending, setPending] = useState(0);
+  const [pending, setPending] = useState<number | null>(null);
+  const [pendingError, setPendingError] = useState(false);
   const [sites, setSites] = useState<{ id: string; name: string; slug: string }[]>([]);
   const [siteSlug, setSiteSlug] = useState('');
 
@@ -79,14 +113,26 @@ export function AdminBar({
   useEffect(() => {
     api<SiteSettings>('/settings')
       .then((settings) => setSiteTitle(settings.siteTitle || 'OpenPress'))
-      .catch(() => {});
+      .catch((err) => console.error('Could not load site settings for the admin bar', err));
     const storedSite = window.localStorage.getItem('op_site') ?? 'primary';
     queueMicrotask(() => setSiteSlug(storedSite));
-    api<{ id: string; name: string; slug: string }[]>('/sites').then(setSites).catch(() => setSites([]));
+    api<{ id: string; name: string; slug: string }[]>('/sites')
+      .then(setSites)
+      .catch((err) => {
+        console.error('Could not load sites for the admin bar', err);
+        setSites([]);
+      });
     if (canModerate) {
-      api<Comment[]>('/comments?status=PENDING')
-        .then((rows) => setPending(rows.length))
-        .catch(() => {});
+      fetchPendingCommentCount()
+        .then((count) => {
+          setPending(count);
+          setPendingError(false);
+        })
+        .catch((err) => {
+          console.error('Could not load the pending comment count', err);
+          setPending(null);
+          setPendingError(true);
+        });
     }
   }, [canModerate]);
 
@@ -161,9 +207,13 @@ export function AdminBar({
       </div>
       <div className="op-ab-side is-end">
         {canModerate ? (
-          <Link href="/admin/comments" className="op-ab-top op-ab-comments" title={pending > 0 ? `${pending} in moderation` : 'Comments'} aria-label={pending > 0 ? `${pending} comments in moderation` : 'Comments'}>
+          <Link href="/admin/comments" className="op-ab-top op-ab-comments" title={pendingError ? 'Comments in moderation: unknown' : pending !== null && pending > 0 ? `${pending} in moderation` : 'Comments'} aria-label={pendingError ? 'Comments in moderation: unknown' : pending !== null && pending > 0 ? `${pending} comments in moderation` : 'Comments'}>
             <span className="dashicons dashicons-admin-comments" aria-hidden />
-            {pending > 0 ? <span className="op-ab-count">{pending > 99 ? '99+' : pending}</span> : null}
+            {pendingError ? (
+              <span className="op-ab-count">—</span>
+            ) : pending !== null && pending > 0 ? (
+              <span className="op-ab-count">{pending > 99 ? '99+' : pending}</span>
+            ) : null}
           </Link>
         ) : null}
         <div
@@ -190,7 +240,18 @@ export function FrontAdminBar() {
   const [user, setUser] = useState<User | null>(null);
 
   useEffect(() => {
-    api<User>('/auth/me').then(setUser).catch(() => setUser(null));
+    // Anonymous visitors have no hint cookie, so skip the session probe
+    // entirely instead of firing a request that is bound to 401.
+    const hinted =
+      document.cookie.split(';').some((part) => part.trim() === 'op_signed_in=1') ||
+      window.sessionStorage.getItem('op_signed_in') === '1';
+    if (!hinted) return;
+    api<User>('/auth/me')
+      .then(setUser)
+      .catch((err) => {
+        console.warn('No signed-in session for the front admin bar', err);
+        setUser(null);
+      });
   }, []);
 
   if (!user) return null;

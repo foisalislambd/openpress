@@ -7,11 +7,21 @@ Production checklist for OpenPress.
 Released versions are on GHCR. Pin the version from `VERSION.md` (see [releasing.md](releasing.md)):
 
 ```bash
-docker pull ghcr.io/foisalislambd/openpress-api:0.3.0
-docker pull ghcr.io/foisalislambd/openpress-web:0.3.0
+docker pull ghcr.io/foisalislambd/openpress-api:1.1.0
+docker pull ghcr.io/foisalislambd/openpress-web:1.1.0
 ```
 
-From a GitHub checkout, `node packages/create-openpress/bin/create-openpress.mjs compose <version>` prints a Compose file that pins those images. It does not pull them. `npx create-openpress` is not published. A normal project scaffold (`create-openpress <directory>`) copies this source tree instead, and `docker-compose.prod.yml` builds images from that source. Image tags for a version exist after that version is merged to `main` and the Release workflow finishes. See [releasing.md](releasing.md).
+From a GitHub checkout, `node packages/create-openpress/bin/create-openpress.mjs compose <version>` prints a Compose file that pins those images (postgres, redis, one-shot migrate, api, worker, web, with persistent volumes). It does not pull them. `npx create-openpress` is not published. A normal project scaffold (`create-openpress <directory>`) copies this source tree instead, and `docker-compose.prod.yml` builds images from that source. Image tags for a version exist after that version is merged to `main` and the Release workflow finishes. See [releasing.md](releasing.md).
+
+**Web image caveat:** `NEXT_PUBLIC_API_URL` is inlined into the browser bundle at image build time. The published GHCR web image is built with `http://localhost:4000`, so it only works for a browser on the same machine. For a public domain, rebuild the web image with your API origin:
+
+```bash
+docker build -f apps/web/Dockerfile \
+  --build-arg NEXT_PUBLIC_API_URL=https://api.example.com \
+  -t openpress-web:local .
+```
+
+`docker-compose.prod.yml` passes this build arg from the environment, so a source build there is correct as long as you rebuild the web image when the URL changes. Runtime environment variables cannot change an already-built bundle.
 
 ## Build
 
@@ -21,9 +31,12 @@ pnpm db:migrate
 pnpm build
 ```
 
-Run:
+Run (from the repository root; the API resolves `.env`, `uploads/`,
+`plugins/`, and `themes-store/` relative to its working directory, so start
+it from `apps/api`, not the root):
 
-- API: `node apps/api/dist/main.js` (or `pnpm --filter @openpress/api start`)
+- API: `cd apps/api && NODE_ENV=production node dist/main.js` (or `pnpm --filter @openpress/api start` from the root, which sets the working directory for you)
+- Worker (optional, needs `REDIS_URL`): `pnpm --filter @openpress/api worker`
 - Web: `pnpm --filter @openpress/web start` (port 3000)
 
 Use a process manager (PM2, systemd, Docker) for both processes.
@@ -39,18 +52,27 @@ JWT_REFRESH_SECRET=<different-long-random-string>
 PORT=4000
 UPLOAD_DIR=/var/openpress/uploads
 WEB_ORIGIN=https://yourdomain.com
+API_PUBLIC_URL=https://api.yourdomain.com
 NODE_ENV=production
-# Leave unset in production. Set to 1 only if you trust every installed react-v1 theme with the web server.
-# OPENPRESS_CODE_THEMES=0
+# Passkeys: hostname only, and the site origin.
+WEBAUTHN_RP_ID=yourdomain.com
+WEBAUTHN_ORIGIN=https://yourdomain.com
 ```
+
+`OPENPRESS_CODE_THEMES` is a **web** variable (below), not an API one. The
+full API list — Redis, S3, OAuth, SMTP, AI — is commented in
+`apps/api/.env.example`.
 
 The API process exits on boot when `NODE_ENV=production` and `JWT_SECRET`, `JWT_REFRESH_SECRET`, `DATABASE_URL`, or `WEB_ORIGIN` is missing or still a documented placeholder.
 
 ### Web
 
 ```env
+# Build-time value (see the web image caveat above), not runtime-only.
 NEXT_PUBLIC_API_URL=https://api.yourdomain.com
-# Same switch as the API note above. The web server is what evaluates react-v1 themes.
+NEXT_PUBLIC_SITE_URL=https://yourdomain.com
+# Leave 0/unset in production. Set to 1 only if you trust every installed
+# react-v1 theme with the web server process.
 OPENPRESS_CODE_THEMES=0
 ```
 
@@ -74,7 +96,7 @@ Set `WEB_ORIGIN` to your public site URL for CORS.
 
 ## File storage
 
-`UPLOAD_DIR` must be **persistent** across deploys. For multi-instance APIs, use shared storage (NFS, S3 adapter — roadmap).
+`UPLOAD_DIR` must be **persistent** across deploys. Both Compose files mount named volumes for uploads, plugins, and themes, shared by the API and worker. For multi-instance APIs, use shared storage: NFS, or the built-in S3-compatible driver (`STORAGE_DRIVER=s3` plus the `S3_*` variables in `apps/api/.env.example`).
 
 Themes and plugins:
 
@@ -111,7 +133,9 @@ Either:
 
 ## Docker
 
-`docker-compose.yml` starts Postgres for local development and uses the local password `openpress`. `docker-compose.prod.yml` builds the API, worker, and web images. It reads `JWT_SECRET`, `JWT_REFRESH_SECRET`, and `POSTGRES_PASSWORD` from the environment and does not embed defaults. Use a URL-safe password, because it is also interpolated into `DATABASE_URL`. Postgres is health-checked, and the API exposes `GET /api/health`. Apply migration `009_session_refresh.sql` before deploying this version so logout and refresh rotation can store a refresh-token hash.
+`docker-compose.yml` starts Postgres for local development (loopback only) and uses the local password `openpress`. `docker-compose.prod.yml` builds the API, worker, and web images, runs a one-shot `migrate` service before the API/worker start, and keeps Postgres, Redis, uploads, plugins, and themes in named volumes. It requires `POSTGRES_PASSWORD`, `JWT_SECRET`, `JWT_REFRESH_SECRET`, `WEB_ORIGIN`, and `API_PUBLIC_URL` from the environment and embeds no secret defaults; `NEXT_PUBLIC_API_URL` is passed as a web build arg. Use a URL-safe Postgres password, because it is also interpolated into `DATABASE_URL`. Ports bind to `127.0.0.1` for a same-host reverse proxy (`API_BIND`/`WEB_BIND=0.0.0.0` exposes them directly). Postgres and Redis are health-checked, and the API exposes `GET /api/health`. Migrations are applied by the `migrate` service on every `up`, so there is no manual migration step.
+
+First admin: register the first account at `$WEB_ORIGIN/admin` (it becomes Admin), or deliberately seed demo data with `ALLOW_DEMO_SEED=true docker compose -f docker-compose.prod.yml run --rm -e ALLOW_DEMO_SEED=true migrate ./node_modules/.bin/tsx db/seed.ts` and change the seeded password immediately.
 
 Released images are also published to GHCR. Pin them from `VERSION.md`, or print a Compose file with `node packages/create-openpress/bin/create-openpress.mjs compose <version>`.
 

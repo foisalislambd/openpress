@@ -96,13 +96,26 @@ export interface GraphqlFieldDef {
   resolve: (args: Record<string, unknown>) => unknown | Promise<unknown>;
 }
 
+export interface PluginRouteUser {
+  id: string;
+  email?: string;
+  role?: string;
+  capabilities: string[];
+}
+
 export interface PluginRoute {
   pluginId: string;
   method: string;
   path: string;
   /** When true, the route requires a signed-in session. The iframe never sees that session. */
   auth?: boolean;
-  handler: (req: { query: Record<string, string>; body: unknown }) => unknown | Promise<unknown>;
+  /** When set, the signed-in user must also hold this capability. Implies auth. */
+  capability?: string;
+  handler: (req: {
+    query: Record<string, string>;
+    body: unknown;
+    user: PluginRouteUser | null;
+  }) => unknown | Promise<unknown>;
 }
 
 export interface PluginAsset {
@@ -114,6 +127,42 @@ export interface PluginAsset {
 }
 
 const SLUG_RE = /^[a-z0-9][a-z0-9-]*$/;
+
+/** Per-plugin registration caps so one plugin cannot bloat chrome/registry responses. */
+export const REGISTRATION_CAPS: Record<string, number> = {
+  pages: 20,
+  collections: 50,
+  metaBoxes: 50,
+  dashboard: 20,
+  forms: 50,
+  notices: 20,
+  widgets: 50,
+  shortcodes: 50,
+  blocks: 50,
+  routes: 100,
+  graphqlTypes: 50,
+  graphqlFields: 100,
+  assets: 50,
+};
+
+/** Shortcode tags and block names core owns; plugins may not shadow them. */
+export const RESERVED_SHORTCODES = new Set([
+  'gallery', 'caption', 'embed', 'audio', 'video', 'playlist', 'form', 'widget', 'block',
+]);
+export const RESERVED_BLOCK_NAMES = new Set([
+  'paragraph', 'heading', 'image', 'list', 'quote', 'code', 'table', 'separator',
+  'spacer', 'buttons', 'columns', 'group', 'cover', 'gallery', 'embed', 'pluginBlock',
+  'core/paragraph', 'core/heading', 'core/image', 'core/list', 'core/quote',
+]);
+const RESERVED_GRAPHQL_FIELDS = new Set(['posts', 'post', 'media', 'categories', 'tags', 'comments']);
+const RESERVED_GRAPHQL_TYPES = new Set(['Post', 'PostList', 'MediaItem', 'Term', 'Comment', 'Query', 'Mutation']);
+
+function assertCap(rows: { pluginId: string }[], pluginId: string, kind: string) {
+  const cap = REGISTRATION_CAPS[kind] ?? 50;
+  if (rows.filter((row) => row.pluginId === pluginId).length >= cap) {
+    throw new Error(`Plugin "${pluginId}" exceeded the ${kind} registration limit (${cap})`);
+  }
+}
 
 function styleClass(props: Record<string, unknown> | undefined) {
   const style = typeof props?.blockStyle === 'string' ? props.blockStyle : '';
@@ -177,11 +226,13 @@ export class ExtensionRegistry {
 
   addPage(page: AdminPage) {
     if (!SLUG_RE.test(page.slug)) throw new Error('Admin page slug must be lowercase');
+    if (!this.pages.some((row) => row.pluginId === page.pluginId && row.slug === page.slug)) assertCap(this.pages, page.pluginId, 'pages');
     this.pages = this.pages.filter((row) => !(row.pluginId === page.pluginId && row.slug === page.slug));
     this.pages.push({ ...page, screen: page.screen || 'form' });
   }
 
   addCollection(pluginId: string, schema: CollectionSchema) {
+    if (!this.collections.some((row) => row.pluginId === pluginId && row.schema.name === schema.name)) assertCap(this.collections, pluginId, 'collections');
     this.collections = this.collections.filter((row) => !(row.pluginId === pluginId && row.schema.name === schema.name));
     this.collections.push({ pluginId, schema });
   }
@@ -192,17 +243,20 @@ export class ExtensionRegistry {
 
   addMetaBox(box: MetaBox) {
     if (!SLUG_RE.test(box.id)) throw new Error('Meta box id must be lowercase');
+    if (!this.metaBoxes.some((row) => row.pluginId === box.pluginId && row.id === box.id)) assertCap(this.metaBoxes, box.pluginId, 'metaBoxes');
     this.metaBoxes = this.metaBoxes.filter((row) => !(row.pluginId === box.pluginId && row.id === box.id));
     this.metaBoxes.push(box);
   }
 
   addDashboard(widget: DashboardWidget) {
+    if (!this.dashboard.some((row) => row.pluginId === widget.pluginId && row.id === widget.id)) assertCap(this.dashboard, widget.pluginId, 'dashboard');
     this.dashboard = this.dashboard.filter((row) => !(row.pluginId === widget.pluginId && row.id === widget.id));
     this.dashboard.push(widget);
   }
 
   addForm(form: PluginForm) {
     if (!SLUG_RE.test(form.id)) throw new Error('Form id must be lowercase');
+    if (!this.forms.some((row) => row.pluginId === form.pluginId && row.id === form.id)) assertCap(this.forms, form.pluginId, 'forms');
     this.forms = this.forms.filter((row) => !(row.pluginId === form.pluginId && row.id === form.id));
     this.forms.push(form);
   }
@@ -227,15 +281,29 @@ export class ExtensionRegistry {
   }
 
   addNotice(notice: AdminNotice) {
+    assertCap(this.notices, notice.pluginId, 'notices');
     this.notices.push({ ...notice, message: notice.message.slice(0, 300) });
   }
 
   addWidget(widget: WidgetType) {
+    if (!SLUG_RE.test(widget.id)) throw new Error('Widget id must be lowercase');
+    if (!this.widgets.some((row) => row.pluginId === widget.pluginId && row.id === widget.id)) assertCap(this.widgets, widget.pluginId, 'widgets');
     this.widgets = this.widgets.filter((row) => !(row.pluginId === widget.pluginId && row.id === widget.id));
     this.widgets.push(widget);
   }
 
   addShortcode(shortcode: Shortcode) {
+    if (!/^[a-zA-Z][\w-]{0,40}$/.test(shortcode.tag)) throw new Error('Invalid shortcode tag');
+    if (RESERVED_SHORTCODES.has(shortcode.tag.toLowerCase())) {
+      throw new Error(`Shortcode "${shortcode.tag}" is reserved by core`);
+    }
+    const clash = this.shortcodes.find(
+      (row) => row.tag === shortcode.tag && row.pluginId !== shortcode.pluginId,
+    );
+    if (clash) throw new Error(`Shortcode "${shortcode.tag}" is already registered by plugin "${clash.pluginId}"`);
+    if (!this.shortcodes.some((row) => row.pluginId === shortcode.pluginId && row.tag === shortcode.tag)) {
+      assertCap(this.shortcodes, shortcode.pluginId, 'shortcodes');
+    }
     this.shortcodes = this.shortcodes.filter(
       (row) => !(row.pluginId === shortcode.pluginId && row.tag === shortcode.tag),
     );
@@ -243,24 +311,72 @@ export class ExtensionRegistry {
   }
 
   addBlock(block: EditorBlock) {
+    if (!/^[a-z][a-z0-9-]*(?:\/[a-z][a-z0-9-]*)?$/.test(block.name)) throw new Error('Invalid block name');
+    if (RESERVED_BLOCK_NAMES.has(block.name)) throw new Error(`Block "${block.name}" is reserved by core`);
+    const namespace = block.name.includes('/') ? block.name.split('/')[0] : null;
+    if (namespace && namespace !== block.pluginId) {
+      throw new Error(`Block "${block.name}" must use the plugin id as its namespace ("${block.pluginId}/...")`);
+    }
+    const clash = this.blocks.find((row) => row.name === block.name && row.pluginId !== block.pluginId);
+    if (clash) throw new Error(`Block "${block.name}" is already registered by plugin "${clash.pluginId}"`);
+    if (!this.blocks.some((row) => row.pluginId === block.pluginId && row.name === block.name)) {
+      assertCap(this.blocks, block.pluginId, 'blocks');
+    }
     this.blocks = this.blocks.filter((row) => !(row.pluginId === block.pluginId && row.name === block.name));
     this.blocks.push(block);
   }
 
   addRoute(route: PluginRoute) {
     const method = route.method.toUpperCase();
+    if (!['GET', 'POST', 'PUT', 'PATCH', 'DELETE'].includes(method)) throw new Error('Invalid route method');
+    if (
+      !route.path.startsWith('/') ||
+      route.path.length > 200 ||
+      route.path.includes('..') ||
+      route.path.includes('%') ||
+      route.path.includes('\\') ||
+      route.path.includes('//') ||
+      route.path.includes('?') ||
+      route.path.includes('#') ||
+      !/^\/[a-zA-Z0-9/_-]*$/.test(route.path)
+    ) {
+      throw new Error('Invalid plugin route path');
+    }
+    if (route.capability != null && !/^[a-z][a-z0-9_]{1,63}$/.test(route.capability)) {
+      throw new Error('Invalid route capability');
+    }
+    if (!this.routes.some((row) => row.pluginId === route.pluginId && row.method === method && row.path === route.path)) {
+      assertCap(this.routes, route.pluginId, 'routes');
+    }
     this.routes = this.routes.filter(
       (row) => !(row.pluginId === route.pluginId && row.method === method && row.path === route.path),
     );
-    this.routes.push({ ...route, method, auth: route.auth === true });
+    this.routes.push({ ...route, method, auth: route.auth === true || Boolean(route.capability) });
   }
 
   addGraphqlType(type: GraphqlTypeDef) {
+    const name = /^type\s+([A-Z][A-Za-z0-9]{0,40})\b/.exec(type.sdl.trim())?.[1];
+    if (!name || RESERVED_GRAPHQL_TYPES.has(name)) throw new Error('Invalid or reserved GraphQL type');
+    const clash = this.graphqlTypes.find(
+      (row) => row.pluginId !== type.pluginId && new RegExp(`^type\\s+${name}\\b`).test(row.sdl.trim()),
+    );
+    if (clash) throw new Error(`GraphQL type "${name}" is already registered by plugin "${clash.pluginId}"`);
+    if (!this.graphqlTypes.some((row) => row.pluginId === type.pluginId && row.sdl === type.sdl)) {
+      assertCap(this.graphqlTypes, type.pluginId, 'graphqlTypes');
+    }
     this.graphqlTypes = this.graphqlTypes.filter((row) => !(row.pluginId === type.pluginId && row.sdl === type.sdl));
     this.graphqlTypes.push(type);
   }
 
   addGraphqlField(field: GraphqlFieldDef) {
+    if (RESERVED_GRAPHQL_FIELDS.has(field.name)) throw new Error(`GraphQL field "${field.name}" is reserved by core`);
+    const clash = this.graphqlFields.find(
+      (row) => row.role === field.role && row.name === field.name && row.pluginId !== field.pluginId,
+    );
+    if (clash) throw new Error(`GraphQL field "${field.name}" is already registered by plugin "${clash.pluginId}"`);
+    if (!this.graphqlFields.some((row) => row.pluginId === field.pluginId && row.role === field.role && row.name === field.name)) {
+      assertCap(this.graphqlFields, field.pluginId, 'graphqlFields');
+    }
     this.graphqlFields = this.graphqlFields.filter(
       (row) => !(row.pluginId === field.pluginId && row.role === field.role && row.name === field.name),
     );
@@ -272,6 +388,22 @@ export class ExtensionRegistry {
   }
 
   addAsset(asset: PluginAsset) {
+    if (!/^[a-z0-9][a-z0-9-_]{0,63}$/.test(asset.handle)) throw new Error('Invalid asset handle');
+    const file = asset.file.replace(/^\/+/, '');
+    if (
+      !file ||
+      file.length > 200 ||
+      file.includes('..') ||
+      file.includes('%') ||
+      file.includes('\\') ||
+      !/^[a-zA-Z0-9][a-zA-Z0-9./_-]*$/.test(file) ||
+      (asset.kind === 'style' ? !file.endsWith('.css') : !file.endsWith('.js'))
+    ) {
+      throw new Error('Invalid asset file');
+    }
+    if (!this.assets.some((row) => row.pluginId === asset.pluginId && row.handle === asset.handle && row.kind === asset.kind)) {
+      assertCap(this.assets, asset.pluginId, 'assets');
+    }
     this.assets = this.assets.filter(
       (row) => !(row.pluginId === asset.pluginId && row.handle === asset.handle && row.kind === asset.kind),
     );
@@ -343,10 +475,17 @@ export class ExtensionRegistry {
     );
   }
 
-  async route(pluginId: string, method: string, path: string, query: Record<string, string>, body: unknown) {
+  async route(
+    pluginId: string,
+    method: string,
+    path: string,
+    query: Record<string, string>,
+    body: unknown,
+    user: PluginRouteUser | null = null,
+  ) {
     const found = this.matchRoute(pluginId, method, path);
     if (!found) return null;
-    return found.handler({ query, body });
+    return found.handler({ query, body, user });
   }
 
   async renderWidgets(areaItems: { type?: string; title?: string; text?: string }[]) {
@@ -354,8 +493,10 @@ export class ExtensionRegistry {
     for (const item of areaItems) {
       const [pluginId, id] = String(item.type ?? '').split('/');
       const widget = this.widgets.find((row) => row.pluginId === pluginId && row.id === id);
-      const text = widget ? String(await widget.render(item)) : item.text ?? '';
-      const title = item.title ? `${item.title}: ` : '';
+      // Widget render output enters public chrome: sanitize like dashboard
+      // widgets and blocks, and escape the title.
+      const text = kses(widget ? String(await widget.render(item)) : item.text ?? '').slice(0, 20_000);
+      const title = item.title ? `${escapePluginText(item.title)}: ` : '';
       if (title || text) html.push(`${title}${text}`);
     }
     return html;
@@ -363,7 +504,7 @@ export class ExtensionRegistry {
 
   async expandBlocks(blocks: unknown[]): Promise<unknown[]> {
     const apply = async (input: string) => {
-      const matches = [...input.matchAll(/\[([a-zA-Z][\w-]*)(\s+[^\]]+)?\]/g)];
+      const matches = [...input.matchAll(/\[([a-zA-Z][\w-]*)(\s+[^\]]+)?\]/g)].slice(0, 50);
       let next = input;
       for (const match of matches) {
         const shortcode = this.shortcodes.find((row) => row.tag === match[1]);
@@ -380,7 +521,8 @@ export class ExtensionRegistry {
       return next;
     };
 
-    const walk = async (nodes: unknown[]): Promise<unknown[]> => {
+    const walk = async (nodes: unknown[], depth = 0): Promise<unknown[]> => {
+      if (depth > 10) return [];
       const out: unknown[] = [];
       for (const block of nodes) {
         if (!block || typeof block !== 'object') {
@@ -407,7 +549,7 @@ export class ExtensionRegistry {
             }),
           );
         }
-        const children = Array.isArray(record.children) ? await walk(record.children) : record.children;
+        const children = Array.isArray(record.children) ? await walk(record.children, depth + 1) : record.children;
         out.push({ ...record, props, content, children });
       }
       return out;

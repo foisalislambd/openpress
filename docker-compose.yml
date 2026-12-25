@@ -1,3 +1,8 @@
+# Local development only: PostgreSQL with the published development
+# credentials from apps/api/.env.example. The port is bound to loopback so
+# other machines on the network cannot connect with those known credentials.
+# Never use this file (or these credentials) for a shared/production deploy;
+# see docker-compose.prod.yml and docs/deployment.md.
 services:
   postgres:
     image: postgres:16-alpine
@@ -7,7 +12,7 @@ services:
       POSTGRES_PASSWORD: openpress
       POSTGRES_DB: openpress
     ports:
-      - "5432:5432"
+      - "127.0.0.1:5432:5432"
     volumes:
       - pgdata:/var/lib/postgresql/data
 

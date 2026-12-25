@@ -5,6 +5,15 @@ dist/
 .turbo/
 *.tsbuildinfo
 .env
+.env.*
+!.env.example
+*.pem
+*.key
+*.p12
+*.pfx
+.npmrc
+id_rsa*
+id_ed25519*
 *.log
 uploads/
 .pgdata/

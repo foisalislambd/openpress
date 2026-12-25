@@ -47,11 +47,35 @@ export class HooksService {
     this.events.emit(event, ...args);
   }
 
+  /**
+   * Like doAction, but handler failures are collected and the first is
+   * rethrown after every handler ran. Cron uses this so its
+   * attempts/backoff bookkeeping engages; publish-path callers keep the
+   * forgiving doAction semantics.
+   */
+  async doActionStrict(event: string, ...args: unknown[]) {
+    let firstError: unknown;
+    for (const action of this.actions.get(event) ?? []) {
+      try {
+        await action.fn(...args);
+      } catch (error) {
+        this.logger.error(`Action "${event}" failed: ${error}`);
+        if (firstError === undefined) firstError = error;
+      }
+    }
+    this.events.emit(event, ...args);
+    if (firstError !== undefined) throw firstError;
+  }
+
   addFilter(hook: string, fn: FilterFn, priority = 10) {
     return this.track(this.filters, hook, { priority, fn });
   }
 
   private track<T extends { priority: number }>(map: Map<string, T[]>, hook: string, entry: T) {
+    // A NaN/Infinity priority would corrupt ordering for every listener.
+    entry.priority = Number.isFinite(entry.priority)
+      ? Math.max(-1000, Math.min(1000, Math.trunc(entry.priority)))
+      : 10;
     const list = map.get(hook) ?? [];
     list.push(entry);
     list.sort((a, b) => a.priority - b.priority);

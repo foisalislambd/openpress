@@ -16,6 +16,7 @@ export class FeedsController {
   @Header('Content-Type', 'application/rss+xml; charset=utf-8')
   async feed() {
     const settings = await this.settings.getAll();
+    const blogPublic = settings.blogPublic !== false;
     const siteUrl = (process.env.WEB_ORIGIN ?? 'http://localhost:3000').replace(/\/$/, '');
     const rows = await this.db.query<{
       title: string;
@@ -32,7 +33,7 @@ export class FeedsController {
       [currentSiteId()],
     );
     const structure = String(settings.permalinkStructure ?? '/%postname%/');
-    const items = rows
+    const items = (blogPublic ? rows : [])
       .map((row) => {
         const link = `${siteUrl}${buildPermalink(structure, row)}`;
         const when = row.publishedAt ? new Date(row.publishedAt).toUTCString() : new Date().toUTCString();
@@ -60,18 +61,22 @@ ${items}
   @Header('Content-Type', 'application/xml; charset=utf-8')
   async sitemap() {
     const settings = await this.settings.getAll();
+    const blogPublic = settings.blogPublic !== false;
     const structure = String(settings.permalinkStructure ?? '/%postname%/');
     const siteUrl = (process.env.WEB_ORIGIN ?? 'http://localhost:3000').replace(/\/$/, '');
     const rows = await this.db.query<{ slug: string; updatedAt: Date; publishedAt: Date | null }>(
       `SELECT slug, "updatedAt", "publishedAt"
        FROM contents
        WHERE status = 'PUBLISHED' AND visibility = 'PUBLIC' AND "siteId" = $1
-       ORDER BY "updatedAt" DESC`,
+         AND ("postType" IN ('post', 'page')
+           OR EXISTS (SELECT 1 FROM post_types pt WHERE pt.slug = contents."postType" AND pt.public = true))
+       ORDER BY "updatedAt" DESC
+       LIMIT 50000`,
       [currentSiteId()],
     );
     const urls = [
       `<url><loc>${xmlEscape(siteUrl)}/</loc></url>`,
-      ...rows.map((row) => {
+      ...(blogPublic ? rows : []).map((row) => {
         const loc = `${siteUrl}${buildPermalink(structure, row)}`;
         return `<url><loc>${xmlEscape(loc)}</loc><lastmod>${new Date(row.updatedAt).toISOString()}</lastmod></url>`;
       }),

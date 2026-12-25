@@ -19,6 +19,22 @@ export interface RewriteMatch {
 }
 
 const UNSAFE = /(\(\?[<!=])|\\[1-9]|[\r\n]/;
+
+/**
+ * Catastrophic-backtracking shapes: a quantified group whose body itself
+ * contains a quantifier or an alternation, e.g. (a+)+, (.*)*, (a|aa)+.
+ */
+export function hasNestedQuantifier(pattern: string): boolean {
+  const groupRe = /\((?:\?:)?([^()]*(?:\([^()]*\)[^()]*)*)\)([+*]|\{\d+,?\d*\})/g;
+  for (const match of pattern.matchAll(groupRe)) {
+    const body = match[1];
+    if (/[+*]/.test(body.replace(/\\./g, ''))) return true;
+    if (body.includes('|')) return true;
+  }
+  return false;
+}
+
+const compiledCache = new Map<string, RegExp | null>();
 const PROBES = [
   '/hello-world',
   '/2026/01/hello-world',
@@ -38,11 +54,18 @@ const PROBES = [
 export function compileRewrite(pattern: string): RegExp | null {
   if (!pattern || pattern.length > 180 || UNSAFE.test(pattern)) return null;
   if (!pattern.startsWith('^') || !pattern.endsWith('$')) return null;
+  if (hasNestedQuantifier(pattern)) return null;
+  const cached = compiledCache.get(pattern);
+  if (cached !== undefined) return cached;
+  let compiled: RegExp | null;
   try {
-    return new RegExp(pattern);
+    compiled = new RegExp(pattern);
   } catch {
-    return null;
+    compiled = null;
   }
+  if (compiledCache.size > 500) compiledCache.clear();
+  compiledCache.set(pattern, compiled);
+  return compiled;
 }
 
 export function structureRule(structure: string | null | undefined): RewriteRule | null {
@@ -69,9 +92,12 @@ export function structureRule(structure: string | null | undefined): RewriteRule
 }
 
 export function matchRewrite(path: string, rules: RewriteRule[]): RewriteMatch | null {
+  if (!path || path.length > 512) return null;
   const pathname = path.startsWith('/') ? path : `/${path}`;
-  if (pathname.includes('..') || reserved(pathname)) return null;
-  const ordered = [...rules].sort((a, b) => a.priority - b.priority || a.id.localeCompare(b.id));
+  if (pathname.includes('..') || pathname.includes('\\') || reserved(pathname)) return null;
+  const ordered = [...rules]
+    .sort((a, b) => a.priority - b.priority || a.id.localeCompare(b.id))
+    .slice(0, 200);
   for (const rule of ordered) {
     const regex = compileRewrite(rule.pattern);
     if (!regex) continue;
@@ -135,7 +161,16 @@ function reserved(pathname: string) {
 
 function safeInternal(value: string | undefined) {
   if (!value) return null;
-  if (!value.startsWith('/') || value.startsWith('//') || value.includes('..') || value.includes('://')) return null;
+  if (
+    !value.startsWith('/') ||
+    value.startsWith('//') ||
+    value.includes('..') ||
+    value.includes('://') ||
+    value.includes('\\') ||
+    /[\u0000-\u0020\u007f]/.test(value)
+  ) {
+    return null;
+  }
   if (reserved(value)) return null;
   return value;
 }

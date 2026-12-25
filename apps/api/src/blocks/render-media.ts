@@ -14,10 +14,24 @@ registerServerBlock('image', (block, ctx) => {
 
 registerServerBlock('gallery', (block, ctx) => `<figure class="op-gallery">${ctx.children(block)}</figure>`);
 
+export function cssUrl(url: string) {
+  // Quoted url("...") with every character that could end the url() token
+  // or the declaration percent-encoded (quotes, parens, semicolons,
+  // backslashes, braces, angle brackets, whitespace and control chars):
+  // breakout text such as `a.png);position:fixed` cannot survive as CSS.
+  // Ordinary URLs (scheme, host, path, query) pass through unchanged.
+  // Manual percent-encoding: encodeURIComponent leaves ()' untouched.
+  const encoded = url.replace(/["'();\\{}\s<>`\u0000-\u001f\u007f]/g, (char) =>
+    `%${char.charCodeAt(0).toString(16).toUpperCase().padStart(2, '0')}`,
+  );
+  return `url(&quot;${encoded}&quot;)`;
+}
+
 registerServerBlock('cover', (block, ctx) => {
   const url = ctx.url(String(block.props?.url ?? ''));
-  const dim = Math.min(100, Math.max(0, Number(block.props?.dim ?? 50))) / 100;
-  const image = url ? `background-image:url(${ctx.escape(url)});` : '';
+  const rawDim = Number(block.props?.dim ?? 50);
+  const dim = (Number.isFinite(rawDim) ? Math.min(100, Math.max(0, rawDim)) : 50) / 100;
+  const image = url ? `background-image:${cssUrl(url)};` : '';
   return `<div class="op-cover" style="${image}position:relative"><div style="background:rgba(0,0,0,${dim})"></div><div class="op-cover-inner">${ctx.inline(block.content)}${ctx.children(block)}</div></div>`;
 });
 

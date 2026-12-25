@@ -9,7 +9,7 @@ Overview of post count, page count, and pending comments. Quick link to create a
 ## Posts
 
 - **List** — filter by status, search by title
-- **New post** — BlockNote editor, excerpt, cover image, categories, tags, SEO
+- **New post** — block editor, excerpt, cover image, categories, tags, SEO
 - **Save draft** — status `DRAFT`
 - **Publish** — status `PUBLISHED`, sets `publishedAt`
 - **View** — opens public URL when published

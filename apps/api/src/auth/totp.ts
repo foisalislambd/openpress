@@ -12,13 +12,24 @@ export function totpCode(secret: string, at = Date.now(), step = 30, digits = 6)
 }
 
 export function verifyTotp(secret: string, code: string, at = Date.now(), window = 1) {
+  return matchTotpCounter(secret, code, at, window) !== null;
+}
+
+/**
+ * The time-step counter a code matched, or null. Callers record the
+ * highest counter they have accepted and refuse anything at or below
+ * it, so a code cannot be replayed inside its validity window.
+ */
+export function matchTotpCounter(secret: string, code: string, at = Date.now(), window = 1) {
   const normalized = code.replace(/\s/g, '');
-  if (!/^\d{6,8}$/.test(normalized)) return false;
+  if (!/^\d{6,8}$/.test(normalized)) return null;
   const step = 30_000;
+  const current = Math.floor(at / step);
   for (let offset = -window; offset <= window; offset += 1) {
-    if (totpCode(secret, at + offset * step) === normalized) return true;
+    const counter = current + offset;
+    if (totpCode(secret, counter * step) === normalized) return counter;
   }
-  return false;
+  return null;
 }
 
 export function otpauthUrl(secret: string, account: string, issuer = 'OpenPress') {

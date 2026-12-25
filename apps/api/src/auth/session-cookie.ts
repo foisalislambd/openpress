@@ -5,6 +5,7 @@ export const ACCESS_COOKIE = 'op_access';
 export const REFRESH_COOKIE = 'op_refresh';
 export const CSRF_COOKIE = 'op_csrf';
 export const SESSION_COOKIE = 'op_session';
+export const OAUTH_STATE_COOKIE = 'op_oauth_state';
 
 export function readCookie(req: Request, name: string) {
   const header = req.headers.cookie;
@@ -75,14 +76,46 @@ function cookieAttrs(httpOnly: boolean, sameSite: 'Lax' | 'None', secure: boolea
 }
 
 function cookieSecure() {
-  const origin = process.env.WEB_ORIGIN ?? '';
+  // Production session cookies are Secure unless the operator has
+  // explicitly opted out for an http-only deployment.
+  if (process.env.NODE_ENV === 'production' && process.env.ALLOW_HTTP_ORIGIN !== 'true') {
+    return true;
+  }
+  const origin = firstOrigin(process.env.WEB_ORIGIN);
   const api = process.env.API_PUBLIC_URL ?? '';
   return origin.startsWith('https://') || api.startsWith('https://');
 }
 
+/** WEB_ORIGIN may be a comma list for CORS; cookies use the first. */
+function firstOrigin(raw: string | undefined) {
+  return (raw ?? '').split(',').map((item) => item.trim()).filter(Boolean)[0] ?? '';
+}
+
+/**
+ * Bind an OAuth flow to the browser that started it. The nonce also
+ * travels inside the signed state token; the callback compares both.
+ */
+export function writeOAuthStateCookie(res: Response, nonce: string) {
+  const sameSite = cookieSameSite();
+  const secure = sameSite === 'None' || cookieSecure();
+  res.append(
+    'Set-Cookie',
+    `${OAUTH_STATE_COOKIE}=${encodeURIComponent(nonce)}; Max-Age=600; Path=/api/auth/oauth; SameSite=${sameSite}; HttpOnly${secure ? '; Secure' : ''}`,
+  );
+}
+
+export function clearOAuthStateCookie(res: Response) {
+  const sameSite = cookieSameSite();
+  const secure = sameSite === 'None' || cookieSecure();
+  res.append(
+    'Set-Cookie',
+    `${OAUTH_STATE_COOKIE}=; Max-Age=0; Path=/api/auth/oauth; SameSite=${sameSite}; HttpOnly${secure ? '; Secure' : ''}`,
+  );
+}
+
 function cookieSameSite(): 'Lax' | 'None' {
   try {
-    const web = new URL(process.env.WEB_ORIGIN || 'http://localhost:3000');
+    const web = new URL(firstOrigin(process.env.WEB_ORIGIN) || 'http://localhost:3000');
     const api = new URL(process.env.API_PUBLIC_URL || `http://localhost:${process.env.PORT || 4000}`);
     if (registrable(web.hostname) !== registrable(api.hostname)) return 'None';
   } catch {
@@ -100,4 +133,42 @@ function registrable(hostname: string) {
 
 function isIp(host: string) {
   return /^\d+\.\d+\.\d+\.\d+$/.test(host) || host.includes(':');
+}
+
+/**
+ * Password-unlock cookie, one per post slug. The name encoding must stay
+ * in sync with the web app (password-gate / [slug] page), which reads the
+ * cookie server-side and forwards the token as x-openpress-unlock.
+ */
+export function unlockCookieName(slug: string): string {
+  const encoded = encodeURIComponent(slug).replace(/_/g, '__').replace(/%/g, '_');
+  return `op_unlock_${encoded}`;
+}
+
+/** Set the unlock token as an httpOnly cookie (1h, matching token TTL). */
+export function writeUnlockCookie(res: Response, slug: string, token: string) {
+  const sameSite = cookieSameSite();
+  const secure = sameSite === 'None' || cookieSecure();
+  res.append(
+    'Set-Cookie',
+    `${unlockCookieName(slug)}=${encodeURIComponent(token)}; Max-Age=3600; ${cookieAttrs(true, sameSite, secure)}`,
+  );
+}
+
+/** Every unlock-cookie value on the request (any slug; verified later). */
+export function readUnlockCookies(req: Request): string[] {
+  const header = req.headers.cookie;
+  if (!header) return [];
+  const values: string[] = [];
+  for (const part of header.split(';')) {
+    const separator = part.indexOf('=');
+    if (separator === -1) continue;
+    if (!part.slice(0, separator).trim().startsWith('op_unlock_')) continue;
+    try {
+      values.push(decodeURIComponent(part.slice(separator + 1).trim()));
+    } catch {
+      // Malformed cookie value: ignore it, verification would fail anyway.
+    }
+  }
+  return values.slice(0, 20);
 }

@@ -1,5 +1,5 @@
 import type { ComponentType } from 'react';
-import type { Content, ThemeArchiveProps, ThemeDefinition, ThemeHomeProps, ThemeLayoutProps, ThemeSingleProps } from '@openpress/shared';
+import { safeUrl, type Content, type ThemeArchiveProps, type ThemeDefinition, type ThemeHomeProps, type ThemeLayoutProps, type ThemeSingleProps } from '@openpress/shared';
 import { BlockRenderer } from '@openpress/theme-default';
 import { renderThemeTemplate, splitYield } from '../../../../packages/theme-sdk/src/templates';
 
@@ -20,14 +20,18 @@ export async function buildTemplateTheme(manifest: {
   await Promise.all(
     names.map(async (name) => {
       try {
-        const res = await fetch(`${API_URL}/api/themes/installed/${manifest.id}/template?name=${encodeURIComponent(name)}`, {
-          next: { revalidate: 10 },
+        const res = await fetch(`${API_URL}/api/themes/installed/${encodeURIComponent(manifest.id)}/template?name=${encodeURIComponent(name)}`, {
+          // No data cache: a re-uploaded/just-activated theme must render
+          // its current templates on the next load, not stale copies.
+          cache: 'no-store',
         });
         if (!res.ok) return;
         const body = (await res.json()) as { html?: string };
         if (body.html) files[name] = body.html;
-      } catch {
-        // A missing template falls through to the next view.
+      } catch (err) {
+        // A missing template falls through to the next view, but log it so a
+        // broken theme install is distinguishable from an absent template.
+        console.error(`Failed to load template "${name}" for theme "${manifest.id}".`, err);
       }
     }),
   );
@@ -44,7 +48,7 @@ export async function buildTemplateTheme(manifest: {
     const parts = splitYield(html);
     return (
       <div>
-        <link rel="stylesheet" href={`${API_URL}/api/themes/installed/${manifest.id}/style.css`} />
+        <link rel="stylesheet" href={`${API_URL}/api/themes/installed/${encodeURIComponent(manifest.id)}/style.css`} />
         <div dangerouslySetInnerHTML={{ __html: parts.before }} />
         {children}
         <div dangerouslySetInnerHTML={{ __html: parts.after }} />
@@ -57,18 +61,19 @@ export async function buildTemplateTheme(manifest: {
       posts: posts.items.map((item) => ({
         title: item.title,
         excerpt: item.excerpt ?? '',
-        url: item.permalink || `/${item.slug}`,
+        url: safeUrl(item.permalink) ?? `/${encodeURIComponent(item.slug)}`,
       })),
     });
     return <div dangerouslySetInnerHTML={{ __html: html }} />;
   }) as ComponentType<ThemeHomeProps>;
   const single = (file: string | undefined) =>
     ((props: ThemeSingleProps) => <SingleTemplate source={file} {...props} />) as ComponentType<ThemeSingleProps>;
-  const Archive = (({ settings, title, posts }: ThemeArchiveProps) => {
+  const Archive = (({ settings, title, posts, paginationBasePath }: ThemeArchiveProps) => {
     const html = renderThemeTemplate(files.archive || files.index || '<h1>{{title}}</h1>', {
       ...siteData(settings),
       title,
-      posts: posts.items.map((item) => ({ title: item.title, excerpt: item.excerpt ?? '', url: item.permalink || `/${item.slug}` })),
+      pagination: paginationModel(posts, paginationBasePath),
+      posts: posts.items.map((item) => ({ title: item.title, excerpt: item.excerpt ?? '', url: safeUrl(item.permalink) ?? `/${encodeURIComponent(item.slug)}` })),
     });
     return <div dangerouslySetInnerHTML={{ __html: html }} />;
   }) as ComponentType<ThemeArchiveProps>;
@@ -133,7 +138,7 @@ function flattenMenu(item: unknown): { title: string; url: string }[] {
   if (!item || typeof item !== 'object') return [];
   const record = item as { title?: string; label?: string; url?: string; children?: unknown[] };
   const title = String(record.title || record.label || '');
-  const url = String(record.url || '');
+  const url = safeUrl(record.url) ?? '';
   const children = Array.isArray(record.children) ? record.children.flatMap((child) => flattenMenu(child)) : [];
   return title ? [{ title, url }, ...children] : children;
 }
@@ -166,4 +171,19 @@ function SingleTemplate({ source, settings, content }: ThemeSingleProps & { sour
       <div dangerouslySetInnerHTML={{ __html: parts.after }} />
     </article>
   );
+}
+
+function paginationModel(
+  posts: { page: number; totalPages: number },
+  basePath?: string,
+) {
+  const base = basePath && basePath.startsWith('/') ? basePath : '?';
+  const separator = base.includes('?') ? (base.endsWith('?') || base.endsWith('&') ? '' : '&') : '?';
+  const pageUrl = (page: number) => `${base}${separator}page=${page}`;
+  return {
+    page: posts.page,
+    totalPages: posts.totalPages,
+    prevUrl: posts.page > 1 ? pageUrl(posts.page - 1) : '',
+    nextUrl: posts.page < posts.totalPages ? pageUrl(posts.page + 1) : '',
+  };
 }

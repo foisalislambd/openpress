@@ -2,7 +2,7 @@
 
 How to share, ship, and distribute OpenPress as an open-source project — source code, releases, self-hosted sites, themes, and plugins.
 
-OpenPress is released under the [MIT License](../LICENSE). You may use, copy, modify, merge, publish, distribute, sublicense, and sell copies of the software with minimal restrictions.
+OpenPress is released under the [MIT License](../LICENSE), with one exception: `apps/web/src/components/gutenberg/wp-icons.tsx` contains icons copied from WordPress Gutenberg (Copyright the WordPress contributors) under GPL-2.0-or-later. See [NOTICE](../NOTICE) and [LICENSES/GPL-2.0.txt](../LICENSES/GPL-2.0.txt). Everything else — including the published SDK packages — is MIT: you may use, copy, modify, merge, publish, distribute, sublicense, and sell copies with minimal restrictions.
 
 ---
 
@@ -10,8 +10,8 @@ OpenPress is released under the [MIT License](../LICENSE). You may use, copy, mo
 
 | Artifact | How | License |
 |----------|-----|---------|
-| **Source code** | GitHub repo, fork, zip/tarball | MIT — keep copyright notice |
-| **Self-hosted instance** | Deploy on your server for yourself or clients | MIT — no royalties |
+| **Source code** | GitHub repo, fork, tarball | MIT, except the GPL-2.0-or-later icons file — keep copyright notices, NOTICE, and LICENSES/GPL-2.0.txt |
+| **Self-hosted instance** | Deploy on your server for yourself or clients | MIT (+ GPL icons in the web build) — no royalties |
 | **Themes** | Zip upload or share zip publicly | Your choice (MIT recommended) |
 | **Plugins** | Zip upload or share zip publicly | Your choice (MIT recommended) |
 | **Services** | Hosting, setup, support, custom development | Commercial — allowed |
@@ -37,8 +37,8 @@ Before merging a version bump:
 ### For users — installing from a release
 
 ```bash
-# From GitHub release zip
-unzip openpress-0.1.0.zip && cd openpress-0.1.0
+# From the GitHub release tarball (verify it against the release SHA256SUMS)
+tar -xzf openpress-<version>.tar.gz && cd openpress-<version>
 pnpm install
 # Then follow docs/installation.md
 ```
@@ -46,7 +46,7 @@ pnpm install
 Or clone the default branch for latest development:
 
 ```bash
-git clone https://github.com/<org>/openpress.git
+git clone https://github.com/foisalislambd/openpress.git
 cd openpress
 pnpm install
 ```
@@ -59,6 +59,7 @@ When you redistribute OpenPress (source or binary), you **must**:
 
 1. Include the [MIT license text](../LICENSE) (or a copy of it)
 2. Keep the copyright notice: `Copyright (c) OpenPress contributors`
+3. If your copy includes `apps/web/src/components/gutenberg/wp-icons.tsx` (the web app and its Docker image do), also keep [NOTICE](../NOTICE) and [LICENSES/GPL-2.0.txt](../LICENSES/GPL-2.0.txt): that file is GPL-2.0-or-later, Copyright the WordPress contributors
 
 You **do not** need to:
 
@@ -92,7 +93,7 @@ The most common way to "distribute" OpenPress is running it on a server.
 | Model | Description |
 |-------|-------------|
 | **One repo per client** | Fork or copy repo; customize theme/plugins per client |
-| **One server, many sites** | Not supported natively yet — one OpenPress instance = one site today |
+| **One server, many sites** | Multisite foundation ships (sites, per-site roles, network admin); not yet a mature WordPress-style network |
 | **Managed hosting** | You operate servers; clients get admin access only |
 
 **Backup before handoff:**
@@ -168,13 +169,13 @@ Plugins run server-side with database access. Only distribute plugins from sourc
 | Channel | Best for |
 |---------|----------|
 | **GitHub** | Core source, issues, PRs, releases |
-| **GitHub Releases** | Versioned source zips + changelog |
+| **GitHub Releases** | Versioned source tarball + Compose files + SHA256SUMS |
 | **Your own docs site** | Installation guides for clients |
 | **Theme/plugin repo** | Separate repos per extension |
-| **Docker Hub** (custom) | Pre-built images — not official yet; see [deployment.md](deployment.md) |
+| **GHCR** | Official `openpress-api` / `openpress-web` images per release; see [deployment.md](deployment.md) (web image is localhost-baked, rebuild for a domain) |
 | **Package registries** | `@openpress/plugin-sdk` and `@openpress/theme-sdk` only. `create-openpress` and the API/web apps stay in git |
 
-Official Docker images for API + Web are on the [roadmap](../README.md#roadmap). Until then, build your own Dockerfile or deploy Node directly.
+Official Docker images for API + Web are published to GHCR on every release (signed with cosign, with SBOM/provenance attestations). The web image has `NEXT_PUBLIC_API_URL=http://localhost:4000` baked in, so rebuild it with your public API origin for a real domain — see [deployment.md](deployment.md).
 
 ---
 
@@ -194,11 +195,11 @@ Ship `.env.example` instead of `.env`. Document required variables in [installat
 
 ## Forking and rebranding
 
-Allowed under MIT. Common steps:
+Allowed under MIT (the GPL icons file keeps its GPL-2.0-or-later terms). Common steps:
 
 1. Fork the GitHub repository
 2. Update `README.md`, package names, and branding in `apps/web` if desired
-3. Keep MIT license + original copyright notice
+3. Keep MIT license + original copyright notice, plus NOTICE and LICENSES/GPL-2.0.txt if you ship the icons file
 4. Deploy independently — no upstream dependency required
 
 If you maintain a long-lived fork, document divergences so users know which docs apply.
@@ -222,7 +223,7 @@ If you build something useful for the community:
 ## Quick reference
 
 ```
-OpenPress core     →  git clone / GitHub Release zip  →  MIT
+OpenPress core     →  git clone / GitHub Release tarball  →  MIT (+ GPL-2.0-or-later icons)
 Self-hosted site   →  your server + Postgres           →  MIT (no fee)
 Theme zip          →  Admin upload or public download  →  your license
 Plugin zip         →  Admin upload or public download  →  your license

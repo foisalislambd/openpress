@@ -1,7 +1,10 @@
 /**
  * Public contract for an OpenPress server plugin.
- * The API enforces permissions inside the sandbox. This package types that contract.
- * Plugins do not get a database connection or the filesystem outside their directory.
+ * This package only types that contract; it enforces nothing. Declaring a
+ * permission in plugin.json is a request the installing admin reviews, and
+ * the running API decides what a plugin may actually do. Treat plugin code
+ * as trusted admin-installed code: the sandbox is defense in depth, not a
+ * guarantee that a plugin can only use its declared permissions.
  */
 
 export const PLUGIN_PERMISSIONS = [
@@ -168,7 +171,7 @@ export interface PluginContext {
   manifest: PluginManifest;
   logger: PluginLogger;
   hooks: PluginHooks;
-  /** Always throws. Raw SQL is not available in the sandbox. */
+  /** Typed as never: raw SQL is not part of the public contract. */
   readonly db: never;
   content: {
     list: (query?: { search?: string }) => Promise<PluginContent[]>;
@@ -223,7 +226,7 @@ export interface PluginContext {
   users: {
     list: (query?: { search?: string }) => Promise<{ id: string; email: string; name: string; role: string }[]>;
     get: (id: string) => Promise<{ id: string; email: string; name: string; role: string } | null>;
-    /** Grants a capability this plugin registered. Core administrator capabilities are refused. */
+    /** Grants a capability this plugin registered. */
     grant: (userId: string, capability: string) => Promise<unknown>;
   };
   comments: {

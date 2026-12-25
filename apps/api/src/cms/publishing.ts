@@ -1,4 +1,6 @@
 import { createHmac } from 'crypto';
+import { serializeBlocks, validateBlocks } from '../blocks/block-document';
+import { apiKeyScopeAllows } from '../auth/auth-policy';
 
 /** Pure publishing helpers: permalinks, SEO, templates, srcset, diffs, API scopes. */
 
@@ -324,14 +326,15 @@ export function diffLines(before: string[], after: string[]): DiffRow[] {
 export function blocksToLines(blocks: unknown): string[] {
   if (!Array.isArray(blocks)) return [];
   const lines: string[] = [];
-  const walk = (list: unknown[]) => {
-    for (const block of list) {
+  const walk = (list: unknown[], depth = 0) => {
+    if (depth > 12) return;
+    for (const block of list.slice(0, 2000)) {
       if (!block || typeof block !== 'object') continue;
       const record = block as { content?: unknown; children?: unknown; type?: string; props?: Record<string, unknown> };
       if (record.type === 'image' && record.props?.url) lines.push(`Image: ${String(record.props.url)}`);
       const line = inlineText(record.content);
       if (line) lines.push(line);
-      if (Array.isArray(record.children)) walk(record.children);
+      if (Array.isArray(record.children)) walk(record.children, depth + 1);
     }
   };
   walk(blocks);
@@ -353,6 +356,10 @@ export function inlineText(content: unknown): string {
 }
 
 export function blocksToHtml(blocks: unknown) {
+  // Full server rendering (links, headings, lists, tables, media) when the
+  // document validates; plain paragraphs only as a fallback.
+  const validated = validateBlocks(blocks, ['pattern']);
+  if (validated.ok) return serializeBlocks(validated.blocks);
   return blocksToLines(blocks)
     .map((line) => `<p>${escapeHtml(line)}</p>`)
     .join('');
@@ -399,24 +406,14 @@ export function normalizeScopes(scopes: unknown): ApiScope[] {
   return scopes.filter((scope): scope is ApiScope => API_SCOPES.includes(scope as ApiScope));
 }
 
+/**
+ * API-key scope check. Single source of truth is auth-policy's
+ * segment-based matcher (read-only keys cannot POST /api/graphql,
+ * credential routes are always refused, `..`/duplicate slashes are
+ * normalized); this alias keeps older imports working.
+ */
 export function scopeAllows(scopes: string[], method: string, path: string) {
-  const normalized = path.split('?')[0];
-  if (normalized.startsWith('/api/auth') || normalized.startsWith('/auth')) return false;
-  if (scopes.includes('*')) return true;
-  const verb = method.toUpperCase();
-  const read = verb === 'GET' || verb === 'HEAD';
-  const write = verb === 'POST' || verb === 'PUT' || verb === 'PATCH' || verb === 'DELETE';
-  const content =
-    /\/(content|taxonomy|comments|wp\/v2|graphql)(\/|$)/.test(normalized);
-  const media = /\/media(\/|$)/.test(normalized);
-  const mcp = /\/(mcp|assistant)(\/|$)/.test(normalized);
-  if (mcp && scopes.includes('mcp')) return verb === 'POST' || read;
-  if (content && read && scopes.includes('content:read')) return true;
-  if (content && write && scopes.includes('content:write')) return true;
-  if (normalized.endsWith('/graphql') && scopes.includes('content:read') && verb === 'POST') return true;
-  if (media && read && (scopes.includes('media:read') || scopes.includes('content:read'))) return true;
-  if (media && write && scopes.includes('media:write')) return true;
-  return false;
+  return apiKeyScopeAllows(scopes, method, path);
 }
 
 export function signWebhookBody(secret: string, body: string) {
