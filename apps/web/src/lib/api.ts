@@ -50,11 +50,14 @@ async function get<T>(path: string, unlock?: string, fresh = false): Promise<T> 
 }
 
 // React cache() dedupes these within a single request render (root layout,
-// site layout and the page itself all ask for settings); the underlying
-// fetch also revalidates every 10s instead of bypassing the cache entirely.
+// site layout and the page itself all ask for settings). The fetch itself
+// is no-store: settings carry the active theme, menus, widgets and
+// customizer mods, and an admin change (theme activation, customizer
+// publish) must reflect on the very next public load. A revalidate window
+// served the previous theme until a later request revalidated it.
 export const getSettings = cache(async (): Promise<SiteSettings> => {
   try {
-    return await get<SiteSettings>('/settings');
+    return await get<SiteSettings>('/settings', undefined, true);
   } catch (err) {
     console.error('Failed to load site settings; using defaults.', err);
     return {

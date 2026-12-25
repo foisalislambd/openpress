@@ -258,7 +258,9 @@ export function MenusScreen() {
   const [menuId, setMenuId] = useState('');
   const [label, setLabel] = useState('');
   const [url, setUrl] = useState('/');
-  const [dragId, setDragId] = useState<string | null>(null);
+  // Ref, not state: a fast drag can fire drop before a state update from
+  // dragstart has flushed, and the drop handler would read a stale null.
+  const dragIdRef = useRef<string | null>(null);
   const [message, setMessage] = useState('');
   const [error, setError] = useState('');
 
@@ -311,6 +313,7 @@ export function MenusScreen() {
 
   function dropOn(targetId: string, event: DragEvent) {
     event.preventDefault();
+    const dragId = dragIdRef.current;
     if (!dragId || dragId === targetId) return;
     const nest = event.clientX - (event.currentTarget as HTMLElement).getBoundingClientRect().left > 48;
     const next = [...rows];
@@ -322,7 +325,7 @@ export function MenusScreen() {
       id: row.id,
       parentId: row.id === moved.id && nest && index > 0 ? next[index - 1].id : row.id === moved.id && !nest ? null : row.parentId,
     }));
-    setDragId(null);
+    dragIdRef.current = null;
     saveOrder(order).catch((err) => setError(err instanceof Error ? err.message : 'Could not save the order'));
   }
 
@@ -364,7 +367,14 @@ export function MenusScreen() {
           <li
             key={row.id}
             draggable
-            onDragStart={() => setDragId(row.id)}
+            onDragStart={(event) => {
+              dragIdRef.current = row.id;
+              event.dataTransfer.setData('text/plain', row.id);
+              event.dataTransfer.effectAllowed = 'move';
+            }}
+            onDragEnd={() => {
+              dragIdRef.current = null;
+            }}
             onDragOver={(event) => event.preventDefault()}
             onDrop={(event) => dropOn(row.id, event)}
             className="flex items-center gap-3 border-b border-[#dcdcde] px-3 py-2 text-[13px]"
@@ -1525,7 +1535,9 @@ export function WidgetsScreen() {
   const [area, setArea] = useState('sidebar');
   const [areaIds, setAreaIds] = useState<string[]>(['sidebar', 'footer']);
   const [pluginWidgets, setPluginWidgets] = useState<{ type: string; title: string }[]>([]);
-  const [dragId, setDragId] = useState<string | null>(null);
+  // Ref, not state: a fast drag can fire drop before a state update from
+  // dragstart has flushed, and the drop handler would read a stale null.
+  const dragIdRef = useRef<string | null>(null);
   const [error, setError] = useState('');
 
   useEffect(() => {
@@ -1604,6 +1616,7 @@ export function WidgetsScreen() {
   }
 
   function moveWidget(targetArea: string, targetId: string | null) {
+    const dragId = dragIdRef.current;
     if (!dragId) return;
     const from = locate(dragId);
     if (!from) return;
@@ -1616,7 +1629,7 @@ export function WidgetsScreen() {
     const to = targetId ? list.findIndex((item) => item.id === targetId) : list.length;
     list.splice(to < 0 ? list.length : to, 0, moved);
     next[targetArea] = list;
-    setDragId(null);
+    dragIdRef.current = null;
     void save(next);
   }
 
@@ -1681,7 +1694,14 @@ export function WidgetsScreen() {
                     key={widget.id}
                     className="op-postbox"
                     draggable
-                    onDragStart={() => setDragId(widget.id)}
+                    onDragStart={(event) => {
+                      dragIdRef.current = widget.id;
+                      event.dataTransfer.setData('text/plain', widget.id);
+                      event.dataTransfer.effectAllowed = 'move';
+                    }}
+                    onDragEnd={() => {
+                      dragIdRef.current = null;
+                    }}
                     onDragOver={(event) => event.preventDefault()}
                     onDrop={(event) => {
                       event.preventDefault();

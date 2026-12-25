@@ -159,11 +159,14 @@ export function buildRuntimeTheme(
   function Layout({ settings, pages, children }: ThemeLayoutProps) {
     return (
       <div
+        className="op-site"
         style={{
           minHeight: '100vh',
-          background: t.background,
+          // Customizer background/font (CSS vars) override theme tokens;
+          // inline token values alone would beat the preview stylesheet.
+          background: `var(--op-background, ${t.background})`,
           color: t.text,
-          fontFamily: t.font,
+          fontFamily: `var(--op-font, ${t.font})`,
           display: 'flex',
           flexDirection: 'column',
         }}

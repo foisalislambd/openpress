@@ -45,7 +45,9 @@ export async function loadCodeTheme(
 
   try {
     const res = await fetch(`${API_URL}/api/themes/installed/${encodeURIComponent(id)}/bundle.js`, {
-      next: { revalidate: 10 },
+      // No data cache: the in-process cache is keyed by version+updatedAt,
+      // so a cached fetch could pair a new key with the old bundle.
+      cache: 'no-store',
     });
     if (!res.ok) return null;
     const source = await res.text();

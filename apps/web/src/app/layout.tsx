@@ -71,8 +71,8 @@ export default async function RootLayout({
   const font = sanitizeThemeFont(mods.font);
   const css = [
     accent ? `:root { --op-accent: ${accent}; }` : '',
-    background ? `:root { --op-background: ${background}; } body { background: ${background}; }` : '',
-    font ? `body, .op-site { font-family: ${themeFontStack(font)}; }` : '',
+    background ? `:root { --op-background: ${background}; } body, .op-site { background: ${background}; }` : '',
+    font ? `:root { --op-font: ${themeFontStack(font)}; } body, .op-site { font-family: ${themeFontStack(font)}; }` : '',
     safeCss(settings.additionalCss),
   ]
     .filter(Boolean)

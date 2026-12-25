@@ -23,7 +23,7 @@ function applyPreview(data: CustomizerPreviewMessage) {
   const css = [
     accent ? `:root { --op-accent: ${accent}; }` : '',
     background ? `:root { --op-background: ${background}; } body, .op-site { background: ${background}; }` : '',
-    font ? `body, .op-site { font-family: ${themeFontStack(font)}; }` : '',
+    font ? `:root { --op-font: ${themeFontStack(font)}; } body, .op-site { font-family: ${themeFontStack(font)}; }` : '',
     safeCss(data.additionalCss),
   ]
     .filter(Boolean)

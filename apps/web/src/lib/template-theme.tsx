@@ -21,7 +21,9 @@ export async function buildTemplateTheme(manifest: {
     names.map(async (name) => {
       try {
         const res = await fetch(`${API_URL}/api/themes/installed/${encodeURIComponent(manifest.id)}/template?name=${encodeURIComponent(name)}`, {
-          next: { revalidate: 10 },
+          // No data cache: a re-uploaded/just-activated theme must render
+          // its current templates on the next load, not stale copies.
+          cache: 'no-store',
         });
         if (!res.ok) return;
         const body = (await res.json()) as { html?: string };
@@ -45,7 +47,7 @@ export async function buildTemplateTheme(manifest: {
     const html = renderThemeTemplate(files.layout || '<header><h1>{{site.title}}</h1></header>{{yield}}<footer></footer>', siteData(settings));
     const parts = splitYield(html);
     return (
-      <div>
+      <div className="op-site">
         <link rel="stylesheet" href={`${API_URL}/api/themes/installed/${encodeURIComponent(manifest.id)}/style.css`} />
         <div dangerouslySetInnerHTML={{ __html: parts.before }} />
         {children}

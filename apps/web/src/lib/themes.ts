@@ -16,7 +16,9 @@ export async function resolveTheme(id: string): Promise<ThemeDefinition> {
   if (builtInThemes[id]) return builtInThemes[id];
   try {
     const res = await fetch(`${API_URL}/api/themes/installed/${encodeURIComponent(id)}`, {
-      next: { revalidate: 10 },
+      // No data cache: theme activation/update must take effect on the
+      // next load (settings already point at the new theme by then).
+      cache: 'no-store',
     });
     if (res.ok) {
       const manifest = (await res.json()) as Omit<
