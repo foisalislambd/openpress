@@ -420,11 +420,14 @@ describe('R2 BACKUP_DIR persistent volume in compose', () => {
   it('prod compose and GHCR scaffold both mount a backups volume', async () => {
     const root = join(__dirname, '..', '..', '..');
     const prod = await readFile(join(root, 'docker-compose.prod.yml'), 'utf8');
+    // Generated projects exclude the create-openpress package itself, so the
+    // scaffold source only exists in the monorepo; the prod compose file is
+    // always present and always checked.
     const scaffold = await readFile(
       join(root, 'packages/create-openpress/lib/scaffold.mjs'),
       'utf8',
-    );
-    for (const text of [prod, scaffold]) {
+    ).catch(() => null);
+    for (const text of scaffold === null ? [prod] : [prod, scaffold]) {
       assert.ok(text.includes('BACKUP_DIR: /app/apps/api/backups'));
       assert.ok(text.includes('backups:/app/apps/api/backups'));
       assert.ok(/^ {2}backups:$/m.test(text));

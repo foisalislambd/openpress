@@ -31,15 +31,25 @@ export async function middleware(request: NextRequest) {
   const api = process.env.NEXT_PUBLIC_API_URL || 'http://localhost:4000';
   const encodedPath = encodeURIComponent(pathname);
 
+  // Maintenance, redirects and permalink resolution are independent; run
+  // them together so a public page pays one lookup round-trip, not three.
   // Maintenance / coming-soon mode: visitors get a real 503 with
   // Retry-After; admins bypass (the API verifies the session cookie we
   // forward). Fail-open on lookup errors, like the other lookups.
-  const maintenance = await lookup<{
-    enabled?: boolean;
-    bypass?: boolean;
-    message?: string;
-    retryAfterSeconds?: number;
-  }>(`${api}/api/ops/maintenance`, request.headers.get('cookie'));
+  const [maintenance, redirectData, resolved] = await Promise.all([
+    lookup<{
+      enabled?: boolean;
+      bypass?: boolean;
+      message?: string;
+      retryAfterSeconds?: number;
+    }>(`${api}/api/ops/maintenance`, request.headers.get('cookie')),
+    lookup<{ to?: string | null; statusCode?: number }>(
+      `${api}/api/redirects/lookup?path=${encodedPath}`,
+    ),
+    lookup<{ action?: string; slug?: string; to?: string; statusCode?: number }>(
+      `${api}/api/permalinks/resolve?path=${encodedPath}`,
+    ),
+  ]);
   if (maintenance?.enabled && !maintenance.bypass) {
     const message = escapeHtml(maintenance.message || 'We are doing a little maintenance. Please check back soon.');
     return new NextResponse(
@@ -73,16 +83,6 @@ export async function middleware(request: NextRequest) {
       return NextResponse.next({ request: { headers } });
     }
   }
-
-  // Redirects and permalink resolution are independent; run them together.
-  const [redirectData, resolved] = await Promise.all([
-    lookup<{ to?: string | null; statusCode?: number }>(
-      `${api}/api/redirects/lookup?path=${encodedPath}`,
-    ),
-    lookup<{ action?: string; slug?: string; to?: string; statusCode?: number }>(
-      `${api}/api/permalinks/resolve?path=${encodedPath}`,
-    ),
-  ]);
 
   const redirect = safeInternalPath(redirectData?.to, request);
   if (redirect) return NextResponse.redirect(redirect, redirectData?.statusCode || 301);
