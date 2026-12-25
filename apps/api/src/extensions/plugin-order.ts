@@ -53,3 +53,38 @@ export function pluginActivationOrder(plugins: readonly PluginNode[]) {
   }
   return { order: order.filter((id) => !blocked.has(id)), errors };
 }
+
+/** Active plugins that depend on `id` (deactivate/delete protection). */
+export function activeDependents(id: string, plugins: readonly PluginNode[]): string[] {
+  return plugins
+    .filter(
+      (plugin) =>
+        plugin.id !== id && plugin.enabled && (plugin.dependencies ?? []).includes(id),
+    )
+    .map((plugin) => plugin.id);
+}
+
+export type BulkPluginAction = 'activate' | 'deactivate' | 'delete';
+
+/**
+ * Order a bulk batch so dependencies are handled safely: activation runs
+ * dependencies first; deactivation/deletion runs dependents first, so a
+ * batch containing both a plugin and its dependency succeeds in one pass.
+ * Ids not in `plugins` keep their relative order at the end.
+ */
+export function bulkPluginOrder(
+  action: BulkPluginAction,
+  ids: readonly string[],
+  plugins: readonly PluginNode[],
+): string[] {
+  const wanted = [...new Set(ids)];
+  const nodes = plugins.map((plugin) => ({
+    ...plugin,
+    enabled: wanted.includes(plugin.id) ? true : plugin.enabled,
+  }));
+  const { order } = pluginActivationOrder(nodes);
+  const inBatch = order.filter((id) => wanted.includes(id));
+  const rest = wanted.filter((id) => !inBatch.includes(id));
+  const ordered = [...inBatch, ...rest];
+  return action === 'activate' ? ordered : ordered.reverse();
+}

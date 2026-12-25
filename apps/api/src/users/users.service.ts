@@ -16,19 +16,40 @@ import { isSafeAvatarUrl, normalizeEmail } from '../auth/auth-policy';
 import { hashPassword } from '../auth/password';
 import { PRIMARY_SITE_ID, currentSiteId } from '../sites/site-context';
 import { CreateUserDto, UpdateUserDto } from './users.dto';
+import { normalizeWebsite } from './profile-policy';
+import { normalizeAvatarRating } from '../comments/comment-policy';
+import { pickOrderby, resolveListSort } from '../core/list-sort';
+import {
+  mergeUserPrefs,
+  sanitizeStoredPrefs,
+  USER_PREFS_META_KEY,
+  UserPrefsError,
+} from './user-prefs';
+import { randomBytes } from 'node:crypto';
+import { HooksService, NOOP_HOOKS } from '../hooks/hooks.service';
 
 const ROLE_CAP_SQL = ROLE_CAPABILITIES.ADMIN.map((cap) => `'${cap}'`).join(', ');
 
-const PUBLIC_COLUMNS = `u.id, u.email, u.name, u.role, u."avatarUrl", u.bio, u."createdAt",
+const PUBLIC_COLUMNS = `u.id, u.email, u.name, u."displayName", u.nickname, u."firstName",
+  u."lastName", u.website, u.slug, u.role, u."avatarUrl", u."avatarRating", u.bio,
+  u."emailVerifiedAt", u."createdAt",
   (SELECT count(*)::int FROM contents c WHERE c."authorId" = u.id) AS "contentCount"`;
 
 type UserRow = {
   id: string;
   email: string;
   name: string;
+  displayName: string | null;
+  nickname: string | null;
+  firstName: string | null;
+  lastName: string | null;
+  website: string | null;
+  slug: string | null;
   role: string;
   avatarUrl: string | null;
+  avatarRating: string;
   bio: string | null;
+  emailVerifiedAt: Date | null;
   createdAt: Date;
   contentCount: number;
 };
@@ -55,14 +76,40 @@ export function shapeRoleCounts(
   return counts;
 }
 
+/** Whitelisted user-list sort; raw input is only a lookup key. */
+export function resolveUserSort(
+  input: { orderby?: unknown; orderBy?: unknown; order?: unknown },
+  roleExpr: string,
+  siteParam = '$1',
+) {
+  return resolveListSort(
+    { orderby: pickOrderby(input.orderby, input.orderBy), order: input.order },
+    {
+      name: 'lower(u.name)',
+      email: 'lower(u.email)',
+      created: 'u."createdAt"',
+      date: 'u."createdAt"',
+      registered: 'u."createdAt"',
+      role: `lower(coalesce(${roleExpr}, ''))`,
+      posts: `(SELECT count(*) FROM contents pc WHERE pc."authorId" = u.id AND pc."siteId" = ${siteParam})`,
+    },
+    { key: 'created', direction: 'ASC' },
+  );
+}
+
 @Injectable()
 export class UsersService {
+  private readonly hooks: HooksService;
+
   constructor(
     private db: DbService,
     private caps: CapabilitiesService,
     private audit: AuditService,
     private auth: AuthService,
-  ) {}
+    hooks?: HooksService,
+  ) {
+    this.hooks = hooks ?? NOOP_HOOKS;
+  }
 
   /**
    * Without page/perPage returns the legacy array (capped at 1000); with
@@ -71,7 +118,7 @@ export class UsersService {
    * role filter itself is excluded so every role count stays visible).
    */
   async findAll(
-    filter: { role?: string; search?: string; capability?: string; page?: number; perPage?: number } = {},
+    filter: { role?: string; search?: string; capability?: string; page?: number; perPage?: number; orderby?: string; orderBy?: string; order?: string } = {},
   ) {
     const clauses: string[] = [];
     const params: unknown[] = [];
@@ -120,9 +167,10 @@ export class UsersService {
       ? Math.min(200, Math.max(1, Math.floor(filter.perPage ?? 50) || 50))
       : 1000;
     const page = Math.min(1000, Math.max(1, Math.floor(filter.page ?? 1) || 1));
+    const sort = resolveUserSort(filter, siteRole, siteParam);
     const rows = await this.db.query<UserRow>(
       `SELECT ${PUBLIC_COLUMNS.replace('u.role', `${siteRole} AS role`)} FROM users u ${where}
-       ORDER BY u."createdAt" ASC LIMIT $${params.length + 1} OFFSET $${params.length + 2}`,
+       ORDER BY ${sort.sql}, u.id ASC LIMIT $${params.length + 1} OFFSET $${params.length + 2}`,
       [...params, perPage, (page - 1) * perPage],
     );
     const items = rows.map(presentUser);
@@ -163,28 +211,54 @@ export class UsersService {
     const role = dto.role ?? 'AUTHOR';
     await this.caps.assertAssignable(actorId, role);
     const email = normalizeEmail(dto.email);
+    const invite = dto.invite === true || !dto.password;
+    if (!invite && (!dto.password || dto.password.length < 8)) {
+      throw new BadRequestException('Password must be at least 8 characters, or invite the user by email');
+    }
+    const website = normalizeWebsite(dto.website);
+    if (dto.website?.trim() && !website) {
+      throw new BadRequestException('Website must be an http(s) URL');
+    }
     const storedRole = currentSiteId() === PRIMARY_SITE_ID ? role : 'SUBSCRIBER';
     try {
+      const slug = await this.auth.allocateAuthorSlug(this.db, dto.name);
       const user = await this.db.one<UserRow>(
-        `INSERT INTO users (id, email, name, role, "passwordHash", "updatedAt")
-         VALUES ($1, $2, $3, $4, $5, now())
-         RETURNING id, email, name, role, "avatarUrl", bio, "createdAt", 0 AS "contentCount"`,
+        `INSERT INTO users (
+           id, email, name, "displayName", nickname, "firstName", "lastName", website, slug,
+           role, "passwordHash", "emailVerifiedAt", "updatedAt"
+         )
+         VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, now())
+         RETURNING id, email, name, "displayName", nickname, "firstName", "lastName", website,
+           slug, role, "avatarUrl", "avatarRating", bio, "emailVerifiedAt", "createdAt",
+           0 AS "contentCount"`,
         [
           newId(),
           email,
           dto.name.trim().slice(0, 80),
+          dto.displayName?.trim().slice(0, 80) || null,
+          dto.nickname?.trim().slice(0, 80) || null,
+          dto.firstName?.trim().slice(0, 80) || null,
+          dto.lastName?.trim().slice(0, 80) || null,
+          website,
+          slug,
           storedRole,
-          await hashPassword(dto.password),
+          // Invited users get an unusable random password until they
+          // redeem the set-password link (which also verifies email).
+          await hashPassword(invite ? randomBytes(32).toString('hex') : dto.password!),
+          invite ? null : new Date(),
         ],
       );
       if (!user) throw new ConflictException('Email already registered');
       await this.rememberSiteRole(user.id, role);
       await this.audit.record(
         'user.created',
-        { userId: user.id, email, role, siteId: currentSiteId() },
+        { userId: user.id, email, role, invite, siteId: currentSiteId() },
         actorId,
       );
-      return presentUser(user);
+      await this.hooks.doAction('user_register', { id: user.id, email, role });
+      await this.hooks.doAction('user.registered', { id: user.id, email, role });
+      if (invite) await this.auth.sendSetPasswordLink(user.id, email, actorId);
+      return { ...presentUser(user), invited: invite };
     } catch (error) {
       if (isUniqueViolation(error)) throw new ConflictException('Email already registered');
       throw error;
@@ -231,6 +305,18 @@ export class UsersService {
       if (dto.role !== undefined && currentSiteId() === PRIMARY_SITE_ID) add('role', dto.role);
       if (dto.bio !== undefined) add('bio', dto.bio?.slice(0, 1000) ?? null);
       if (dto.avatarUrl !== undefined) add('"avatarUrl"', dto.avatarUrl?.trim() || null);
+      if (dto.displayName !== undefined) add('"displayName"', dto.displayName?.trim().slice(0, 80) || null);
+      if (dto.nickname !== undefined) add('nickname', dto.nickname?.trim().slice(0, 80) || null);
+      if (dto.firstName !== undefined) add('"firstName"', dto.firstName?.trim().slice(0, 80) || null);
+      if (dto.lastName !== undefined) add('"lastName"', dto.lastName?.trim().slice(0, 80) || null);
+      if (dto.website !== undefined) {
+        const website = normalizeWebsite(dto.website);
+        if (dto.website?.trim() && !website) {
+          throw new BadRequestException('Website must be an http(s) URL');
+        }
+        add('website', website);
+      }
+      if (dto.avatarRating !== undefined) add('"avatarRating"', normalizeAvatarRating(dto.avatarRating));
       if (passwordHash) add('"passwordHash"', passwordHash);
       sets.push('"updatedAt" = now()');
       params.push(id);
@@ -247,6 +333,7 @@ export class UsersService {
       (key) => (dto as Record<string, unknown>)[key] !== undefined,
     );
     await this.audit.record('user.updated', { userId: id, changed, siteId: currentSiteId() }, actorId);
+    await this.hooks.doAction('user.updated', { id, changed });
     if (dto.password) {
       // Whoever held the old password loses sessions and delegated
       // credentials immediately.
@@ -257,7 +344,7 @@ export class UsersService {
     return this.findOne(id, actorId);
   }
 
-  async remove(id: string, currentUserId: string) {
+  async remove(id: string, currentUserId: string, reassignTo?: string) {
     if (id === currentUserId) {
       throw new BadRequestException('You cannot delete your own account');
     }
@@ -271,6 +358,7 @@ export class UsersService {
         await sql.query('DELETE FROM user_capabilities WHERE "siteId" = $1 AND "userId" = $2', [siteId, id]);
       });
       await this.audit.record('user.removed_from_site', { userId: id, siteId }, currentUserId);
+      await this.hooks.doAction('user.deleted', { id, siteId, removedFromSite: true });
       return { id, removedFromSite: true, siteId };
     }
     try {
@@ -307,9 +395,21 @@ export class UsersService {
             throw new BadRequestException('Cannot delete the last network administrator');
           }
         }
-        if (target.contents > 0 || target.media > 0) {
+        if (reassignTo) {
+          if (reassignTo === id) {
+            throw new BadRequestException('Content cannot be reassigned to the user being deleted');
+          }
+          const receiver = await sql.one<{ id: string }>(
+            'SELECT id FROM users WHERE id = $1',
+            [reassignTo],
+          );
+          if (!receiver) throw new BadRequestException('Reassign target user not found');
+          await sql.query('UPDATE contents SET "authorId" = $2 WHERE "authorId" = $1', [id, reassignTo]);
+          await sql.query('UPDATE revisions SET "authorId" = $2 WHERE "authorId" = $1', [id, reassignTo]);
+          await sql.query('UPDATE media SET "uploaderId" = $2 WHERE "uploaderId" = $1', [id, reassignTo]);
+        } else if (target.contents > 0 || target.media > 0) {
           throw new BadRequestException(
-            'This user still owns content or media. Reassign or delete it first.',
+            'This user still owns content or media. Reassign it to another user or delete it first.',
           );
         }
         const deleted = await sql.one<{ id: string }>(
@@ -319,8 +419,9 @@ export class UsersService {
         if (!deleted) throw new NotFoundException('User not found');
         return deleted;
       });
-      await this.audit.record('user.deleted', { userId: id }, currentUserId);
-      return removed;
+      await this.audit.record('user.deleted', { userId: id, reassignTo: reassignTo ?? null }, currentUserId);
+      await this.hooks.doAction('user.deleted', { id });
+      return { ...removed, reassignedTo: reassignTo ?? null };
     } catch (error) {
       if (isForeignKeyViolation(error)) {
         throw new BadRequestException(
@@ -329,6 +430,148 @@ export class UsersService {
       }
       throw error;
     }
+  }
+
+
+  /**
+   * Bulk role change / delete. Each user goes through the same guards as
+   * the single-user paths (last-admin, subsite scope, reassign rules);
+   * per-user failures are reported, not fatal to the batch.
+   */
+  async bulk(
+    actorId: string,
+    input: { ids: string[]; action: 'role' | 'delete'; role?: string; reassignTo?: string },
+  ) {
+    const ids = [...new Set(input.ids)].slice(0, 100);
+    if (!ids.length) throw new BadRequestException('Select at least one user');
+    if (input.action === 'role') {
+      if (!input.role) throw new BadRequestException('Choose a role');
+      if (!(await this.caps.allows(actorId, 'edit_users'))) {
+        throw new ForbiddenException('You cannot edit users');
+      }
+    } else if (!(await this.caps.allows(actorId, 'delete_users'))) {
+      throw new ForbiddenException('You cannot delete users');
+    }
+    const results: { id: string; ok: boolean; error?: string }[] = [];
+    for (const id of ids) {
+      try {
+        if (input.action === 'role') await this.update(id, { role: input.role }, actorId);
+        else await this.remove(id, actorId, input.reassignTo);
+        results.push({ id, ok: true });
+      } catch (error) {
+        results.push({
+          id,
+          ok: false,
+          error: error instanceof Error ? error.message : 'Failed',
+        });
+      }
+    }
+    await this.audit.record(
+      'user.bulk',
+      { action: input.action, role: input.role ?? null, count: ids.length },
+      actorId,
+    );
+    return { results, succeeded: results.filter((row) => row.ok).length, total: ids.length };
+  }
+
+  /**
+   * Public author archive data: profile plus published public posts on
+   * this site. Only authors with at least one such post are exposed
+   * (WordPress behaviour), so the endpoint cannot enumerate accounts.
+   */
+  async authorArchive(slug: string, page = 1, perPage = 10) {
+    const cleanSlug = slug.trim().toLowerCase().slice(0, 80);
+    const author = await this.db.one<{
+      id: string;
+      name: string;
+      displayName: string | null;
+      nickname: string | null;
+      bio: string | null;
+      website: string | null;
+      slug: string;
+      avatarUrl: string | null;
+      avatarRating: string;
+      createdAt: Date;
+    }>(
+      `SELECT u.id, u.name, u."displayName", u.nickname, u.bio, u.website, u.slug,
+              u."avatarUrl", u."avatarRating", u."createdAt"
+       FROM users u
+       WHERE u.slug = $1
+         AND EXISTS (
+           SELECT 1 FROM contents c
+           WHERE c."authorId" = u.id AND c."siteId" = $2
+             AND c.status = 'PUBLISHED' AND c.visibility = 'PUBLIC'
+         )`,
+      [cleanSlug, currentSiteId()],
+    );
+    if (!author) throw new NotFoundException('Author not found');
+    const size = Math.min(50, Math.max(1, Math.floor(perPage) || 10));
+    const currentPage = Math.min(1000, Math.max(1, Math.floor(page) || 1));
+    const posts = await this.db.query(
+      `SELECT id, title, slug, excerpt, "coverImage", "publishedAt", "postType"
+       FROM contents
+       WHERE "authorId" = $1 AND "siteId" = $2
+         AND status = 'PUBLISHED' AND visibility = 'PUBLIC'
+       ORDER BY "publishedAt" DESC NULLS LAST, "createdAt" DESC
+       LIMIT $3 OFFSET $4`,
+      [author.id, currentSiteId(), size, (currentPage - 1) * size],
+    );
+    const counted = await this.db.one<{ count: number }>(
+      `SELECT count(*)::int AS count FROM contents
+       WHERE "authorId" = $1 AND "siteId" = $2
+         AND status = 'PUBLISHED' AND visibility = 'PUBLIC'`,
+      [author.id, currentSiteId()],
+    );
+    const total = counted?.count ?? 0;
+    return {
+      author: {
+        id: author.id,
+        name: author.displayName?.trim() || author.nickname?.trim() || author.name,
+        slug: author.slug,
+        bio: author.bio,
+        website: author.website,
+        avatarUrl: author.avatarUrl,
+        joinedAt: author.createdAt,
+      },
+      posts: {
+        items: posts,
+        total,
+        page: currentPage,
+        perPage: size,
+        totalPages: Math.max(1, Math.ceil(total / size)),
+      },
+    };
+  }
+
+  /** Own UI preferences (`ui_prefs` user_meta row); {} when unset. */
+  async getPrefs(userId: string) {
+    const row = await this.db.one<{ value: unknown }>(
+      'SELECT "metaValue" AS value FROM user_meta WHERE "userId" = $1 AND "metaKey" = $2',
+      [userId, USER_PREFS_META_KEY],
+    );
+    return sanitizeStoredPrefs(row?.value);
+  }
+
+  /**
+   * Merge a prefs patch into the caller's own preferences. Whitelisted
+   * keys only, 16 KB cap, `null` deletes a key (see user-prefs.ts).
+   * There is deliberately no way to address another user's prefs here.
+   */
+  async updatePrefs(userId: string, patch: unknown) {
+    let merged: Record<string, unknown>;
+    try {
+      merged = mergeUserPrefs(await this.getPrefs(userId), patch);
+    } catch (error) {
+      if (error instanceof UserPrefsError) throw new BadRequestException(error.message);
+      throw error;
+    }
+    await this.db.query(
+      `INSERT INTO user_meta (id, "userId", "metaKey", "metaValue")
+       VALUES ($1, $2, $3, $4::jsonb)
+       ON CONFLICT ("userId", "metaKey") DO UPDATE SET "metaValue" = EXCLUDED."metaValue"`,
+      [newId(), userId, USER_PREFS_META_KEY, JSON.stringify(merged)],
+    );
+    return merged;
   }
 
   async listMeta(userId: string, actorId: string) {

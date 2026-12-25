@@ -3,12 +3,13 @@
 import { ReactNode, useEffect, useRef, useState } from 'react';
 import Link from 'next/link';
 import { api } from '@/lib/client-api';
-import { registerDynamicBlock } from '@openpress/shared';
+import { registerBlockVariation, registerDynamicBlock, type BlockVariation } from '@openpress/shared';
 import { rememberBlockOwner } from './block-owners';
 import { BlockInspector } from './block-inspector';
 import { BlockCanvas } from './canvas';
 import { Inserter, rememberBlock } from './inserter';
 import { ListView } from './list-view';
+import { EDITOR_SHORTCUTS, parseBlocksJson } from './editor-helpers';
 import { OpenPressMark } from '@/components/brand/openpress-mark';
 import { WpIcon } from './wp-icons';
 import './editor.css';
@@ -71,9 +72,13 @@ export function EditorShell({
   const [styles, setStyles] = useState<{ block: string; name: string; label: string }[]>([]);
   const [pluginBlocks, setPluginBlocks] = useState(0);
   const [loadError, setLoadError] = useState('');
+  const [codeMode, setCodeMode] = useState(false);
+  const [codeText, setCodeText] = useState('');
+  const [codeError, setCodeError] = useState('');
+  const [shortcutsOpen, setShortcutsOpen] = useState(false);
 
   useEffect(() => {
-    api<{ blocks?: { pluginId: string; name: string; title: string; description?: string; editor?: boolean; attributes?: { key: string; type?: 'string' | 'number' | 'boolean'; label?: string }[] }[] }>(
+    api<{ blocks?: { pluginId: string; name: string; title: string; description?: string; editor?: boolean; attributes?: { key: string; type?: 'string' | 'number' | 'boolean'; label?: string }[]; variations?: BlockVariation[] }[] }>(
       '/plugins/chrome',
     )
       .then((chrome) => {
@@ -97,6 +102,11 @@ export function EditorShell({
             inserter: true,
             transforms: [],
           });
+          for (const variation of block.variations ?? []) {
+            if (variation && typeof variation.name === 'string' && typeof variation.title === 'string') {
+              registerBlockVariation(block.name, variation);
+            }
+          }
         }
         setPluginBlocks((count) => count + 1);
       })
@@ -119,6 +129,12 @@ export function EditorShell({
   const history = useRef<CanvasBlock[][]>([]);
   const future = useRef<CanvasBlock[][]>([]);
   const blocksRef = useRef(blocks);
+  const selectedRef = useRef(selected);
+  const actionsRef = useRef({ onSaveDraft, onPublish });
+  useEffect(() => {
+    selectedRef.current = selected;
+    actionsRef.current = { onSaveDraft, onPublish };
+  });
   const focusCanvas = useRef(false);
   useEffect(() => {
     blocksRef.current = blocks;
@@ -163,31 +179,112 @@ export function EditorShell({
     onChange(blocks);
   }, [blocks, onChange]);
 
+  function applyCode(): boolean {
+    const parsed = parseBlocksJson(codeTextRef.current);
+    if (!parsed.ok) {
+      setCodeError(parsed.error);
+      return false;
+    }
+    const next = asBlocks(parsed.blocks);
+    commit(() => next);
+    setSelected(next[0]?.id ?? null);
+    setCodeError('');
+    return true;
+  }
+
+  function toggleCodeMode() {
+    if (codeModeRef.current) {
+      if (applyCode()) setCodeMode(false);
+    } else {
+      setCodeText(JSON.stringify(blocksRef.current, null, 2));
+      setCodeError('');
+      setCodeMode(true);
+      setInserter(false);
+      setListView(false);
+    }
+  }
+
+  const codeModeRef = useRef(false);
+  const codeTextRef = useRef('');
+  const toggleCodeRef = useRef(toggleCodeMode);
+  useEffect(() => {
+    codeModeRef.current = codeMode;
+    codeTextRef.current = codeText;
+    toggleCodeRef.current = toggleCodeMode;
+  });
+
   useEffect(() => {
     function onKey(event: KeyboardEvent) {
       const target = event.target as HTMLElement | null;
       const typing = Boolean(target && (target.tagName === 'INPUT' || target.tagName === 'TEXTAREA' || target.isContentEditable));
+      const mod = event.ctrlKey || event.metaKey;
+      const key = event.key.toLowerCase();
       if (event.key === 'Escape') {
         setInserter(false);
         setMore(false);
+        setShortcutsOpen(false);
       }
-      if (event.altKey && event.shiftKey && event.key.toLowerCase() === 'o') {
+      if (mod && !event.shiftKey && !event.altKey && key === 's') {
+        event.preventDefault();
+        actionsRef.current.onSaveDraft();
+        return;
+      }
+      if (mod && event.shiftKey && !event.altKey && key === 'p') {
+        event.preventDefault();
+        actionsRef.current.onPublish();
+        return;
+      }
+      if (mod && event.shiftKey && event.altKey && (key === 'm' || event.code === 'KeyM')) {
+        event.preventDefault();
+        toggleCodeRef.current();
+        return;
+      }
+      if (event.altKey && event.shiftKey && (key === 'o' || event.code === 'KeyO')) {
         event.preventDefault();
         setListView((value) => !value);
         setInserter(false);
+        return;
       }
-      if ((event.ctrlKey || event.metaKey) && event.key.toLowerCase() === 'z' && !typing) {
+      if (event.altKey && event.shiftKey && (key === 'i' || event.code === 'KeyI')) {
+        event.preventDefault();
+        setInserter((value) => !value);
+        setListView(false);
+        return;
+      }
+      if (mod && event.shiftKey && !event.altKey && key === 'd') {
+        event.preventDefault();
+        const id = selectedRef.current;
+        if (id) commit((current) => duplicateBlock(current, id));
+        return;
+      }
+      if (event.altKey && event.shiftKey && (key === 'z' || event.code === 'KeyZ') && !typing) {
+        event.preventDefault();
+        const id = selectedRef.current;
+        if (id) {
+          commit((current) => removeBlock(current, id));
+          setSelected(null);
+        }
+        return;
+      }
+      if (event.altKey && event.shiftKey && (event.key === 'ArrowUp' || event.key === 'ArrowDown')) {
+        event.preventDefault();
+        const id = selectedRef.current;
+        if (id) commit((current) => moveSibling(current, id, event.key === 'ArrowUp' ? -1 : 1));
+        return;
+      }
+      if (mod && key === 'z' && !typing) {
         event.preventDefault();
         if (event.shiftKey) redo();
         else undo();
       }
-      if ((event.ctrlKey || event.metaKey) && event.shiftKey && event.key.toLowerCase() === 'z' && typing) {
+      if (mod && event.shiftKey && key === 'z' && typing) {
         event.preventDefault();
         redo();
       }
     }
     window.addEventListener('keydown', onKey);
     return () => window.removeEventListener('keydown', onKey);
+    // commit/undo/redo only touch refs + setState; register once.
   }, []);
 
   function insert(type: string, after: string | null = selected) {
@@ -209,6 +306,13 @@ export function EditorShell({
     const block = createBlock(type);
     rememberBlock(type);
     commit((current) => insertAfter(current, after, block));
+    setSelected(block.id);
+    setTab('block');
+  }
+
+  function insertBlock(block: CanvasBlock) {
+    rememberBlock(block.type);
+    commit((current) => insertAfter(current, selected, block));
     setSelected(block.id);
     setTab('block');
   }
@@ -262,6 +366,10 @@ export function EditorShell({
                 <button type="button" disabled={saving} onClick={() => { onSaveDraft(); setMore(false); }}>Save draft</button>
                 <button type="button" disabled={saving} onClick={() => { onReview(); setMore(false); }}>Submit for review</button>
                 <button type="button" onClick={() => { setFocus((value) => !value); setMore(false); }}>Distraction free</button>
+                <button type="button" onClick={() => { toggleCodeMode(); setMore(false); }}>
+                  {codeMode ? 'Visual editor' : 'Code editor (JSON)'}
+                </button>
+                <button type="button" onClick={() => { setShortcutsOpen(true); setMore(false); }}>Keyboard shortcuts</button>
               </div>
             ) : null}
           </span>
@@ -278,10 +386,10 @@ export function EditorShell({
         </div>
       ) : null}
       <div className="op-gb-body">
-        {inserter && !focus ? (
-          <Inserter onInsert={(type) => insert(type)} />
+        {inserter && !focus && !codeMode ? (
+          <Inserter onInsert={(type) => insert(type)} onInsertBlock={insertBlock} />
         ) : null}
-        {listView && !focus ? (
+        {listView && !focus && !codeMode ? (
           <ListView
             blocks={blocks}
             selected={selected}
@@ -290,6 +398,29 @@ export function EditorShell({
           />
         ) : null}
         <main className="op-gb-canvas" onClick={() => setSelected(null)}>
+          {codeMode ? (
+            <div className="op-gb-code" onClick={(event) => event.stopPropagation()}>
+              <p className="op-gb-label">Code editor — blocks as JSON</p>
+              <textarea
+                className="op-gb-code-text"
+                aria-label="Blocks JSON"
+                spellCheck={false}
+                value={codeText}
+                onChange={(event) => setCodeText(event.target.value)}
+              />
+              {codeError ? (
+                <p className="op-notice is-error" role="alert">{codeError}</p>
+              ) : null}
+              <div className="op-gb-code-actions">
+                <button type="button" className="op-gb-publish" onClick={() => { if (applyCode()) setCodeMode(false); }}>
+                  Apply &amp; return to visual editor
+                </button>
+                <button type="button" className="op-gb-textbtn" onClick={() => setCodeMode(false)}>
+                  Discard changes
+                </button>
+              </div>
+            </div>
+          ) : (
           <div className="op-gb-flow">
             <input
               className="op-gb-title"
@@ -344,6 +475,7 @@ export function EditorShell({
               </div>
             )}
           </div>
+          )}
         </main>
         {sidebar && !focus ? (
           <aside className="op-gb-sidebar" aria-label="Editor settings">
@@ -366,6 +498,32 @@ export function EditorShell({
           </aside>
         ) : null}
       </div>
+      {shortcutsOpen ? (
+        <div className="op-gb-modal-backdrop" onClick={() => setShortcutsOpen(false)}>
+          <div
+            className="op-gb-modal"
+            role="dialog"
+            aria-modal="true"
+            aria-label="Keyboard shortcuts"
+            onClick={(event) => event.stopPropagation()}
+          >
+            <p className="op-gb-label">Keyboard shortcuts</p>
+            <table className="op-gb-shortcuts">
+              <tbody>
+                {EDITOR_SHORTCUTS.map((shortcut) => (
+                  <tr key={shortcut.keys}>
+                    <td><kbd>{shortcut.keys}</kbd></td>
+                    <td>{shortcut.action}</td>
+                  </tr>
+                ))}
+              </tbody>
+            </table>
+            <button type="button" className="op-gb-textbtn" onClick={() => setShortcutsOpen(false)}>
+              Close
+            </button>
+          </div>
+        </div>
+      ) : null}
     </div>
   );
 }

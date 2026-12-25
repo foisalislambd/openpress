@@ -2,7 +2,7 @@ import { existsSync, readFileSync } from 'fs';
 import { join } from 'path';
 
 /** Fallback kept in sync by `pnpm release:bump`. VERSION.md wins when it is on disk. */
-const FALLBACK_OPENPRESS_VERSION = '1.1.0';
+const FALLBACK_OPENPRESS_VERSION = '1.2.0';
 
 function readDeclaredVersion() {
   const candidates = [

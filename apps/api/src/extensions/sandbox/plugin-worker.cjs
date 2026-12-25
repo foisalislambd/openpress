@@ -530,6 +530,13 @@ const ctx = {
           title: block.title,
           description: block.description,
           attributes: Array.isArray(block.attributes) ? block.attributes.slice(0, 12) : [],
+          // Variations are sanitized parent-side; cap the IPC payload here
+          // so an oversized template cannot fail the whole registration.
+          variations:
+            Array.isArray(block.variations) &&
+            JSON.stringify(block.variations).length <= 65536
+              ? block.variations.slice(0, 20)
+              : [],
           editor: typeof block.editor === 'string' ? block.editor.slice(0, 120) : '',
         },
         block.render,
@@ -572,13 +579,13 @@ const ctx = {
     },
   },
   assets: {
-    enqueueStyle: (handle, file) => {
+    enqueueStyle: (handle, file, options) => {
       allow('assets');
-      track('asset', { handle, file, assetKind: 'style' });
+      track('asset', { handle, file, assetKind: 'style', assetOptions: options || undefined });
     },
-    enqueueScript: (handle, file) => {
+    enqueueScript: (handle, file, options) => {
       allow('assets');
-      track('asset', { handle, file, assetKind: 'script' });
+      track('asset', { handle, file, assetKind: 'script', assetOptions: options || undefined });
     },
   },
 };

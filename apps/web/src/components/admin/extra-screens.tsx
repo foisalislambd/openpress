@@ -3,12 +3,14 @@
 import Link from 'next/link';
 import { DragEvent, FormEvent, useEffect, useRef, useState } from 'react';
 import { CUSTOMIZER_PREVIEW } from '@/components/customizer-preview';
-import type { Category, Content, Paginated, SiteSettings, User } from '@openpress/shared';
+import { resolveDesign, type Category, type Content, type GlobalStyles, type Paginated, type SiteSettings, type StyleVariation, type ThemeDesign, type User } from '@openpress/shared';
 import { api, apiFetch } from '@/lib/client-api';
 import { Button, Input, Label, Select, Textarea } from '@/components/ui';
 import { Notice, Screen, SettingsForm } from '@/components/admin/screen';
 import { useStepUp } from '@/components/admin/step-up';
 import { listItems } from '@/lib/paginated';
+import { moveItem } from '@/lib/admin-prefs';
+import { AdminFieldControl, type AdminField } from '@/components/admin/admin-field';
 
 function field(label: string, control: React.ReactNode, hint?: string) {
   return (
@@ -22,59 +24,512 @@ function field(label: string, control: React.ReactNode, hint?: string) {
   );
 }
 
-export function UpdatesScreen() {
-  const [version, setVersion] = useState('');
-  const [error, setError] = useState('');
+type ExtensionUpdate = {
+  id: string;
+  name: string;
+  version: string;
+  available: { version: string; downloadUrl: string | null } | null;
+  checkedAgainstCatalog: boolean;
+};
+type UpdatesState = {
+  core: {
+    currentVersion: string;
+    latestVersion: string | null;
+    updateAvailable: boolean;
+    releaseUrl: string | null;
+    checkedAt: string | null;
+    error: string | null;
+    note: string;
+  };
+  plugins: ExtensionUpdate[];
+  themes: ExtensionUpdate[];
+  catalogConfigured: boolean;
+  toggles: { autoUpdateCore: boolean; autoUpdatePlugins: boolean; autoUpdateThemes: boolean };
+};
+
+export function MaintenanceNotice() {
+  const [enabled, setEnabled] = useState(false);
   useEffect(() => {
-    api<{ version?: string }>('/health')
-      .then((health) => setVersion(health.version ?? ''))
-      .catch((err) => {
-        console.error('Could not load the OpenPress version', err);
-        setError(err instanceof Error ? err.message : 'Could not check the version');
-      });
+    api<{ enabled?: boolean }>('/ops/maintenance')
+      .then((state) => setEnabled(Boolean(state.enabled)))
+      .catch(() => setEnabled(false));
   }, []);
+  if (!enabled) return null;
+  return (
+    <Notice kind="warning">
+      Maintenance mode is ON — visitors see the maintenance page. You can still browse the site
+      because admins bypass it. Turn it off under Tools → Backup &amp; Maintenance.
+    </Notice>
+  );
+}
+
+function ExtensionUpdateRows({ items, kind }: { items: ExtensionUpdate[]; kind: 'plugin' | 'theme' }) {
+  if (items.length === 0) return <p className="op-description">No {kind}s installed.</p>;
+  return (
+    <table className="op-list mb-6">
+      <tbody>
+        {items.map((item) => (
+          <tr key={item.id}>
+            <td>
+              <strong>{item.name}</strong> <span className="op-description">{item.version}</span>
+              <p className="op-description">
+                {item.available
+                  ? `Version ${item.available.version} is available. Download it and install through the stage/review flow so permissions and signature are checked first.`
+                  : item.checkedAgainstCatalog
+                    ? 'Up to date against the package catalog.'
+                    : 'Not in the package catalog, so no update source is known for it.'}
+              </p>
+              {item.available?.downloadUrl ? (
+                <a href={item.available.downloadUrl} target="_blank" rel="noreferrer">
+                  Download {item.available.version}
+                </a>
+              ) : null}
+            </td>
+          </tr>
+        ))}
+      </tbody>
+    </table>
+  );
+}
+
+export function UpdatesScreen() {
+  const [state, setState] = useState<UpdatesState | null>(null);
+  const [error, setError] = useState('');
+  const [checking, setChecking] = useState(false);
+
+  async function load(force: boolean) {
+    setChecking(true);
+    setError('');
+    try {
+      setState(await api<UpdatesState>(`/ops/updates${force ? '?force=1' : ''}`));
+    } catch (err) {
+      console.error('Could not check for updates', err);
+      setError(err instanceof Error ? err.message : 'Could not check for updates');
+    } finally {
+      setChecking(false);
+    }
+  }
+
+  useEffect(() => {
+    let cancelled = false;
+    api<UpdatesState>('/ops/updates')
+      .then((result) => {
+        if (!cancelled) setState(result);
+      })
+      .catch((err) => {
+        if (!cancelled) setError(err instanceof Error ? err.message : 'Could not check for updates');
+      });
+    return () => {
+      cancelled = true;
+    };
+  }, []);
+
+  async function toggle(key: keyof UpdatesState['toggles'], value: boolean) {
+    try {
+      setState(await api<UpdatesState>('/ops/updates/settings', {
+        method: 'POST',
+        body: JSON.stringify({ [key]: value }),
+      }));
+    } catch (err) {
+      setError(err instanceof Error ? err.message : 'Could not save the setting');
+    }
+  }
+
+  const core = state?.core;
   return (
     <Screen title="Updates">
+      <MaintenanceNotice />
       {error ? <Notice kind="error">{error}</Notice> : null}
       <h2 className="mb-2">OpenPress</h2>
-      <table className="op-list mb-6">
+      <table className="op-list mb-4">
         <tbody>
           <tr>
             <td>
-              <strong>{version ? `OpenPress ${version}` : 'OpenPress'}</strong>
+              <strong>{core ? `OpenPress ${core.currentVersion}` : 'OpenPress'}</strong>
               <p className="op-description">
-                {version
-                  ? 'You have the latest version of OpenPress.'
-                  : 'The installed version could not be checked.'}
+                {!core
+                  ? 'Checking the release feed…'
+                  : core.error
+                    ? `The update check failed (${core.error}). ${core.latestVersion ? `Last known release: ${core.latestVersion}.` : 'No cached result yet.'}`
+                    : core.updateAvailable
+                      ? `OpenPress ${core.latestVersion} is available.`
+                      : `You have the latest version of OpenPress${core.checkedAt ? ` (checked ${new Date(core.checkedAt).toLocaleString()})` : ''}.`}
               </p>
+              {core?.updateAvailable && core.releaseUrl ? (
+                <a href={core.releaseUrl} target="_blank" rel="noreferrer">
+                  View the {core.latestVersion} release
+                </a>
+              ) : null}
+              {core ? <p className="op-description">{core.note}</p> : null}
             </td>
           </tr>
         </tbody>
       </table>
-      <h2 className="mb-2">Plugins</h2>
-      <Notice kind="success">Your plugins are all up to date.</Notice>
+      <Button type="button" variant="secondary" disabled={checking} onClick={() => void load(true)}>
+        {checking ? 'Checking…' : 'Check again'}
+      </Button>
+      <h2 className="mb-2 mt-6">Plugins</h2>
+      {state ? <ExtensionUpdateRows items={state.plugins} kind="plugin" /> : <p>Loading…</p>}
       <p>
         New plugins are installed from a zip on <Link href="/admin/plugins/new">Add Plugin</Link>.
       </p>
       <h2 className="mb-2 mt-4">Themes</h2>
-      <Notice kind="success">Your themes are all up to date.</Notice>
+      {state ? <ExtensionUpdateRows items={state.themes} kind="theme" /> : <p>Loading…</p>}
+      {state && !state.catalogConfigured ? (
+        <Notice kind="warning">
+          No package catalog is configured, so plugin/theme updates cannot be checked. Set the
+          packageCatalog setting to enable it.
+        </Notice>
+      ) : null}
+      <h2 className="mb-2 mt-6">Automatic updates</h2>
+      <p className="op-description">
+        These preferences surface available updates; OpenPress never installs code silently. Core
+        updates are notify-only (deploy the new release), and plugin/theme updates always go
+        through the stage/review flow.
+      </p>
+      {state
+        ? (
+            [
+              ['autoUpdateCore', 'Notify me about core updates'],
+              ['autoUpdatePlugins', 'Track plugin updates automatically'],
+              ['autoUpdateThemes', 'Track theme updates automatically'],
+            ] as [keyof UpdatesState['toggles'], string][]
+          ).map(([key, label]) => (
+            <label key={key} className="mb-2 flex items-center gap-2">
+              <input
+                type="checkbox"
+                checked={state.toggles[key]}
+                onChange={(event) => void toggle(key, event.target.checked)}
+              />
+              {label}
+            </label>
+          ))
+        : null}
+    </Screen>
+  );
+}
+
+type StoredBackup = {
+  id: string;
+  kind: string;
+  createdAt: string;
+  sizeBytes: number;
+  checksum: string;
+  summary: { totalRows?: number };
+};
+
+export function BackupScreen() {
+  const [backups, setBackups] = useState<StoredBackup[]>([]);
+  const [schedule, setSchedule] = useState('off');
+  const [retention, setRetention] = useState(5);
+  const [maintenance, setMaintenance] = useState({ enabled: false, message: '', retryAfterSeconds: 3600 });
+  const [error, setError] = useState('');
+  const [notice, setNotice] = useState('');
+  const [restoreSummary, setRestoreSummary] = useState('');
+  const { requestStepUp, stepUpDialog } = useStepUp();
+
+  async function load() {
+    try {
+      const [list, settings, state] = await Promise.all([
+        api<StoredBackup[]>('/ops/backup'),
+        api<{ schedule: string; retention: number }>('/ops/backup/settings'),
+        api<{ enabled: boolean; message: string; retryAfterSeconds: number }>('/ops/maintenance'),
+      ]);
+      setBackups(list);
+      setSchedule(settings.schedule);
+      setRetention(settings.retention);
+      setMaintenance(state);
+    } catch (err) {
+      setError(err instanceof Error ? err.message : 'Could not load backup state');
+    }
+  }
+
+  useEffect(() => {
+    let cancelled = false;
+    Promise.all([
+      api<StoredBackup[]>('/ops/backup'),
+      api<{ schedule: string; retention: number }>('/ops/backup/settings'),
+      api<{ enabled: boolean; message: string; retryAfterSeconds: number }>('/ops/maintenance'),
+    ])
+      .then(([list, settings, state]) => {
+        if (cancelled) return;
+        setBackups(list);
+        setSchedule(settings.schedule);
+        setRetention(settings.retention);
+        setMaintenance(state);
+      })
+      .catch((err) => {
+        if (!cancelled) setError(err instanceof Error ? err.message : 'Could not load backup state');
+      });
+    return () => {
+      cancelled = true;
+    };
+  }, []);
+
+  async function download(path: string, body: Record<string, unknown>, fallbackName: string) {
+    const proof = await requestStepUp('download a full-site backup (it contains password hashes)');
+    if (!proof) return;
+    const res = await apiFetch(path, { method: 'POST', body: JSON.stringify({ ...body, ...proof }) });
+    if (!res.ok) {
+      const data = (await res.json().catch(() => ({}))) as { message?: string };
+      throw new Error(data.message || 'Download failed');
+    }
+    const blob = await res.blob();
+    const url = URL.createObjectURL(blob);
+    const anchor = document.createElement('a');
+    anchor.href = url;
+    anchor.download = fallbackName;
+    anchor.click();
+    URL.revokeObjectURL(url);
+  }
+
+  async function run(action: () => Promise<void>, done: string) {
+    setError('');
+    setNotice('');
+    try {
+      await action();
+      setNotice(done);
+      await load();
+    } catch (err) {
+      setError(err instanceof Error ? err.message : 'Something failed');
+    }
+  }
+
+  return (
+    <Screen title="Backup & Maintenance">
+      {stepUpDialog}
+      <MaintenanceNotice />
+      {error ? <Notice kind="error">{error}</Notice> : null}
+      {notice ? <Notice kind="success">{notice}</Notice> : null}
+
+      <h2 className="mb-2">Full-site backup</h2>
+      <p className="op-description">
+        A backup contains settings, users (including password hashes — treat the file like a
+        credential), content, comments, media records, menus, widgets and plugin data. Sessions,
+        API keys, app passwords and TOTP/passkey credentials are never included and must be
+        re-created after a restore. Restoring signs everyone out.
+      </p>
+      <div className="mb-6 flex flex-wrap gap-2">
+        <Button
+          type="button"
+          onClick={() =>
+            void run(async () => {
+              const proof = await requestStepUp('create a stored backup');
+              if (!proof) return;
+              await api('/ops/backup', { method: 'POST', body: JSON.stringify(proof) });
+            }, 'Backup created.')
+          }
+        >
+          Create backup now
+        </Button>
+        <Button
+          type="button"
+          variant="secondary"
+          onClick={() => void run(() => download('/ops/backup/export', { format: 'json' }, 'openpress-backup.json'), 'Backup downloaded.')}
+        >
+          Download JSON
+        </Button>
+        <Button
+          type="button"
+          variant="secondary"
+          onClick={() => void run(() => download('/ops/backup/export', { format: 'zip' }, 'openpress-backup.zip'), 'Backup zip downloaded.')}
+        >
+          Download zip with media files
+        </Button>
+      </div>
+
+      <h2 className="mb-2">Stored backups</h2>
+      {backups.length === 0 ? (
+        <p className="op-description">No stored backups yet.</p>
+      ) : (
+        <table className="op-list mb-6">
+          <tbody>
+            {backups.map((backup) => (
+              <tr key={backup.id}>
+                <td>
+                  <strong>{new Date(backup.createdAt).toLocaleString()}</strong>{' '}
+                  <span className="op-description">
+                    {backup.kind} · {(backup.sizeBytes / 1024).toFixed(0)} KB ·{' '}
+                    {backup.summary?.totalRows ?? '?'} rows
+                  </span>
+                  <div className="mt-1 flex flex-wrap gap-2">
+                    <Button
+                      type="button"
+                      variant="secondary"
+                      onClick={() =>
+                        void run(
+                          () => download(`/ops/backup/${backup.id}/download`, {}, 'openpress-backup.json'),
+                          'Backup downloaded.',
+                        )
+                      }
+                    >
+                      Download
+                    </Button>
+                    <Button
+                      type="button"
+                      variant="secondary"
+                      onClick={() =>
+                        void run(async () => {
+                          const result = await api<{ summary: { totalRows: number; mediaFiles: number; createdAt: string } }>(
+                            '/ops/backup/restore',
+                            { method: 'POST', body: JSON.stringify({ backupId: backup.id, dryRun: true }) },
+                          );
+                          setRestoreSummary(
+                            `Dry run: backup from ${new Date(result.summary.createdAt).toLocaleString()} holds ${result.summary.totalRows} rows and ${result.summary.mediaFiles} media records. Restoring replaces current site data (a pre-restore snapshot is taken first).`,
+                          );
+                        }, 'Dry run complete.')
+                      }
+                    >
+                      Restore dry run
+                    </Button>
+                    <Button
+                      type="button"
+                      variant="secondary"
+                      onClick={() => {
+                        if (!confirm('Restore this backup? Current site data will be replaced (a pre-restore snapshot is taken first) and everyone will be signed out.')) return;
+                        void run(async () => {
+                          const proof = await requestStepUp('restore a full-site backup');
+                          if (!proof) return;
+                          await api('/ops/backup/restore', {
+                            method: 'POST',
+                            body: JSON.stringify({ backupId: backup.id, confirm: 'RESTORE', ...proof }),
+                          });
+                        }, 'Backup restored. You may need to sign in again.');
+                      }}
+                    >
+                      Restore
+                    </Button>
+                    <Button
+                      type="button"
+                      variant="secondary"
+                      onClick={() => {
+                        if (!confirm('Delete this stored backup?')) return;
+                        void run(async () => {
+                          await api(`/ops/backup/${backup.id}`, { method: 'DELETE' });
+                        }, 'Backup deleted.');
+                      }}
+                    >
+                      Delete
+                    </Button>
+                  </div>
+                </td>
+              </tr>
+            ))}
+          </tbody>
+        </table>
+      )}
+      {restoreSummary ? <Notice kind="success">{restoreSummary}</Notice> : null}
+
+      <h2 className="mb-2 mt-6">Scheduled backups</h2>
+      <div className="mb-6 flex flex-wrap items-end gap-3">
+        <div>
+          <Label>Schedule</Label>
+          <Select aria-label="Backup schedule" value={schedule} onChange={(e) => setSchedule(e.target.value)}>
+            <option value="off">Off</option>
+            <option value="daily">Daily</option>
+            <option value="weekly">Weekly</option>
+          </Select>
+        </div>
+        <div>
+          <Label>Keep newest</Label>
+          <Input
+            aria-label="Backup retention"
+            type="number"
+            min={1}
+            max={100}
+            value={retention}
+            onChange={(e) => setRetention(Number(e.target.value))}
+          />
+        </div>
+        <Button
+          type="button"
+          variant="secondary"
+          onClick={() =>
+            void run(async () => {
+              await api('/ops/backup/settings', {
+                method: 'POST',
+                body: JSON.stringify({ schedule, retention }),
+              });
+            }, 'Backup schedule saved.')
+          }
+        >
+          Save schedule
+        </Button>
+      </div>
+
+      <h2 className="mb-2">Maintenance / coming-soon mode</h2>
+      <p className="op-description">
+        Visitors get a 503 page with Retry-After; admins bypass it and can keep working.
+      </p>
+      <label className="mb-2 flex items-center gap-2">
+        <input
+          type="checkbox"
+          checked={maintenance.enabled}
+          onChange={(e) => setMaintenance({ ...maintenance, enabled: e.target.checked })}
+        />
+        Maintenance mode on
+      </label>
+      <Label>Message shown to visitors</Label>
+      <Textarea
+        aria-label="Maintenance message"
+        className="mb-3"
+        value={maintenance.message}
+        onChange={(e) => setMaintenance({ ...maintenance, message: e.target.value })}
+      />
+      <Button
+        type="button"
+        variant="secondary"
+        onClick={() =>
+          void run(async () => {
+            const state = await api<typeof maintenance>('/ops/maintenance', {
+              method: 'POST',
+              body: JSON.stringify(maintenance),
+            });
+            setMaintenance(state);
+          }, maintenance.enabled ? 'Maintenance mode is on.' : 'Maintenance mode is off. The site is live.')
+        }
+      >
+        Save maintenance settings
+      </Button>
     </Screen>
   );
 }
 
 export function CustomizeScreen() {
   const [settings, setSettings] = useState<SiteSettings | null>(null);
-  const [themeSettings, setThemeSettings] = useState<{ key: string; label?: string; default?: string }[]>([]);
+  const [themeSettings, setThemeSettings] = useState<AdminField[]>([]);
+  const [designPayload, setDesignPayload] = useState<{
+    themeDesign: ThemeDesign;
+    variations: StyleVariation[];
+    fonts: { id: string; family: string; format: string; weight: number; style: string }[];
+  } | null>(null);
   const [saved, setSaved] = useState(false);
   const [error, setError] = useState('');
+  const [changesets, setChangesets] = useState<
+    { id: string; title: string; status: string; scheduledAt: string | null }[]
+  >([]);
+  const [changesetTitle, setChangesetTitle] = useState('');
+  const [changesetWhen, setChangesetWhen] = useState('');
+  const [changesetMessage, setChangesetMessage] = useState('');
   const preview = useRef<HTMLIFrameElement>(null);
 
+  function loadChangesets() {
+    api<typeof changesets>('/settings/changesets')
+      .then(setChangesets)
+      .catch(() => setChangesets([]));
+  }
+
+  useEffect(loadChangesets, []);
+
   useEffect(() => {
+    api<typeof designPayload>('/design')
+      .then(setDesignPayload)
+      .catch(() => setDesignPayload(null));
     api<SiteSettings>('/settings')
       .then(async (loaded) => {
         setSettings(loaded);
         if (!loaded.activeTheme || loaded.activeTheme === 'default') return;
-        const theme = await api<{ settings?: { key: string; label?: string; default?: string }[] }>(
+        const theme = await api<{ settings?: AdminField[] }>(
           `/themes/installed/${encodeURIComponent(loaded.activeTheme)}`,
         );
         setThemeSettings(theme.settings ?? []);
@@ -96,6 +551,20 @@ export function CustomizeScreen() {
       additionalCss: String(settings.additionalCss ?? ''),
       siteTitle: settings.siteTitle,
       siteDescription: settings.siteDescription,
+      design: designPayload
+        ? resolveDesign(
+            designPayload.themeDesign,
+            designPayload.variations,
+            (settings.globalStyles ?? {}) as GlobalStyles,
+          ).design
+        : undefined,
+      fontFaceCss: (designPayload?.fonts ?? [])
+        .map((font) => {
+          const format = font.format === 'ttf' ? 'truetype' : font.format === 'otf' ? 'opentype' : font.format;
+          const apiUrl = process.env.NEXT_PUBLIC_API_URL ?? 'http://localhost:4000';
+          return `@font-face { font-family: "${font.family.replace(/["\\]/g, '')}"; src: url("${apiUrl}/api/fonts/${font.id}/file") format("${format}"); font-weight: ${font.weight}; font-style: ${font.style}; font-display: swap; }`;
+        })
+        .join('\n'),
     };
     const send = () => preview.current?.contentWindow?.postMessage(message, window.location.origin);
     send();
@@ -105,7 +574,7 @@ export function CustomizeScreen() {
     }
     window.addEventListener('message', onReady);
     return () => window.removeEventListener('message', onReady);
-  }, [settings]);
+  }, [settings, designPayload]);
 
   async function save(event: FormEvent) {
     event.preventDefault();
@@ -118,7 +587,12 @@ export function CustomizeScreen() {
         body: JSON.stringify({
           siteTitle: settings.siteTitle,
           siteDescription: settings.siteDescription,
+          siteLogo: settings.siteLogo ?? '',
+          siteIcon: settings.siteIcon ?? '',
+          headerImage: settings.headerImage ?? '',
+          backgroundImage: settings.backgroundImage ?? '',
           themeMods: settings.themeMods,
+          globalStyles: settings.globalStyles ?? {},
           additionalCss: settings.additionalCss,
         }),
       });
@@ -126,6 +600,66 @@ export function CustomizeScreen() {
       if (preview.current) preview.current.src = '/';
     } catch (err) {
       setError(err instanceof Error ? err.message : 'Could not publish the changes');
+    }
+  }
+
+  function currentChanges() {
+    if (!settings) return null;
+    return {
+      siteTitle: settings.siteTitle,
+      siteDescription: settings.siteDescription,
+      siteLogo: settings.siteLogo ?? '',
+      siteIcon: settings.siteIcon ?? '',
+      headerImage: settings.headerImage ?? '',
+      backgroundImage: settings.backgroundImage ?? '',
+      themeMods: settings.themeMods,
+      globalStyles: settings.globalStyles ?? {},
+      additionalCss: settings.additionalCss,
+    };
+  }
+
+  async function saveChangeset(schedule: boolean) {
+    const changes = currentChanges();
+    if (!changes) return;
+    setError('');
+    setChangesetMessage('');
+    try {
+      const scheduledAt = schedule && changesetWhen ? new Date(changesetWhen).toISOString() : null;
+      if (schedule && !scheduledAt) {
+        setError('Choose a date and time to schedule the changeset.');
+        return;
+      }
+      await api('/settings/changesets', {
+        method: 'POST',
+        body: JSON.stringify({ title: changesetTitle, changes, scheduledAt }),
+      });
+      setChangesetTitle('');
+      setChangesetWhen('');
+      setChangesetMessage(
+        scheduledAt
+          ? `Changeset scheduled for ${new Date(scheduledAt).toLocaleString()}.`
+          : 'Changeset saved as a draft.',
+      );
+      loadChangesets();
+    } catch (err) {
+      setError(err instanceof Error ? err.message : 'Could not save the changeset');
+    }
+  }
+
+  async function changesetAction(id: string, action: 'publish' | 'cancel') {
+    setError('');
+    try {
+      if (action === 'publish') {
+        await api(`/settings/changesets/${encodeURIComponent(id)}/publish`, { method: 'POST' });
+        setChangesetMessage('Changeset published.');
+        if (preview.current) preview.current.src = '/';
+      } else {
+        await api(`/settings/changesets/${encodeURIComponent(id)}`, { method: 'DELETE' });
+        setChangesetMessage('Changeset cancelled.');
+      }
+      loadChangesets();
+    } catch (err) {
+      setError(err instanceof Error ? err.message : 'Changeset action failed');
     }
   }
 
@@ -152,6 +686,31 @@ export function CustomizeScreen() {
               settings && setSettings({ ...settings, siteDescription: e.target.value })
             }
           />
+          {(
+            [
+              ['siteLogo', 'Logo URL'],
+              ['siteIcon', 'Site icon (favicon) URL'],
+              ['headerImage', 'Header image URL'],
+              ['backgroundImage', 'Background image URL'],
+            ] as [string, string][]
+          ).map(([key, label]) => (
+            <div key={key}>
+              <Label>{label}</Label>
+              <Input
+                aria-label={label}
+                className="mb-1"
+                placeholder="/uploads/… or https://…"
+                value={String(settings?.[key] ?? '')}
+                onChange={(e) => settings && setSettings({ ...settings, [key]: e.target.value })}
+              />
+              {typeof settings?.[key] === 'string' && settings[key] ? (
+                // eslint-disable-next-line @next/next/no-img-element
+                <img src={String(settings[key])} alt="" className="mb-3 max-h-16 max-w-full object-contain" />
+              ) : (
+                <div className="mb-3" />
+              )}
+            </div>
+          ))}
           <Label>Accent color</Label>
           <Input
             aria-label="Accent color"
@@ -196,18 +755,46 @@ export function CustomizeScreen() {
             <option value="serif">Serif</option>
             <option value="mono">Mono</option>
           </Select>
+          <Label>Style variation</Label>
+          <Select
+            aria-label="Style variation"
+            className="mb-1"
+            value={String((settings?.globalStyles as GlobalStyles | undefined)?.variation ?? '')}
+            onChange={(e) =>
+              settings &&
+              setSettings({
+                ...settings,
+                globalStyles: {
+                  ...((settings.globalStyles as GlobalStyles | undefined) ?? {}),
+                  variation: e.target.value || undefined,
+                },
+              })
+            }
+          >
+            <option value="">Theme default</option>
+            {(designPayload?.variations ?? []).map((variation) => (
+              <option key={variation.id} value={variation.id}>
+                {variation.name}
+              </option>
+            ))}
+          </Select>
+          <p className="op-description mb-3">
+            Palette, typography, spacing and fonts: <Link href="/admin/appearance/global-styles">Global styles</Link>
+          </p>
           {themeSettings.map((setting) => (
-            <div key={setting.key}>
+            <div key={setting.key} className="mb-3">
               <Label>{setting.label || setting.key}</Label>
-              <Input
-                aria-label={setting.label || setting.key}
-                className="mb-3"
-                value={String((settings?.themeMods as Record<string, unknown> | undefined)?.[setting.key] ?? setting.default ?? '')}
-                onChange={(e) =>
+              <AdminFieldControl
+                field={{ ...setting, label: setting.label || setting.key }}
+                value={
+                  (settings?.themeMods as Record<string, unknown> | undefined)?.[setting.key] ??
+                  setting.default
+                }
+                onChange={(value) =>
                   settings &&
                   setSettings({
                     ...settings,
-                    themeMods: { ...((settings.themeMods as object) ?? {}), [setting.key]: e.target.value },
+                    themeMods: { ...((settings.themeMods as object) ?? {}), [setting.key]: value },
                   })
                 }
               />
@@ -223,6 +810,66 @@ export function CustomizeScreen() {
           />
           {saved ? <Notice kind="success">Saved. The preview reloads published content.</Notice> : <p className="op-description">Changes preview on the right before you publish.</p>}
           <Button type="submit">Publish</Button>
+          <div className="mt-4 border-t border-[#c3c4c7] pt-3">
+            <h2 className="mb-2">Changesets</h2>
+            <p className="op-description">
+              Save these changes as a draft changeset, or schedule them to publish later.
+            </p>
+            <Label htmlFor="op-changeset-title">Changeset name</Label>
+            <Input
+              id="op-changeset-title"
+              className="mb-2"
+              value={changesetTitle}
+              onChange={(e) => setChangesetTitle(e.target.value)}
+              placeholder="Spring redesign"
+            />
+            <Label htmlFor="op-changeset-when">Publish at</Label>
+            <Input
+              id="op-changeset-when"
+              className="mb-2"
+              type="datetime-local"
+              value={changesetWhen}
+              onChange={(e) => setChangesetWhen(e.target.value)}
+            />
+            <div className="flex flex-wrap gap-2">
+              <Button type="button" variant="secondary" onClick={() => void saveChangeset(false)}>
+                Save draft
+              </Button>
+              <Button type="button" variant="secondary" onClick={() => void saveChangeset(true)}>
+                Schedule
+              </Button>
+            </div>
+            {changesetMessage ? <Notice kind="success">{changesetMessage}</Notice> : null}
+            <ul className="mt-2 space-y-1 text-[13px]">
+              {changesets.map((changeset) => (
+                <li key={changeset.id} className="flex flex-wrap items-center gap-2">
+                  <span>
+                    {changeset.title || 'Untitled changeset'} — {changeset.status}
+                    {changeset.scheduledAt
+                      ? ` · ${new Date(changeset.scheduledAt).toLocaleString()}`
+                      : ''}
+                  </span>
+                  {changeset.status === 'draft' || changeset.status === 'scheduled' ? (
+                    <>
+                      <button
+                        type="button"
+                        onClick={() => void changesetAction(changeset.id, 'publish')}
+                      >
+                        Publish now
+                      </button>
+                      <button
+                        type="button"
+                        className="text-[#b32d2e]"
+                        onClick={() => void changesetAction(changeset.id, 'cancel')}
+                      >
+                        Cancel
+                      </button>
+                    </>
+                  ) : null}
+                </li>
+              ))}
+            </ul>
+          </div>
         </form>
         <iframe ref={preview} title="Site preview" src="/" className="h-[70vh] w-full bg-white" />
       </div>
@@ -361,26 +1008,24 @@ export function MenusScreen() {
     return orderQueueRef.current;
   }
 
-  function dropOn(targetId: string, event: DragEvent) {
-    event.preventDefault();
-    const dragId = dragIdRef.current;
-    if (!dragId || dragId === targetId) return;
-    const nest = event.clientX - (event.currentTarget as HTMLElement).getBoundingClientRect().left > 48;
-    // Build on the latest (possibly optimistic) order, not the render closure.
-    const currentMenu = menusRef.current.find((item) => item.id === menuId) ?? menusRef.current[0];
-    if (!currentMenu) return;
-    const next = [...menuRows(currentMenu.items)];
-    const from = next.findIndex((row) => row.id === dragId);
-    const [moved] = next.splice(from, 1);
-    const to = next.findIndex((row) => row.id === targetId);
-    next.splice(to, 0, moved);
+  // Shared by drag-drop and the keyboard move buttons: rebuild the tree
+  // optimistically in the new flat order, then save via the order endpoint.
+  function commitRows(
+    currentMenu: MenuRecord,
+    next: MenuRow[],
+    movedId: string,
+    // true: nest under the row above; false: un-nest; null: keep parent.
+    nest: boolean | null,
+  ) {
     const order = next.map((row, index) => ({
       id: row.id,
-      parentId: row.id === moved.id && nest && index > 0 ? next[index - 1].id : row.id === moved.id && !nest ? null : row.parentId,
+      parentId:
+        row.id !== movedId || nest === null
+          ? row.parentId
+          : nest && index > 0
+            ? next[index - 1].id
+            : null,
     }));
-    dragIdRef.current = null;
-    // Optimistic tree rebuild in the new order so a second rapid drag
-    // starts from this order instead of the pre-drag one.
     const nodes = new Map<string, MenuNode>();
     const collect = (items: MenuNode[]) => {
       for (const item of items) {
@@ -404,6 +1049,34 @@ export function MenusScreen() {
       item.id === currentMenu.id ? { ...item, items: roots } : item,
     );
     void saveOrder(currentMenu.id, order, optimistic);
+  }
+
+  function dropOn(targetId: string, event: DragEvent) {
+    event.preventDefault();
+    const dragId = dragIdRef.current;
+    if (!dragId || dragId === targetId) return;
+    const nest = event.clientX - (event.currentTarget as HTMLElement).getBoundingClientRect().left > 48;
+    // Build on the latest (possibly optimistic) order, not the render closure.
+    const currentMenu = menusRef.current.find((item) => item.id === menuId) ?? menusRef.current[0];
+    if (!currentMenu) return;
+    const next = [...menuRows(currentMenu.items)];
+    const from = next.findIndex((row) => row.id === dragId);
+    const [moved] = next.splice(from, 1);
+    const to = next.findIndex((row) => row.id === targetId);
+    next.splice(to, 0, moved);
+    dragIdRef.current = null;
+    commitRows(currentMenu, next, moved.id, nest);
+  }
+
+  function moveRow(rowId: string, direction: -1 | 1) {
+    const currentMenu = menusRef.current.find((item) => item.id === menuId) ?? menusRef.current[0];
+    if (!currentMenu) return;
+    const rows = menuRows(currentMenu.items);
+    const index = rows.findIndex((row) => row.id === rowId);
+    const next = moveItem(rows, index, direction);
+    if (next === rows) return;
+    // Keyboard moves keep the item's existing parent (no re-nesting).
+    commitRows(currentMenu, next, rowId, null);
   }
 
   return (
@@ -440,7 +1113,7 @@ export function MenusScreen() {
         </Button>
       </div>
       <ul className="border border-[#c3c4c7] bg-white">
-        {rows.map((row) => (
+        {rows.map((row, rowIndex) => (
           <li
             key={row.id}
             draggable
@@ -460,9 +1133,27 @@ export function MenusScreen() {
             <span aria-hidden className="cursor-grab text-[#787c82]">≡</span>
             <span className="font-medium">{row.title}</span>
             <span className="text-[#646970]">{row.url}</span>
+            <span className="op-move-buttons ml-auto">
+              <button
+                type="button"
+                aria-label={`Move ${row.title} up`}
+                disabled={rowIndex === 0}
+                onClick={() => moveRow(row.id, -1)}
+              >
+                ↑
+              </button>
+              <button
+                type="button"
+                aria-label={`Move ${row.title} down`}
+                disabled={rowIndex === rows.length - 1}
+                onClick={() => moveRow(row.id, 1)}
+              >
+                ↓
+              </button>
+            </span>
             <button
               type="button"
-              className="ml-auto is-delete"
+              className="is-delete"
               onClick={() => {
                 if (!confirm(`Remove “${row.title}” from the menu?`)) return;
                 setError('');
@@ -473,7 +1164,7 @@ export function MenusScreen() {
             </button>
           </li>
         ))}
-        {rows.length === 0 ? <li className="px-3 py-2 text-[13px] text-[#646970]">No items yet. Drag items to reorder them. Drop toward the right to nest under the item above.</li> : null}
+        {rows.length === 0 ? <li className="px-3 py-2 text-[13px] text-[#646970]">No items yet. Drag items to reorder them, or use the up/down buttons. Drop toward the right to nest under the item above.</li> : null}
       </ul>
       <div className="op-postbox mt-4">
         <h2 className="px-3 py-2">Menu locations</h2>
@@ -1171,59 +1862,48 @@ export function ExportScreen() {
 }
 
 export function SiteHealthScreen() {
-  const [rows, setRows] = useState<{ label: string; ok: boolean; detail: string }[]>([]);
+  const [checks, setChecks] = useState<{ id: string; label: string; status: string; detail: string }[]>([]);
+  const [status, setStatus] = useState('');
+  const [infoText, setInfoText] = useState('');
+  const [error, setError] = useState('');
+  const [copied, setCopied] = useState(false);
 
   useEffect(() => {
-    Promise.allSettled([api('/auth/me'), api('/settings'), api<{ ok?: boolean; demo?: boolean; redis?: boolean; storage?: string }>('/health')]).then((results) => {
-      const health = results[2].status === 'fulfilled' ? results[2].value : null;
-      setRows([
-        {
-          label: 'Signed-in session',
-          ok: results[0].status === 'fulfilled',
-          detail: results[0].status === 'fulfilled' ? 'API accepted the session.' : 'Session check failed.',
-        },
-        {
-          label: 'Site settings',
-          ok: results[1].status === 'fulfilled',
-          detail: results[1].status === 'fulfilled' ? 'Settings loaded.' : 'Settings request failed.',
-        },
-        {
-          label: 'Database',
-          ok: Boolean(health?.ok),
-          detail: health?.ok
-            ? health.demo
-              ? 'Database responded. Demo mode is on.'
-              : 'Database responded.'
-            : 'Health check failed.',
-        },
-        {
-          label: 'Redis queue',
-          ok: true,
-          detail: health && 'redis' in health && health.redis ? 'REDIS_URL is set. Run the worker process.' : 'Inline jobs. Set REDIS_URL for BullMQ.',
-        },
-        {
-          label: 'Storage',
-          ok: true,
-          detail: health && 'storage' in health ? `Driver: ${String(health.storage)}` : 'Local uploads.',
-        },
-      ]);
-    });
+    api<{ status: string; checks: typeof checks }>('/ops/health/checks')
+      .then((result) => {
+        setChecks(result.checks);
+        setStatus(result.status);
+      })
+      .catch((err) => {
+        console.error('Could not run site health checks', err);
+        setError(err instanceof Error ? err.message : 'Could not run site health checks');
+      });
+    api<{ text: string }>('/ops/health/info')
+      .then((result) => setInfoText(result.text))
+      .catch(() => setInfoText(''));
   }, []);
 
-  const ready = rows.length > 0;
-  const critical = ready && rows.some((row) => !row.ok);
+  const ready = checks.length > 0;
+  const critical = status === 'critical';
+  const recommended = status === 'recommended';
   return (
     <Screen title="Site Health">
+      <MaintenanceNotice />
+      {error ? <Notice kind="error">{error}</Notice> : null}
       <div className="op-health">
-        <div className={critical ? 'op-health-mark is-bad' : 'op-health-mark'}>{critical ? '!' : ready ? 'Good' : '…'}</div>
+        <div className={critical ? 'op-health-mark is-bad' : 'op-health-mark'}>
+          {!ready ? '…' : critical ? '!' : recommended ? 'Good' : 'Good'}
+        </div>
         <div>
-          <h2>{!ready ? 'Checking…' : critical ? 'Site has issues' : 'Great job!'}</h2>
+          <h2>{!ready ? 'Checking…' : critical ? 'Site has critical issues' : recommended ? 'Site is mostly healthy' : 'Great job!'}</h2>
           <p className="op-description">
-            {rows.length === 0
-              ? 'Running checks…'
+            {!ready
+              ? 'Running server checks…'
               : critical
-                ? 'A check failed. Details are in the table below.'
-                : 'The session, site settings, and database all responded.'}
+                ? 'A critical check failed. Details are in the table below.'
+                : recommended
+                  ? 'No critical issues. A few improvements are recommended below.'
+                  : 'Every server check passed.'}
           </p>
         </div>
       </div>
@@ -1236,15 +1916,31 @@ export function SiteHealthScreen() {
           </tr>
         </thead>
         <tbody>
-          {rows.map((row) => (
-            <tr key={row.label}>
-              <td>{row.label}</td>
-              <td>{row.ok ? 'Good' : 'Critical'}</td>
-              <td>{row.detail}</td>
+          {checks.map((check) => (
+            <tr key={check.id}>
+              <td>{check.label}</td>
+              <td>{check.status === 'good' ? 'Good' : check.status === 'critical' ? 'Critical' : 'Recommended'}</td>
+              <td>{check.detail}</td>
             </tr>
           ))}
         </tbody>
       </table>
+      <h2 className="mb-2 mt-6">Debug information</h2>
+      <p className="op-description">
+        Safe to paste into a support request: versions, counts and setting names only — no
+        passwords, keys or tokens.
+      </p>
+      <Textarea aria-label="Debug information" className="mb-3 font-mono" rows={8} readOnly value={infoText} />
+      <Button
+        type="button"
+        variant="secondary"
+        disabled={!infoText}
+        onClick={() => {
+          void navigator.clipboard.writeText(infoText).then(() => setCopied(true));
+        }}
+      >
+        {copied ? 'Copied' : 'Copy debug info'}
+      </Button>
     </Screen>
   );
 }
@@ -1349,6 +2045,23 @@ export function WritingSettings() {
               ))}
             </Select>,
           )}
+          {field(
+            'Default post format',
+            <Select
+              aria-label="Default post format"
+              value={String(settings.defaultPostFormat ?? 'standard')}
+              onChange={(e) => set({ defaultPostFormat: e.target.value })}
+            >
+              {['standard', 'aside', 'gallery', 'link', 'image', 'quote', 'status', 'video', 'audio', 'chat'].map(
+                (format) => (
+                  <option key={format} value={format}>
+                    {format.charAt(0).toUpperCase() + format.slice(1)}
+                  </option>
+                ),
+              )}
+            </Select>,
+            'New posts start with this format; each post can change it in the editor.',
+          )}
         </>
       )}
       </SettingsForm>
@@ -1401,6 +2114,26 @@ export function ReadingSettings() {
                     </option>
                   ))}
                 </Select>,
+              )
+            : null}
+          {settings.homepageType === 'static-page'
+            ? field(
+                'Posts page',
+                <Select
+                  aria-label="Posts page"
+                  value={String(settings.postsPageId ?? '')}
+                  onChange={(e) => set({ postsPageId: e.target.value || null })}
+                >
+                  <option value="">— Select —</option>
+                  {pages
+                    .filter((page) => page.id !== settings.homepageId)
+                    .map((page) => (
+                      <option key={page.id} value={page.id}>
+                        {page.title}
+                      </option>
+                    ))}
+                </Select>,
+                'This page lists your latest posts instead of its own content.',
               )
             : null}
           {field(
@@ -1478,38 +2211,54 @@ export function DiscussionSettings() {
 }
 
 export function MediaSettings() {
+  const sizeRow = (
+    settings: SiteSettings,
+    set: (patch: Partial<SiteSettings>) => void,
+    label: string,
+    widthKey: string,
+    heightKey: string,
+    cropKey: string,
+    defaultWidth: number,
+    defaultHeight: number,
+  ) =>
+    field(
+      label,
+      <span className="flex flex-wrap items-center gap-2">
+        <Input
+          aria-label={`${label} width`}
+          type="number"
+          min={1}
+          max={4096}
+          value={Number(settings[widthKey] ?? defaultWidth)}
+          onChange={(e) => set({ [widthKey]: Number(e.target.value) } as Partial<SiteSettings>)}
+        />
+        <span aria-hidden>×</span>
+        <Input
+          aria-label={`${label} height`}
+          type="number"
+          min={0}
+          max={4096}
+          value={Number(settings[heightKey] ?? defaultHeight)}
+          onChange={(e) => set({ [heightKey]: Number(e.target.value) } as Partial<SiteSettings>)}
+        />
+        <label className="flex items-center gap-1">
+          <input
+            type="checkbox"
+            checked={Boolean(settings[cropKey] ?? cropKey === 'thumbnailCrop')}
+            onChange={(e) => set({ [cropKey]: e.target.checked } as Partial<SiteSettings>)}
+          />
+          Crop to exact dimensions
+        </label>
+      </span>,
+      'Width × height in pixels. Height 0 keeps the original proportions. Applies to new uploads and regenerated sizes.',
+    );
   return (
     <SettingsForm title="Media Settings">
       {(settings, set) => (
         <>
-          {field(
-            'Thumbnail size',
-            <Input
-              aria-label="Thumbnail size"
-              type="number"
-              value={Number(settings.thumbnailSize ?? 150)}
-              onChange={(e) => set({ thumbnailSize: Number(e.target.value) })}
-            />,
-            'Width in pixels.',
-          )}
-          {field(
-            'Medium size',
-            <Input
-              aria-label="Medium size"
-              type="number"
-              value={Number(settings.mediumSize ?? 300)}
-              onChange={(e) => set({ mediumSize: Number(e.target.value) })}
-            />,
-          )}
-          {field(
-            'Large size',
-            <Input
-              aria-label="Large size"
-              type="number"
-              value={Number(settings.largeSize ?? 1024)}
-              onChange={(e) => set({ largeSize: Number(e.target.value) })}
-            />,
-          )}
+          {sizeRow(settings, set, 'Thumbnail size', 'thumbnailSize', 'thumbnailHeight', 'thumbnailCrop', 150, 150)}
+          {sizeRow(settings, set, 'Medium size', 'mediumSize', 'mediumHeight', 'mediumCrop', 300, 0)}
+          {sizeRow(settings, set, 'Large size', 'largeSize', 'largeHeight', 'largeCrop', 1024, 0)}
         </>
       )}
     </SettingsForm>
@@ -1520,8 +2269,9 @@ export function PermalinkSettings() {
   return (
     <>
     <SettingsForm title="Permalink Settings">
-      {(settings, set) =>
-        field(
+      {(settings, set) => (
+        <>
+        {field(
           'Permalink structure',
           <Select
             aria-label="Permalink structure"
@@ -1535,8 +2285,29 @@ export function PermalinkSettings() {
             <option value="/%author%/%postname%/">Author and name — /admin/sample-post</option>
           </Select>,
           'Dated and category structures are routed by the public site. Custom rewrite rules are rejected when they conflict or claim /admin and /api.',
-        )
-      }
+        )}
+        {field(
+          'Category base',
+          <Input
+            aria-label="Category base"
+            placeholder="category"
+            value={String(settings.categoryBase ?? '')}
+            onChange={(e) => set({ categoryBase: e.target.value.trim().toLowerCase() })}
+          />,
+          'Optional. Category archives live under /{base}/{category}. Leave empty for /category/.',
+        )}
+        {field(
+          'Tag base',
+          <Input
+            aria-label="Tag base"
+            placeholder="tag"
+            value={String(settings.tagBase ?? '')}
+            onChange={(e) => set({ tagBase: e.target.value.trim().toLowerCase() })}
+          />,
+          'Optional. Tag archives live under /{base}/{tag}. Leave empty for /tag/.',
+        )}
+        </>
+      )}
     </SettingsForm>
     <RewriteConflicts />
     </>
@@ -1601,7 +2372,26 @@ export function PrivacySettings() {
   );
 }
 
-type WidgetItem = { id: string; type: string; title: string; text?: string };
+type WidgetBlock = {
+  type: string;
+  props?: Record<string, unknown>;
+  content?: { type: string; text?: string; styles?: Record<string, unknown> }[];
+  children?: WidgetBlock[];
+};
+type WidgetItem = { id: string; type: string; title: string; text?: string; blocks?: WidgetBlock[] };
+
+function widgetBlockText(block: WidgetBlock): string {
+  return (block.content ?? []).map((part) => part.text ?? '').join('');
+}
+
+function textWidgetBlock(type: string, text: string): WidgetBlock {
+  return {
+    type,
+    props: type === 'heading' ? { level: 3 } : {},
+    content: [{ type: 'text', text, styles: {} }],
+    children: [],
+  };
+}
 type WidgetAreas = Record<string, WidgetItem[]>;
 
 function parseWidgetAreas(settings: SiteSettings): WidgetAreas {
@@ -1623,6 +2413,7 @@ const WIDGET_TYPES = [
   { type: 'recent-comments', title: 'Recent Comments' },
   { type: 'categories', title: 'Categories' },
   { type: 'text', title: 'Text' },
+  { type: 'blocks', title: 'Blocks' },
 ];
 
 export function WidgetsScreen() {
@@ -1756,6 +2547,14 @@ export function WidgetsScreen() {
     return null;
   }
 
+  function moveWidgetBy(areaId: string, index: number, direction: -1 | 1) {
+    const current = areasRef.current;
+    const list = current[areaId] ?? [];
+    const next = moveItem(list, index, direction);
+    if (next === list) return;
+    void save({ ...current, [areaId]: next });
+  }
+
   function moveWidget(targetArea: string, targetId: string | null) {
     const dragId = dragIdRef.current;
     if (!dragId) return;
@@ -1778,7 +2577,7 @@ export function WidgetsScreen() {
   return (
     <Screen
       title="Widgets"
-      help="Add widgets to a theme area, then drag the handle to reorder them or move them to another area. Titles and text widgets stay in site settings."
+      help="Add widgets to a theme area, then drag the handle to reorder them or move them to another area. The up/down buttons reorder within an area from the keyboard. Titles and text widgets stay in site settings."
     >
       {error ? <Notice kind="error">{error}</Notice> : null}
       {saved ? <Notice kind="success">Widgets saved.</Notice> : null}
@@ -1805,6 +2604,9 @@ export function WidgetsScreen() {
                           type: widget.type,
                           title: widget.title,
                           text: '',
+                          ...(widget.type === 'blocks'
+                            ? { blocks: [textWidgetBlock('paragraph', '')] }
+                            : {}),
                         },
                       ],
                     });
@@ -1863,20 +2665,40 @@ export function WidgetsScreen() {
                         <span aria-hidden className="cursor-grab text-[#787c82]">≡</span>
                         {widget.title}
                       </span>
-                      <button
-                        type="button"
-                        className="text-[13px] font-normal text-[#b32d2e]"
-                        onClick={() => {
-                          if (!confirm(`Delete the ${widget.title} widget?`)) return;
+                      <span className="flex items-center gap-2">
+                        <span className="op-move-buttons">
+                          <button
+                            type="button"
+                            aria-label={`Move ${widget.title} widget up`}
+                            disabled={index === 0}
+                            onClick={() => moveWidgetBy(areaId, index, -1)}
+                          >
+                            ↑
+                          </button>
+                          <button
+                            type="button"
+                            aria-label={`Move ${widget.title} widget down`}
+                            disabled={index === (areas[areaId] ?? []).length - 1}
+                            onClick={() => moveWidgetBy(areaId, index, 1)}
+                          >
+                            ↓
+                          </button>
+                        </span>
+                        <button
+                          type="button"
+                          className="text-[13px] font-normal text-[#b32d2e]"
+                          onClick={() => {
+                            if (!confirm(`Delete the ${widget.title} widget?`)) return;
                           const current = areasRef.current;
-                          void save({
-                            ...current,
-                            [areaId]: (current[areaId] ?? []).filter((_, i) => i !== index),
-                          });
-                        }}
-                      >
-                        Delete
-                      </button>
+                            void save({
+                              ...current,
+                              [areaId]: (current[areaId] ?? []).filter((_, i) => i !== index),
+                            });
+                          }}
+                        >
+                          Delete
+                        </button>
+                      </span>
                     </h2>
                     <div className="space-y-2 p-3">
                       <Label>Title</Label>
@@ -1892,6 +2714,98 @@ export function WidgetsScreen() {
                           setSaved(false);
                         }}
                       />
+                      {widget.type === 'blocks' ? (
+                        <div className="space-y-2">
+                          <Label>Blocks</Label>
+                          {(widget.blocks ?? []).map((block, blockIndex) => (
+                            <div key={blockIndex} className="flex items-start gap-2">
+                              <Select
+                                aria-label={`Block ${blockIndex + 1} type`}
+                                value={['paragraph', 'heading', 'quote'].includes(block.type) ? block.type : 'paragraph'}
+                                onChange={(e) => {
+                                  const current = areasRef.current;
+                                  const list = (current[areaId] ?? []).map((item, i) =>
+                                    i === index
+                                      ? {
+                                          ...item,
+                                          blocks: (item.blocks ?? []).map((entry, j) =>
+                                            j === blockIndex
+                                              ? textWidgetBlock(e.target.value, widgetBlockText(entry))
+                                              : entry,
+                                          ),
+                                        }
+                                      : item,
+                                  );
+                                  applyAreas({ ...current, [areaId]: list });
+                                  setSaved(false);
+                                }}
+                              >
+                                <option value="paragraph">Paragraph</option>
+                                <option value="heading">Heading</option>
+                                <option value="quote">Quote</option>
+                              </Select>
+                              <Textarea
+                                aria-label={`Block ${blockIndex + 1} text`}
+                                rows={2}
+                                value={widgetBlockText(block)}
+                                onChange={(e) => {
+                                  const current = areasRef.current;
+                                  const list = (current[areaId] ?? []).map((item, i) =>
+                                    i === index
+                                      ? {
+                                          ...item,
+                                          blocks: (item.blocks ?? []).map((entry, j) =>
+                                            j === blockIndex
+                                              ? textWidgetBlock(entry.type, e.target.value)
+                                              : entry,
+                                          ),
+                                        }
+                                      : item,
+                                  );
+                                  applyAreas({ ...current, [areaId]: list });
+                                  setSaved(false);
+                                }}
+                              />
+                              <button
+                                type="button"
+                                aria-label={`Remove block ${blockIndex + 1}`}
+                                className="text-[#b32d2e]"
+                                onClick={() => {
+                                  const current = areasRef.current;
+                                  const list = (current[areaId] ?? []).map((item, i) =>
+                                    i === index
+                                      ? { ...item, blocks: (item.blocks ?? []).filter((_, j) => j !== blockIndex) }
+                                      : item,
+                                  );
+                                  applyAreas({ ...current, [areaId]: list });
+                                  setSaved(false);
+                                }}
+                              >
+                                Remove
+                              </button>
+                            </div>
+                          ))}
+                          <Button
+                            type="button"
+                            variant="secondary"
+                            onClick={() => {
+                              const current = areasRef.current;
+                              const list = (current[areaId] ?? []).map((item, i) =>
+                                i === index
+                                  ? { ...item, blocks: [...(item.blocks ?? []), textWidgetBlock('paragraph', '')] }
+                                  : item,
+                              );
+                              applyAreas({ ...current, [areaId]: list });
+                              setSaved(false);
+                            }}
+                          >
+                            Add block
+                          </Button>
+                          <p className="op-description">
+                            Blocks render in this area on the public site. Save Widgets to publish.
+                          </p>
+                        </div>
+                      ) : null}
                       {widget.type === 'text' ? (
                         <>
                           <Label>Content</Label>

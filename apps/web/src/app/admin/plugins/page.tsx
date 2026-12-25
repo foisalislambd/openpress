@@ -3,6 +3,11 @@
 import { useCallback, useEffect, useRef, useState } from 'react';
 import { api } from '@/lib/client-api';
 import { Notice, Screen } from '@/components/admin/screen';
+import {
+  describeBulkResults,
+  normalizeBulkResults,
+  type BulkItemResult,
+} from '@/components/admin/bulk-results';
 
 interface PluginItem {
   id: string;
@@ -18,6 +23,8 @@ interface PluginItem {
   allowedHosts?: string[];
   sandbox?: boolean;
   canRollback?: boolean;
+  /** Must-use plugin: always active, read-only in the admin. */
+  mustUse?: boolean;
   error?: string | null;
 }
 
@@ -37,6 +44,9 @@ export default function PluginsPage() {
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState('');
   const [review, setReview] = useState<StagedPlugin | null>(null);
+  const [selected, setSelected] = useState<Set<string>>(new Set());
+  const [bulkAction, setBulkAction] = useState<'activate' | 'deactivate' | 'delete'>('activate');
+  const [bulkNotice, setBulkNotice] = useState<{ kind: 'success' | 'warning' | 'error'; lines: string[] } | null>(null);
   const fileRef = useRef<HTMLInputElement>(null);
 
   const load = useCallback(() => {
@@ -91,6 +101,59 @@ export default function PluginsPage() {
     }
   }
 
+  const visible = plugins.filter(
+    (plugin) => view === 'all' || (view === 'active' ? plugin.enabled : !plugin.enabled),
+  );
+  const selectable = visible.filter((plugin) => !plugin.mustUse);
+  const allSelected =
+    selectable.length > 0 && selectable.every((plugin) => selected.has(plugin.id));
+
+  function toggleSelected(id: string, checked: boolean) {
+    setSelected((prev) => {
+      const next = new Set(prev);
+      if (checked) next.add(id);
+      else next.delete(id);
+      return next;
+    });
+  }
+
+  async function applyBulk() {
+    const ids = selectable.filter((plugin) => selected.has(plugin.id)).map((plugin) => plugin.id);
+    if (!ids.length) return;
+    if (
+      bulkAction === 'delete' &&
+      !confirm(`Delete ${ids.length} plugin${ids.length === 1 ? '' : 's'} permanently?`)
+    ) {
+      return;
+    }
+    setBusy(true);
+    setError('');
+    setBulkNotice(null);
+    try {
+      const payload = await api<unknown>('/plugins/bulk', {
+        method: 'POST',
+        body: JSON.stringify({ action: bulkAction, ids }),
+      });
+      const results: BulkItemResult[] = normalizeBulkResults(payload, ids);
+      const label =
+        bulkAction === 'activate'
+          ? 'Bulk activate'
+          : bulkAction === 'deactivate'
+            ? 'Bulk deactivate'
+            : 'Bulk delete';
+      setBulkNotice(
+        describeBulkResults(label, results, (id) => plugins.find((p) => p.id === id)?.name ?? id),
+      );
+      // Keep only the failures selected so they can be retried.
+      setSelected(new Set(results.filter((result) => !result.ok).map((result) => result.id)));
+      load();
+    } catch (err) {
+      setError(err instanceof Error ? err.message : 'Bulk action failed');
+    } finally {
+      setBusy(false);
+    }
+  }
+
   return (
     <Screen
       title="Plugins"
@@ -109,6 +172,15 @@ export default function PluginsPage() {
         A plugin zip contains plugin.json and a main file that exports activate(ctx). Uploads stop on a permission review before anything is installed. Each plugin then runs in its own process; content, storage, email, and network calls work only when the manifest declares them.
       </p>
       {error ? <Notice kind="error">{error}</Notice> : null}
+      {bulkNotice ? (
+        <Notice kind={bulkNotice.kind}>
+          {bulkNotice.lines.map((line) => (
+            <span key={line} className="block">
+              {line}
+            </span>
+          ))}
+        </Notice>
+      ) : null}
       {review ? (
         <div className="op-postbox mb-4">
           <h2 className="px-3 py-2">Review {review.manifest.name}</h2>
@@ -170,21 +242,80 @@ export default function PluginsPage() {
           );
         })}
       </ul>
+      <div className="op-tablenav flex items-center gap-2">
+        <label className="sr-only" htmlFor="plugin-bulk-action">
+          Bulk action
+        </label>
+        <select
+          id="plugin-bulk-action"
+          className="min-h-[30px] rounded-[3px] border border-[#8c8f94] bg-white px-2 text-[13px]"
+          value={bulkAction}
+          onChange={(e) => setBulkAction(e.target.value as typeof bulkAction)}
+        >
+          <option value="activate">Activate</option>
+          <option value="deactivate">Deactivate</option>
+          <option value="delete">Delete</option>
+        </select>
+        <button
+          type="button"
+          className="min-h-[30px] rounded-[3px] border border-[#3858e9] bg-[#f6f7f7] px-3 text-[13px] text-[#3858e9] disabled:cursor-not-allowed disabled:opacity-60"
+          disabled={busy || selected.size === 0}
+          onClick={applyBulk}
+        >
+          Apply
+        </button>
+        <span className="text-[13px] text-[#646970]">
+          {selected.size} selected
+        </span>
+      </div>
       <table className="op-list">
         <thead>
           <tr>
+            <th className="w-8">
+              <input
+                type="checkbox"
+                aria-label="Select all plugins"
+                checked={allSelected}
+                disabled={busy || selectable.length === 0}
+                ref={(el) => {
+                  if (el) el.indeterminate = !allSelected && selectable.some((p) => selected.has(p.id));
+                }}
+                onChange={(e) =>
+                  setSelected(e.target.checked ? new Set(selectable.map((p) => p.id)) : new Set())
+                }
+              />
+            </th>
             <th>Plugin</th>
             <th>Description</th>
           </tr>
         </thead>
         <tbody>
-          {plugins
-            .filter((plugin) => view === 'all' || (view === 'active' ? plugin.enabled : !plugin.enabled))
-            .map((p) => (
+          {visible.map((p) => (
             <tr key={p.id}>
               <td>
+                <input
+                  type="checkbox"
+                  aria-label={`Select ${p.name}`}
+                  checked={selected.has(p.id)}
+                  disabled={busy || p.mustUse}
+                  title={p.mustUse ? 'Must-use plugins cannot be selected' : undefined}
+                  onChange={(e) => toggleSelected(p.id, e.target.checked)}
+                />
+              </td>
+              <td>
                 <span className="op-row-title">{p.name}</span>
+                {p.mustUse ? (
+                  <span className="ml-2 rounded-[3px] border border-[#8c8f94] bg-[#f0f0f1] px-1.5 py-0.5 text-[11px] text-[#50575e]">
+                    Must-use
+                  </span>
+                ) : null}
                 <div className="op-row-actions">
+                  {p.mustUse ? (
+                    <span className="text-[#646970]">
+                      Must-use plugins are always active and cannot be deactivated or deleted here.
+                    </span>
+                  ) : (
+                    <>
                   <button type="button" disabled={busy} onClick={() => toggle(p.id)}>
                     {p.enabled ? 'Deactivate' : 'Activate'}
                   </button>
@@ -215,13 +346,15 @@ export default function PluginsPage() {
                   <button type="button" className="is-delete" disabled={busy} onClick={() => remove(p.id)}>
                     Delete
                   </button>
+                    </>
+                  )}
                 </div>
               </td>
               <td>
                 {p.description}
                 <div className="mt-1 text-[12px] text-[#646970]">
                   Version {p.version}
-                  {p.author ? ` | By ${p.author}` : ''} | {p.enabled ? 'Active' : 'Inactive'}
+                  {p.author ? ` | By ${p.author}` : ''} | {p.mustUse ? 'Must-use (always active)' : p.enabled ? 'Active' : 'Inactive'}
                   {p.requires?.openpress ? ` | Requires OpenPress ${p.requires.openpress}` : ''}
                   {p.dependencies?.length ? ` | Depends on ${p.dependencies.join(', ')}` : ''}
                   <br />
@@ -235,7 +368,7 @@ export default function PluginsPage() {
           ))}
           {plugins.length === 0 ? (
             <tr>
-              <td colSpan={2}>
+              <td colSpan={3}>
                 No plugins found.{' '}
                 <button type="button" onClick={() => fileRef.current?.click()}>
                   Upload a plugin zip

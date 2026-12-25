@@ -1,7 +1,7 @@
 'use client';
 
 import { getBlockType } from '@openpress/shared';
-import { outline, textOf, type CanvasBlock } from './tree';
+import { lockState, outline, textOf, type CanvasBlock } from './tree';
 import { WpIcon } from './wp-icons';
 
 export function ListView({
@@ -34,12 +34,16 @@ export function ListView({
                 <WpIcon name={getBlockType(block.type)?.icon ?? 'block-default'} />
                 <span>{preview || title}</span>
               </button>
-              <button type="button" className="op-gb-icon" aria-label={`Move ${title} up`} onClick={() => onMove(block.id, -1)}>
-                <WpIcon name="chevron-up" />
-              </button>
-              <button type="button" className="op-gb-icon" aria-label={`Move ${title} down`} onClick={() => onMove(block.id, 1)}>
-                <WpIcon name="chevron-down" />
-              </button>
+              {!lockState(blocks, block.id).move ? (
+                <>
+                  <button type="button" className="op-gb-icon" aria-label={`Move ${title} up`} onClick={() => onMove(block.id, -1)}>
+                    <WpIcon name="chevron-up" />
+                  </button>
+                  <button type="button" className="op-gb-icon" aria-label={`Move ${title} down`} onClick={() => onMove(block.id, 1)}>
+                    <WpIcon name="chevron-down" />
+                  </button>
+                </>
+              ) : null}
             </div>
           );
         })}

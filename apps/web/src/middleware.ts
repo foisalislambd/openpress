@@ -7,10 +7,11 @@ import type { NextRequest } from 'next/server';
 // excluded in the matcher below so they pay no lookup at all.
 const LOOKUP_TIMEOUT_MS = 400;
 
-async function lookup<T>(url: string): Promise<T | null> {
+async function lookup<T>(url: string, cookie?: string | null): Promise<T | null> {
   try {
     const response = await fetch(url, {
       cache: 'no-store',
+      headers: cookie ? { cookie } : undefined,
       signal: AbortSignal.timeout(LOOKUP_TIMEOUT_MS),
     });
     if (!response.ok) return null;
@@ -30,8 +31,18 @@ export async function middleware(request: NextRequest) {
   const api = process.env.NEXT_PUBLIC_API_URL || 'http://localhost:4000';
   const encodedPath = encodeURIComponent(pathname);
 
-  // Redirects and permalink resolution are independent; run them together.
-  const [redirectData, resolved] = await Promise.all([
+  // Maintenance, redirects and permalink resolution are independent; run
+  // them together so a public page pays one lookup round-trip, not three.
+  // Maintenance / coming-soon mode: visitors get a real 503 with
+  // Retry-After; admins bypass (the API verifies the session cookie we
+  // forward). Fail-open on lookup errors, like the other lookups.
+  const [maintenance, redirectData, resolved] = await Promise.all([
+    lookup<{
+      enabled?: boolean;
+      bypass?: boolean;
+      message?: string;
+      retryAfterSeconds?: number;
+    }>(`${api}/api/ops/maintenance`, request.headers.get('cookie')),
     lookup<{ to?: string | null; statusCode?: number }>(
       `${api}/api/redirects/lookup?path=${encodedPath}`,
     ),
@@ -39,6 +50,39 @@ export async function middleware(request: NextRequest) {
       `${api}/api/permalinks/resolve?path=${encodedPath}`,
     ),
   ]);
+  if (maintenance?.enabled && !maintenance.bypass) {
+    const message = escapeHtml(maintenance.message || 'We are doing a little maintenance. Please check back soon.');
+    return new NextResponse(
+      `<!doctype html><html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1"><title>Maintenance</title></head>` +
+        `<body style="font-family:system-ui,sans-serif;display:grid;place-items:center;min-height:100vh;margin:0;padding:1rem;text-align:center">` +
+        `<main><h1>Briefly unavailable</h1><p>${message}</p></main></body></html>`,
+      {
+        status: 503,
+        headers: {
+          'content-type': 'text/html; charset=utf-8',
+          'retry-after': String(maintenance.retryAfterSeconds || 3600),
+          'cache-control': 'no-store',
+        },
+      },
+    );
+  }
+
+  // Inactive-theme live preview (?theme=<id>): only for signed-in users
+  // who may edit themes. The API verifies the forwarded session cookie;
+  // on success the choice travels as a request header the site layout
+  // reads. Anonymous visitors silently get the active theme.
+  const previewTheme = request.nextUrl.searchParams.get('theme');
+  if (previewTheme && /^[a-z0-9][a-z0-9-_]{0,40}$/.test(previewTheme)) {
+    const check = await lookup<{ ok?: boolean; theme?: string }>(
+      `${api}/api/themes/site-editor/preview-check?theme=${encodeURIComponent(previewTheme)}`,
+      request.headers.get('cookie'),
+    );
+    if (check?.ok && check.theme === previewTheme) {
+      const headers = new Headers(request.headers);
+      headers.set('x-op-preview-theme', previewTheme);
+      return NextResponse.next({ request: { headers } });
+    }
+  }
 
   const redirect = safeInternalPath(redirectData?.to, request);
   if (redirect) return NextResponse.redirect(redirect, redirectData?.statusCode || 301);
@@ -72,6 +116,14 @@ export async function middleware(request: NextRequest) {
   return NextResponse.next();
 }
 
+function escapeHtml(value: string) {
+  return value
+    .replaceAll('&', '&amp;')
+    .replaceAll('<', '&lt;')
+    .replaceAll('>', '&gt;')
+    .replaceAll('"', '&quot;');
+}
+
 function safeInternalPath(value: string | null | undefined, request: NextRequest) {
   if (!value || !value.startsWith('/') || value.startsWith('//') || value.includes('\\')) return null;
   // Reject dot segments in any encoding (`..`, `%2e%2e`, `.%2e`, ...).
@@ -93,6 +145,6 @@ export const config = {
   matcher: [
     // Skip Next internals, API-rewritten paths (uploads/feed/sitemap/robots),
     // and anything that looks like a static file (has an extension).
-    '/((?!_next/|api/|admin/|uploads/|feed$|sitemap\.xml$|robots\.txt$|favicon\.ico$|.*\.[a-zA-Z0-9]{1,10}$).*)',
+    '/((?!_next/|api/|admin/|uploads/|feed$|feed/|sitemaps/|oembed$|sitemap\.xml$|robots\.txt$|favicon\.ico$|.*\.[a-zA-Z0-9]{1,10}$).*)',
   ],
 };

@@ -1,9 +1,9 @@
 import { Module } from '@nestjs/common';
-import { MediaController, UploadFilesGuard } from './media.controller';
+import { MediaController, PublicAttachmentController, UploadFilesGuard } from './media.controller';
 import { MediaService } from './media.service';
 
 @Module({
-  controllers: [MediaController],
+  controllers: [MediaController, PublicAttachmentController],
   providers: [MediaService, UploadFilesGuard],
   exports: [MediaService],
 })

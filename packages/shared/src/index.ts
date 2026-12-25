@@ -10,9 +10,18 @@ export interface User {
   id: string;
   email: string;
   name: string;
+  displayName?: string | null;
+  nickname?: string | null;
+  firstName?: string | null;
+  lastName?: string | null;
+  website?: string | null;
+  slug?: string | null;
   role: Role | (string & {});
   avatarUrl?: string | null;
+  avatarRating?: string;
   bio?: string | null;
+  emailVerifiedAt?: string | null;
+  pendingEmail?: string | null;
   createdAt: string;
   capabilities?: string[];
   networkAdmin?: boolean;
@@ -59,6 +68,9 @@ export interface Content {
   postType?: string;
   locale?: string;
   translationGroup?: string | null;
+  parentId?: string | null;
+  menuOrder?: number;
+  pageTemplate?: string | null;
   permalink?: string;
   templates?: string[];
   translations?: { id: string; locale: string; slug: string; permalink: string }[];
@@ -77,7 +89,7 @@ export interface Content {
   scheduledAt?: string | null;
   meta?: ContentMeta[];
   authorId: string;
-  author?: Pick<User, 'id' | 'name' | 'avatarUrl'>;
+  author?: Pick<User, 'id' | 'name' | 'avatarUrl' | 'slug'>;
   categories?: Category[];
   tags?: Tag[];
   createdAt: string;
@@ -119,8 +131,44 @@ export interface Media {
   srcset?: string;
   webpSrcset?: string;
   avifSrcset?: string;
+  /** Public attachment slug (/attachment/<slug>); id also resolves. */
+  slug?: string | null;
+  /** Set when the item is in the trash (soft-deleted). */
+  deletedAt?: string | null;
+  /** True when a pre-edit original backup exists (restore-original). */
+  hasOriginal?: boolean;
+  /** Admin-only image metadata; never present on public payloads. */
+  metadata?: MediaMetadata;
+  /** Admin-only EXIF (GPS coordinates are never stored or served). */
+  exif?: MediaExif | null;
   createdAt: string;
   uploader?: Pick<User, 'id' | 'name'>;
+}
+
+export interface MediaExif {
+  make?: string;
+  model?: string;
+  software?: string;
+  description?: string;
+  artist?: string;
+  dateTime?: string;
+  dateTimeOriginal?: string;
+  exposureTime?: string;
+  fNumber?: number;
+  iso?: number;
+  focalLengthMm?: number;
+  orientation?: number;
+  gpsPresent?: boolean;
+}
+
+export interface MediaMetadata {
+  format?: string;
+  space?: string;
+  channels?: number;
+  density?: number;
+  hasAlpha?: boolean;
+  isProgressive?: boolean;
+  exif?: MediaExif;
 }
 
 export interface Comment {
@@ -129,7 +177,9 @@ export interface Comment {
   body: string;
   status: CommentStatus;
   guestName?: string | null;
-  author?: Pick<User, 'id' | 'name' | 'avatarUrl'> | null;
+  author?: Pick<User, 'id' | 'name' | 'avatarUrl' | 'slug'> | null;
+  /** Own avatar: uploaded image URL or initials fallback (no Gravatar). */
+  avatar?: { url: string | null; initials: string; style: string } | null;
   content?: Pick<Content, 'id' | 'title' | 'slug'>;
   parentId?: string | null;
   replies?: Comment[];
@@ -189,27 +239,91 @@ export interface ThemeDefinition {
 
 export {
   BLOCK_CATEGORIES,
+  DYNAMIC_BLOCK_NAMES,
+  PATTERN_CATEGORIES,
+  TEMPLATE_LOCK_VALUES,
+  getAllBlockVariations,
   getBlockType,
   getBlockTypes,
+  getBlockVariations,
+  getDefaultBlockVariation,
+  isBlockLocked,
+  parseBlockLock,
   registerBlockType,
+  registerBlockVariation,
   registerDynamicBlock,
 } from './block-registry';
-export type { BlockAttribute, BlockCategory, BlockDefinition, BlockEdit } from './block-registry';
+export type {
+  BlockAttribute,
+  BlockCategory,
+  BlockDefinition,
+  BlockEdit,
+  BlockLock,
+  BlockLockAction,
+  BlockTemplate,
+  BlockVariation,
+  DynamicBlockName,
+  PatternCategory,
+  TemplateLock,
+} from './block-registry';
 export {
+  BLOCK_SHADOW_PRESETS,
   BLOCK_STYLE_KEYS,
+  DUOTONE_PRESETS,
   blockStyleCss,
   blockStyleObject,
+  duotoneFilterDefs,
+  duotoneFilterId,
+  parseDuotone,
+  resolveShadow,
+  sanitizeAspectRatio,
   sanitizeBlockStyles,
+  sanitizeBorderSide,
+  sanitizeBorderStyle,
+  sanitizeBorderWidth,
   sanitizeColor,
+  sanitizeDuotone,
   sanitizeFontSize,
+  sanitizeFontStyle,
+  sanitizeFontWeight,
+  sanitizeLetterSpacing,
+  sanitizeLineHeight,
+  sanitizeMinHeight,
+  sanitizeObjectFit,
+  sanitizeRadius,
+  sanitizeShadow,
   sanitizeSpacing,
+  sanitizeTextTransform,
   sanitizeThemeColor,
   sanitizeThemeFont,
   themeFontStack,
 } from './block-styles';
-export type { BlockStyleKey, BlockStyleProps } from './block-styles';
+export type { BlockStyleKey, BlockStyleProps, DuotoneColors } from './block-styles';
+export {
+  DESIGN_ELEMENTS,
+  blockDesignClass,
+  designCss,
+  designFromTokens,
+  mergeThemeDesign,
+  resolveDesign,
+  sanitizeFontStack,
+  sanitizeGlobalStyles,
+  sanitizeStyleVariations,
+  sanitizeThemeDesign,
+} from './design';
+export type {
+  DesignElementName,
+  DesignFontFamily,
+  DesignPreset,
+  DesignStyleProps,
+  GlobalStyles,
+  StyleVariation,
+  ThemeDesign,
+} from './design';
 export { decodeEntities, embedIframeSrc, safeMediaUrl, safeUrl, sanitizeHtml } from './safe-html';
 export { formatSiteDate, weekStartsOnName } from './site-date';
+export { ADMIN_CATALOGS, ADMIN_LOCALES, adminCatalog, isRtlLocale, normalizeLocale, translateAdmin } from './i18n-catalog';
+export type { AdminLocale } from './i18n-catalog';
 export type { SiteDateOptions } from './site-date';
 
 export interface SiteSettings {
@@ -220,5 +334,7 @@ export interface SiteSettings {
   homepageId: string | null;
   postsPerPage: number;
   allowRegistration: boolean;
+  /** Owner global-styles overrides + chosen style variation (design system). */
+  globalStyles?: import('./design').GlobalStyles;
   [key: string]: unknown;
 }

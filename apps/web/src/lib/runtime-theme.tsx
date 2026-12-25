@@ -80,6 +80,15 @@ function formatDate(date?: string | null, settings?: SiteSettings) {
   });
 }
 
+function formatClassOf(content: unknown): string {
+  const row = (content ?? {}) as { formatClass?: unknown; format?: unknown };
+  if (typeof row.formatClass === 'string' && /^format-[a-z]+$/.test(row.formatClass)) {
+    return row.formatClass;
+  }
+  const format = typeof row.format === 'string' ? row.format : 'standard';
+  return /^[a-z]+$/.test(format) ? `format-${format}` : 'format-standard';
+}
+
 export function buildRuntimeTheme(
   manifest: RuntimeThemeManifest,
 ): ThemeDefinition {
@@ -88,6 +97,7 @@ export function buildRuntimeTheme(
   function PostCard({ post, settings }: { post: Content; settings?: SiteSettings }) {
     return (
       <article
+        className={formatClassOf(post)}
         style={{
           background: t.surface,
           borderRadius: t.radius,
@@ -275,7 +285,7 @@ export function buildRuntimeTheme(
 
   function Post({ content, comments, settings }: ThemeSingleProps) {
     return (
-      <article>
+      <article className={formatClassOf(content)}>
         <header style={{ marginBottom: '2rem' }}>
           <h1 style={{ fontSize: '2.25rem', fontWeight: 800, margin: 0 }}>
             {content.title}
@@ -302,10 +312,48 @@ export function buildRuntimeTheme(
                   marginBottom: '1rem',
                 }}
               >
-                <div style={{ fontWeight: 600, fontSize: '0.9rem' }}>
+                <div style={{ fontWeight: 600, fontSize: '0.9rem', display: 'flex', alignItems: 'center', gap: '0.5rem' }}>
+                  {c.avatar ? (
+                    c.avatar.url ? (
+                      // eslint-disable-next-line @next/next/no-img-element
+                      <img
+                        src={c.avatar.url}
+                        alt=""
+                        style={{ width: 32, height: 32, borderRadius: '50%', objectFit: 'cover' }}
+                      />
+                    ) : (
+                      <span
+                        aria-hidden
+                        style={{
+                          width: 32,
+                          height: 32,
+                          borderRadius: '50%',
+                          background: t.background,
+                          display: 'inline-flex',
+                          alignItems: 'center',
+                          justifyContent: 'center',
+                          fontSize: '0.75rem',
+                        }}
+                      >
+                        {c.avatar.style === 'blank' ? '' : c.avatar.initials}
+                      </span>
+                    )
+                  ) : null}
                   {c.author?.name ?? c.guestName ?? 'Anonymous'}
                 </div>
                 <p style={{ margin: '0.25rem 0 0', fontSize: '0.95rem' }}>{c.body}</p>
+                {c.replies?.length ? (
+                  <div style={{ marginTop: '0.75rem', marginLeft: '1rem' }}>
+                    {c.replies.map((reply) => (
+                      <div key={reply.id} style={{ marginBottom: '0.5rem' }}>
+                        <div style={{ fontWeight: 600, fontSize: '0.85rem' }}>
+                          {reply.author?.name ?? reply.guestName ?? 'Anonymous'}
+                        </div>
+                        <p style={{ margin: '0.15rem 0 0', fontSize: '0.9rem' }}>{reply.body}</p>
+                      </div>
+                    ))}
+                  </div>
+                ) : null}
               </div>
             ))
           )}
@@ -316,7 +364,7 @@ export function buildRuntimeTheme(
 
   function Page({ content }: ThemeSingleProps) {
     return (
-      <article>
+      <article className={formatClassOf(content)}>
         <h1 style={{ fontSize: '2.25rem', fontWeight: 800, marginBottom: '2rem' }}>
           {content.title}
         </h1>

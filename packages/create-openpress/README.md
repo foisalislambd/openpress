@@ -127,7 +127,7 @@ node packages/create-openpress/bin/create-openpress.mjs theme harbor ./harbor
 node packages/create-openpress/bin/create-openpress.mjs theme harbor-child ./harbor-child --parent harbor
 node packages/create-openpress/bin/create-openpress.mjs validate ./harbor
 node packages/create-openpress/bin/create-openpress.mjs pack ./hello-note --out ./hello-note.zip
-node packages/create-openpress/bin/create-openpress.mjs compose 1.1.0 > /tmp/docker-compose.ghcr.yml
+node packages/create-openpress/bin/create-openpress.mjs compose 1.2.0 > /tmp/docker-compose.ghcr.yml
 ```
 
 `plugin` writes `plugin.json` and `index.js`. `--force` may replace those files. It does not apply to a project directory.
@@ -137,6 +137,58 @@ node packages/create-openpress/bin/create-openpress.mjs compose 1.1.0 > /tmp/doc
 `validate` checks `plugin.json` or `theme.json` and the required files. `pack` runs the same checks, then writes a zip an administrator can upload from Plugins or Themes.
 
 `compose` prints a Compose file that pins `ghcr.io/foisalislambd/openpress-api` and `ghcr.io/foisalislambd/openpress-web` to the version you pass. The version must be strict semver. The command does not contact a registry, start containers, or pull images. Those images exist only after the Release workflow publishes them.
+
+## Site operations (`openpress`)
+
+The same package ships a second bin, `openpress`, for operating a **running** site over its HTTP API (WP-CLI style). `create-openpress site ...` runs the identical commands. It never touches the database or the site's files directly.
+
+```bash
+export OPENPRESS_URL=http://localhost:4000   # default; /api is appended
+export OPENPRESS_API_KEY=opk_...             # see auth notes below
+node packages/create-openpress/bin/openpress.mjs --help
+node packages/create-openpress/bin/openpress.mjs plugin list
+node packages/create-openpress/bin/create-openpress.mjs site health --json
+```
+
+### Auth
+
+Credentials come from the environment only — never argv — and are never printed.
+
+| Variable | Meaning |
+|---|---|
+| `OPENPRESS_URL` | API base, default `http://localhost:4000` (`--url` overrides) |
+| `OPENPRESS_API_KEY` | Bearer API key (`opk_...`). Admin surfaces (plugins, users, settings, cron, ops) require a key with `*` scope owned by a user with the needed capability; content-scoped keys only reach content routes. |
+| `OPENPRESS_USER` + `OPENPRESS_APP_PASSWORD` | Application password (HTTP Basic). The API ignores app passwords on `/api/users`, `/api/settings`, `/api/roles`, `/api/network`, `/api/sites`, `/api/extensions`, `/api/tools` and `/api/platform`, so `user`, `option` and `theme activate` need an API key. Plugin, cron, content, maintenance and backup commands accept either. |
+| `OPENPRESS_NEW_PASSWORD` | Password for `user create` / `user reset-password`. Omit it on create and the user is invited by email to set their own. |
+| `OPENPRESS_CURRENT_PASSWORD` or `OPENPRESS_TOTP_CODE` | Step-up confirmation the API requires for `backup create`. |
+
+### Commands
+
+| Command | API route(s) | Notes |
+|---|---|---|
+| `plugin list` | `GET /plugins` | |
+| `plugin activate\|deactivate <id>` | `GET /plugins`, `PATCH /plugins/:id/toggle` | The API exposes a toggle only, so the CLI reads state first and is idempotent. |
+| `plugin install-zip <file.zip>` | `POST /plugins/stage`, `POST /plugins/stage/:token/commit` | Prints staged id/version/signature/permissions, then commits. Does not activate. |
+| `plugin delete <id> --yes` | `DELETE /plugins/:id` | Refuses without `--yes`. |
+| `theme list` | `GET /themes/installed`, `GET /settings` | Marks the active theme; includes the built-in `default`. No auth needed. |
+| `theme activate <id>` | `PUT /settings/option` (`activeTheme`) | There is no theme-activate route; this is the same write the admin Themes screen makes. |
+| `user list [--role R] [--search t] [--page n] [--per-page n]` | `GET /users` | |
+| `user create <email> --name "Name" [--role ROLE]` | `POST /users` | Invite by email unless `OPENPRESS_NEW_PASSWORD` is set. |
+| `user reset-password <id\|email>` | `GET /users?search=`, `PATCH /users/:id` | Needs `OPENPRESS_NEW_PASSWORD`. |
+| `option get <key>` | `GET /settings` (+ `GET /settings/registry`) | Private keys (e.g. `adminEmail`) are not exposed by the API and cannot be read; the CLI says so instead of guessing. |
+| `option set <key> <value> [--type string\|number\|boolean\|json]` | `PUT /settings/option` | Without `--type`, `true`/`false`/`null`, numbers and JSON objects/arrays are typed; anything else stays a string. Only registered options can be set. |
+| `cron list` | `GET /cron` | |
+| `cron run` | `POST /cron/run` | Runs **due** events only; there is no run-one-hook route. |
+| `content list [--type POST\|PAGE] [--status S] [--search t] [--page n] [--per-page n]` | `GET /content` | |
+| `content export <file.json> [--type …] [--status …] [--search …] [--force]` | `GET /content` (all pages) | Refuses to overwrite without `--force`. |
+| `search-replace <from> <to> [--type …] [--status …] [--apply]` | `GET /content`, `PATCH /content/:id` | **Dry run by default**; `--apply` writes. Literal text (not regex) in `title`, `excerpt`, `coverImage`, `blocks` and `seo`. Slugs are never changed. Items whose body the API redacts (password-protected) are skipped and counted. There is no server-side search-replace endpoint, so this is client-side and each update goes through the normal content update path (hooks/revisions included). |
+| `maintenance status\|on\|off` | `GET`/`POST /ops/maintenance` | `on` takes `--message` and `--retry-after <seconds>`. |
+| `backup create` | `POST /ops/backup` | Stored backup; needs step-up (above). |
+| `backup list` | `GET /ops/backup` | |
+| `health` | `GET /health` (+ `GET /ops/health/checks` when authed) | |
+| `cache flush` / `transient flush` | `POST /ops/cache/flush` | Deletes this site's transients (manage_options). |
+
+Every command accepts `--json` for machine-readable output and `--url <base>`. Failures print a clear error to stderr and exit non-zero (2 for usage errors).
 
 ## Troubleshooting
 

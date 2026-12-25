@@ -107,7 +107,7 @@ export class WpService {
   }
 
   private async toPost(item: Record<string, unknown>, embed: boolean) {
-    const author = item.author as { id?: string; name?: string } | undefined;
+    const author = item.author as { id?: string; name?: string; slug?: string | null } | undefined;
     const categories = (item.categories as { id: string; name: string; slug: string }[] | undefined) ?? [];
     const tags = (item.tags as { id: string; name: string; slug: string }[] | undefined) ?? [];
     const rendered = blocksToHtml(item.blocks);
@@ -131,7 +131,7 @@ export class WpService {
     return {
       ...post,
       _embedded: {
-        author: author ? [{ id: author.id, name: author.name }] : [],
+        author: author ? [{ id: author.id, name: author.name, slug: author.slug ?? null }] : [],
         'wp:term': [categories, tags],
         ...(featured
           ? {
@@ -194,7 +194,7 @@ export class WpService {
     // Only authors with published public content on this site (WP behaviour);
     // never enumerate subscribers/admins.
     return this.db.query(
-      `SELECT DISTINCT u.id, u.name, u."avatarUrl" AS avatar_urls
+      `SELECT DISTINCT u.id, u.name, u.slug, u."avatarUrl" AS avatar_urls
        FROM users u
        JOIN contents c ON c."authorId" = u.id
        WHERE c."siteId" = $1 AND c.status = 'PUBLISHED' AND c.visibility = 'PUBLIC'

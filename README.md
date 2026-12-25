@@ -38,25 +38,25 @@ Still images of the same screens are in [docs/screenshots](docs/screenshots), in
 | Moving a site | Native | Private and scheduled posts become drafts | WXR import keeps private, password, and scheduled posts |
 | Packages | The plugin directory | A signed registry | Signed zips, a permission review, and rollback. The public directory is later |
 
-OpenPress fits a team that already works in React and Node and wants WordPress habits. It is the wrong fit when you need the WordPress plugin directory or Gutenberg block plugins today. A multisite foundation ships (sites, per-site roles, network admin), but it is not yet a mature WordPress-style network. See the [roadmap](docs/wordpress-parity-roadmap.md).
+OpenPress fits a team that already works in React and Node and wants WordPress habits. WordPress core capabilities are ported in OpenPress's own architecture — site editor, global styles, dynamic blocks, backup/restore, a plugin/theme directory, CLI site operations and multisite with per-site plugin activation included. WordPress plugins and themes themselves do not run here; packages are written against the OpenPress SDKs. See the [parity matrix](docs/wordpress-parity.md) for what ships and what is deliberately not supported.
 
 ## Features
 
-**Content.** Posts and pages, custom post types and taxonomies, field groups, reusable patterns, a block editor, revisions with a side-by-side diff, autosave that does not create a revision, drafts, pending review, scheduling, trash, public / private / password visibility, sticky posts, excerpts, categories, tags, custom fields, and per-post translations.
+**Content.** Posts and pages, custom post types and taxonomies, field groups, post formats, reusable and synced patterns, a block editor with dynamic blocks (query loop, navigation, latest posts, archives), block locking, a command palette, revisions with a side-by-side diff, autosave, drafts, pending review, scheduling, trash, public / private / password visibility, sticky posts, excerpts, categories, tags, custom fields, body-text search, and per-post translations.
 
-**Media.** Uploads with an allow-list, alt text, captions, dimensions, focal point, rotate / flip / resize, thumbnail / medium / large sizes, WebP and AVIF derivatives, and srcset in the default theme. Local disk is the default. Set `STORAGE_DRIVER=s3` for S3-compatible storage.
+**Media.** Uploads with an allow-list and per-site limits, alt text, captions, dimensions, focal point, crop / rotate / flip / resize with restore-original, media trash, attachment pages, EXIF in the admin, thumbnail / medium / large sizes, WebP and AVIF derivatives, and srcset in the default theme. Local disk is the default. Set `STORAGE_DRIVER=s3` for S3-compatible storage.
 
-**People.** Admin, Editor, Author, Contributor, and Subscriber. JWT access and refresh tokens, application passwords, authenticator-app 2FA, passkeys, a session list, and Google or GitHub sign-in when those client ids are set.
+**People.** Admin, Editor, Author, Contributor, and Subscriber with a WordPress-mapped capability catalog and custom roles. Registration with optional email verification, admin invites, avatar upload, JWT access and refresh tokens, application passwords, authenticator-app 2FA with an enforced-2FA policy, passkeys, a session list, and Google or GitHub sign-in when those client ids are set.
 
-**Appearance.** A built-in React theme with a template hierarchy (`single-post`, `archive-category`, and the rest), uploaded token themes and React themes, theme mods and additional CSS, primary and footer menus, sidebar and footer widgets, and pretty permalinks from the permalink structure setting.
+**Appearance.** A site editor (template and template-part editing), global styles with style variations and a font library, a customizer with live preview and scheduled changesets, a built-in React theme with a template hierarchy, uploaded token/template/React themes with child themes, menus, widgets, and pretty permalinks with category/tag bases.
 
-**SEO and headless.** Open Graph, Twitter cards, JSON-LD, canonical and hreflang tags, and robots controls. `/wp-json/wp/v2` covers posts, pages, media, categories, and tags, including `_embed`. GraphQL is at `POST /api/graphql`.
+**SEO and headless.** Open Graph, Twitter cards, JSON-LD, canonical and hreflang tags, sitemap index, RSS and Atom feeds (including per-archive and comment feeds), oEmbed provider and consumer, and robots controls. `/wp-json/wp/v2` covers posts, pages, media, categories, and tags, including `_embed`. GraphQL (queries and mutations) is at `POST /api/graphql`.
 
-**Plugins.** Each plugin runs in its own process. Actions and filters stay WordPress-shaped. Content, storage, email, and HTTP are separate permissions. HTTP is limited to an allow list. Admins review that list before install. Packages can be signed, and a bad release can be rolled back.
+**Plugins and themes.** Each plugin runs in its own process with manifest permissions enforced on every host call. Actions and filters stay WordPress-shaped. Packages install through a stage → review → commit flow, can be signed, browsed from a registry directory in the admin, updated with auto-update settings, and rolled back. Multisite activates plugins per site.
 
-**Import.** RSS, a sitemap, public search, an EmDash JSON import, and a WordPress WXR import that keeps private and scheduled posts, comment threads, downloads public attachments, and shows progress.
+**Import and export.** A WordPress WXR import that keeps private and scheduled posts, comment threads, downloads public attachments, and shows progress; an EmDash JSON import; and a full-site export in OpenPress's own format.
 
-**Operations.** `GET /api/health`, a login audit log, scoped `opk_` API keys, signed webhooks, and a Redis worker for imports and image derivatives when `REDIS_URL` is set. Without Redis those jobs run in the API process. Production Compose is in `docker-compose.prod.yml`. With `DEMO_MODE=true`, an admin can `POST /api/demo/reset`.
+**Operations.** Backup and restore (scheduled, with retention), maintenance and recovery modes, real update checks, Site Health, an install wizard, CLI site operations, `GET /api/health`, a login audit log, scoped `opk_` API keys, signed webhooks, and a Redis worker for imports and image derivatives when `REDIS_URL` is set. Production Compose is in `docker-compose.prod.yml`.
 
 ## Install
 
@@ -186,7 +186,8 @@ WordPress export files go to **Tools → Import**. Private, password, and schedu
 | [Themes](docs/themes.md) | `runtime-v1` and `react-v1` |
 | [Plugins](docs/plugins.md) | Manifest, permissions, actions, filters |
 | [API](docs/api.md) | REST endpoints |
-| [WordPress parity roadmap](docs/wordpress-parity-roadmap.md) | What is done, and what is next |
+| [WordPress parity](docs/wordpress-parity.md) | Feature matrix and deliberate non-goals |
+| [WordPress parity roadmap](docs/wordpress-parity-roadmap.md) | Historical gap analysis |
 | [Deployment](docs/deployment.md) | Production checklist |
 
 ## Contributing

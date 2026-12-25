@@ -8,9 +8,13 @@ import {
   Put,
   Post,
   Query,
+  Req,
+  Res,
   UseGuards,
 } from '@nestjs/common';
-import { Allow, ArrayMaxSize, IsArray, IsString, MaxLength, MinLength } from 'class-validator';
+import type { Request, Response } from 'express';
+import { sendPublicJson } from '../core/public-cache';
+import { Allow, ArrayMaxSize, IsArray, IsIn, IsOptional, IsString, Matches, MaxLength, MinLength } from 'class-validator';
 import { JwtAuthGuard } from '../auth/jwt-auth.guard';
 import { CapabilitiesGuard, RequireAnyCap, RequireCaps } from '../auth/capabilities.guard';
 import { CurrentUser } from '../auth/current-user.decorator';
@@ -27,6 +31,26 @@ class MetaDto {
 
   @Allow()
   value!: unknown;
+}
+
+class BulkUsersDto {
+  @IsArray()
+  @ArrayMaxSize(100)
+  @IsString({ each: true })
+  @MaxLength(64, { each: true })
+  ids!: string[];
+
+  @IsIn(['role', 'delete'])
+  action!: 'role' | 'delete';
+
+  @IsOptional()
+  @Matches(/^[A-Z][A-Z0-9_]{1,40}$/)
+  role?: string;
+
+  @IsOptional()
+  @IsString()
+  @MaxLength(64)
+  reassignTo?: string;
 }
 
 class AccessDto {
@@ -59,6 +83,9 @@ export class UsersController {
     @Query('capability') capability?: string,
     @Query('page') page?: string,
     @Query('perPage') perPage?: string,
+    @Query('orderby') orderby?: string,
+    @Query('orderBy') orderBy?: string,
+    @Query('order') order?: string,
   ) {
     return this.users.findAll({
       role,
@@ -66,7 +93,35 @@ export class UsersController {
       capability,
       page: page === undefined ? undefined : Number(page),
       perPage: perPage === undefined ? undefined : Number(perPage),
+      orderby,
+      orderBy,
+      order,
     });
+  }
+
+  // Own UI preferences. Authenticated (controller guard), own row only:
+  // the user id always comes from the token, never from the request.
+  // Declared before ':id' routes so 'me' is never read as a user id.
+  @Get('me/prefs')
+  getPrefs(@CurrentUser() user: JwtPayload) {
+    return this.users.getPrefs(user.sub);
+  }
+
+  @Put('me/prefs')
+  updatePrefs(@Body() body: Record<string, unknown>, @CurrentUser() user: JwtPayload) {
+    // Accept the prefs object directly or wrapped as { prefs: {...} }.
+    const patch =
+      body && typeof body === 'object' && !Array.isArray(body) &&
+      body.prefs && typeof body.prefs === 'object' && !Array.isArray(body.prefs)
+        ? body.prefs
+        : body;
+    return this.users.updatePrefs(user.sub, patch);
+  }
+
+  @Post('bulk')
+  @RequireAnyCap('edit_users', 'delete_users')
+  bulk(@Body() dto: BulkUsersDto, @CurrentUser() user: JwtPayload) {
+    return this.users.bulk(user.sub, dto);
   }
 
   @Get(':id/meta')
@@ -113,7 +168,35 @@ export class UsersController {
 
   @Delete(':id')
   @RequireCaps('delete_users')
-  remove(@Param('id') id: string, @CurrentUser() user: JwtPayload) {
-    return this.users.remove(id, user.sub);
+  remove(
+    @Param('id') id: string,
+    @CurrentUser() user: JwtPayload,
+    @Query('reassignTo') reassignTo?: string,
+  ) {
+    return this.users.remove(id, user.sub, reassignTo || undefined);
+  }
+}
+
+/** Public author archive (profile + published posts), no auth. */
+@Controller('authors')
+export class AuthorsController {
+  constructor(private users: UsersService) {}
+
+  @Get(':slug')
+  async author(
+    @Param('slug') slug: string,
+    @Query('page') page: string | undefined,
+    @Query('perPage') perPage: string | undefined,
+    @Req() req: Request,
+    @Res() res: Response,
+  ) {
+    // Public GET: shared-cacheable + ETag for anonymous requests,
+    // private/no-store when credentialed (see core/public-cache).
+    const body = await this.users.authorArchive(
+      slug,
+      page === undefined ? 1 : Number(page),
+      perPage === undefined ? 10 : Number(perPage),
+    );
+    sendPublicJson(req, res, body);
   }
 }

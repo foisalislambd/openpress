@@ -1,5 +1,11 @@
-import { Body, Controller, Delete, Get, Param, Patch, Post, Query, Req, Res, UnauthorizedException, UseGuards } from '@nestjs/common';
-import { ArrayMaxSize, IsArray, IsInt, IsObject, IsOptional, IsString, Max, MaxLength, Min, MinLength } from 'class-validator';
+import { BadRequestException, Body, Controller, Delete, Get, Param, Patch, Post, Query, Req, Res, UnauthorizedException, UploadedFile, UseGuards, UseInterceptors } from '@nestjs/common';
+import { ArrayMaxSize, IsArray, IsEmail, IsIn, IsInt, IsObject, IsOptional, IsString, Max, MaxLength, Min, MinLength } from 'class-validator';
+import { FileInterceptor } from '@nestjs/platform-express';
+import { diskStorage } from 'multer';
+import { randomBytes } from 'crypto';
+import { existsSync, mkdirSync } from 'fs';
+import { unlink } from 'fs/promises';
+import { MediaService } from '../media/media.service';
 import { Throttle } from '@nestjs/throttler';
 import { Request, Response } from 'express';
 import type { AuthenticationResponseJSON, RegistrationResponseJSON } from '@simplewebauthn/server';
@@ -33,6 +39,40 @@ class UpdateProfileDto {
 
   @IsOptional()
   @IsString()
+  @MaxLength(80)
+  displayName?: string;
+
+  @IsOptional()
+  @IsString()
+  @MaxLength(80)
+  nickname?: string;
+
+  @IsOptional()
+  @IsString()
+  @MaxLength(80)
+  firstName?: string;
+
+  @IsOptional()
+  @IsString()
+  @MaxLength(80)
+  lastName?: string;
+
+  @IsOptional()
+  @IsString()
+  @MaxLength(500)
+  website?: string;
+
+  @IsOptional()
+  @IsString()
+  @MaxLength(2048)
+  avatarUrl?: string;
+
+  @IsOptional()
+  @IsIn(['g', 'pg', 'r', 'x'])
+  avatarRating?: string;
+
+  @IsOptional()
+  @IsString()
   @MaxLength(1000)
   bio?: string;
 
@@ -52,6 +92,29 @@ class UpdateProfileDto {
   @IsString()
   @MaxLength(16)
   code?: string;
+}
+
+class EmailChangeDto {
+  @IsEmail()
+  @MaxLength(254)
+  email!: string;
+
+  @IsOptional()
+  @IsString()
+  @MaxLength(256)
+  currentPassword?: string;
+
+  @IsOptional()
+  @IsString()
+  @MaxLength(16)
+  code?: string;
+}
+
+class EmailTokenDto {
+  @IsString()
+  @MinLength(16)
+  @MaxLength(256)
+  token!: string;
 }
 
 class StepUpBodyDto {
@@ -133,6 +196,17 @@ class PasskeyLoginOptionsDto {
   email?: string;
 }
 
+const avatarUploadDir = process.env.UPLOAD_DIR ?? 'uploads';
+const avatarStorage = diskStorage({
+  destination: (_req, _file, cb) => {
+    if (!existsSync(avatarUploadDir)) mkdirSync(avatarUploadDir, { recursive: true });
+    cb(null, avatarUploadDir);
+  },
+  filename: (_req, _file, cb) => {
+    cb(null, `${randomBytes(16).toString('hex')}.bin`);
+  },
+});
+
 @Controller('auth')
 export class AuthController {
   constructor(
@@ -140,6 +214,7 @@ export class AuthController {
     private appPasswords: AppPasswordService,
     private apiKeys: ApiKeyService,
     private security: SecurityService,
+    private media: MediaService,
   ) {}
 
   // Stricter limits on credential endpoints to slow brute-force attempts
@@ -182,6 +257,24 @@ export class AuthController {
       res,
       this.auth.confirmMfa(dto.ticket, dto.code, (userId, code) => this.security.verifyUserCode(userId, code), meta(req)),
     );
+  }
+
+  @Post('email-verification/confirm')
+  @Throttle({ default: { ttl: 60_000, limit: 10 } })
+  confirmEmailVerification(@Body() dto: EmailTokenDto) {
+    return this.auth.confirmEmailVerification(dto.token);
+  }
+
+  @Post('email-verification/resend')
+  @Throttle({ default: { ttl: 60_000, limit: 5 } })
+  resendEmailVerification(@Body() dto: ForgotPasswordDto) {
+    return this.auth.resendEmailVerification(dto.email);
+  }
+
+  @Post('email-change/confirm')
+  @Throttle({ default: { ttl: 60_000, limit: 10 } })
+  confirmEmailChange(@Body() dto: EmailTokenDto) {
+    return this.auth.confirmEmailChange(dto.token);
   }
 
   @Post('password/forgot')
@@ -368,9 +461,64 @@ export class AuthController {
     }
     return this.auth.updateProfile(
       user.sub,
-      { name: dto.name, bio: dto.bio, password: dto.password },
+      {
+        name: dto.name,
+        bio: dto.bio,
+        password: dto.password,
+        displayName: dto.displayName,
+        nickname: dto.nickname,
+        firstName: dto.firstName,
+        lastName: dto.lastName,
+        website: dto.website,
+        avatarUrl: dto.avatarUrl,
+        avatarRating: dto.avatarRating,
+      },
       { currentSessionId: user.sid },
     );
+  }
+
+  /** Email change is a credential-surface change: step-up required. */
+  @Post('profile/email')
+  @UseGuards(JwtAuthGuard)
+  @Throttle({ default: { ttl: 60_000, limit: 5 } })
+  async requestEmailChange(@CurrentUser() user: JwtPayload, @Body() dto: EmailChangeDto) {
+    await this.security.assertStepUp(user.sub, dto);
+    return this.auth.requestEmailChange(user.sub, dto.email);
+  }
+
+  /**
+   * Avatar upload through the media pipeline (magic-byte sniffing, random
+   * names, derivatives). Any signed-in user may set their own avatar;
+   * the media-library capability is not required for this one image.
+   */
+  @Post('profile/avatar')
+  @UseGuards(JwtAuthGuard)
+  @Throttle({ default: { ttl: 60_000, limit: 10 } })
+  @UseInterceptors(
+    FileInterceptor('file', {
+      storage: avatarStorage,
+      limits: { fileSize: 2 * 1024 * 1024 },
+      fileFilter: (_req, file, cb) => {
+        const allowed = ['image/jpeg', 'image/png', 'image/gif', 'image/webp', 'image/avif'];
+        if (allowed.includes(file.mimetype)) cb(null, true);
+        else cb(new BadRequestException('Avatar must be a JPEG, PNG, GIF, WebP, or AVIF image'), false);
+      },
+    }),
+  )
+  async uploadAvatar(
+    @UploadedFile() file: Express.Multer.File,
+    @CurrentUser() user: JwtPayload,
+  ) {
+    if (!file) throw new BadRequestException('No file uploaded');
+    try {
+      const media = await this.media.create(file, user.sub, 'Avatar');
+      const url = (media as { url?: string }).url;
+      if (!url) throw new BadRequestException('Avatar upload failed');
+      return this.auth.updateProfile(user.sub, { avatarUrl: url });
+    } catch (error) {
+      await unlink(file.path).catch(() => undefined);
+      throw error;
+    }
   }
 
   @Get('application-passwords')

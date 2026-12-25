@@ -16,6 +16,16 @@ export function validateOptionValue(def: OptionDefinition, value: unknown): stri
     if (typeof value !== 'string') return `${def.key} must be a string`;
     if (def.key === 'siteTitle' && !value.trim()) return 'siteTitle must be a non-empty string';
     if (def.key === 'activeTheme' && !value.trim()) return 'activeTheme must be a non-empty string';
+    if ((def.key === 'siteUrl' || def.key === 'homeUrl') && value.trim()) {
+      try {
+        const url = new URL(value.trim());
+        if (url.protocol !== 'http:' && url.protocol !== 'https:') {
+          return `${def.key} must be an http(s) URL`;
+        }
+      } catch {
+        return `${def.key} must be an http(s) URL`;
+      }
+    }
     if (value.length > 20_000) return `${def.key} is too long`;
     return null;
   }
@@ -25,8 +35,17 @@ export function validateOptionValue(def: OptionDefinition, value: unknown): stri
     if (def.key === 'postsPerPage' && (!Number.isInteger(number) || number < 1 || number > 50)) {
       return 'postsPerPage must be between 1 and 50';
     }
+    if (def.key === 'feedItems' && (!Number.isInteger(number) || number < 1 || number > 100)) {
+      return 'feedItems must be between 1 and 100';
+    }
     if (def.key === 'thumbnailSize' || def.key === 'mediumSize' || def.key === 'largeSize') {
       if (!Number.isInteger(number) || number < 1 || number > 4096) return `${def.key} is out of range`;
+    }
+    if (def.key === 'thumbnailHeight' || def.key === 'mediumHeight' || def.key === 'largeHeight') {
+      if (!Number.isInteger(number) || number < 0 || number > 4096) return `${def.key} is out of range`;
+    }
+    if (def.key === 'require2faGraceDays') {
+      if (!Number.isInteger(number) || number < 0 || number > 90) return 'require2faGraceDays is out of range';
     }
     return null;
   }

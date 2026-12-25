@@ -4,7 +4,7 @@
  * SQL identifiers.
  */
 
-export type FieldType = 'string' | 'text' | 'number' | 'boolean';
+export type FieldType = 'string' | 'text' | 'number' | 'boolean' | 'date' | 'json' | 'relation';
 
 export interface FieldDef {
   type: FieldType;
@@ -12,6 +12,10 @@ export interface FieldDef {
   max?: number;
   /** Allowed string values. Compared as exact matches. */
   values?: string[];
+  /** No two records in the collection may share this field's value. */
+  unique?: boolean;
+  /** Relation fields only: the collection (same plugin) the id points at. */
+  collection?: string;
 }
 
 export interface CollectionSchema {
@@ -21,7 +25,7 @@ export interface CollectionSchema {
 
 const NAME_RE = /^[a-z][a-z0-9_-]{0,40}$/;
 const FIELD_RE = /^[a-zA-Z][a-zA-Z0-9_]{0,40}$/;
-const TYPES = new Set<FieldType>(['string', 'text', 'number', 'boolean']);
+const TYPES = new Set<FieldType>(['string', 'text', 'number', 'boolean', 'date', 'json', 'relation']);
 const OPS = new Set(['eq', 'neq', 'gt', 'gte', 'lt', 'lte', 'in', 'contains']);
 
 export function parseCollectionSchema(input: unknown): CollectionSchema {
@@ -40,16 +44,31 @@ export function parseCollectionSchema(input: unknown): CollectionSchema {
   for (const [key, raw] of entries) {
     if (!FIELD_RE.test(key)) throw new Error(`Invalid field name "${key}"`);
     if (!raw || typeof raw !== 'object' || Array.isArray(raw)) throw new Error(`Field "${key}" must be an object`);
-    const def = raw as { type?: unknown; required?: unknown; max?: unknown; values?: unknown };
-    const type = def.type === 'text' || def.type === 'number' || def.type === 'boolean' || def.type === 'string' ? def.type : null;
-    if (!type || !TYPES.has(type)) throw new Error(`Field "${key}" has an unknown type`);
+    const def = raw as {
+      type?: unknown;
+      required?: unknown;
+      max?: unknown;
+      values?: unknown;
+      unique?: unknown;
+      collection?: unknown;
+    };
+    const type = TYPES.has(def.type as FieldType) ? (def.type as FieldType) : null;
+    if (!type) throw new Error(`Field "${key}" has an unknown type`);
     const field: FieldDef = { type, required: def.required === true };
+    if (def.unique === true) field.unique = true;
+    if (type === 'relation') {
+      const target = typeof def.collection === 'string' ? def.collection.trim() : '';
+      if (!NAME_RE.test(target)) {
+        throw new Error(`Field "${key}" is a relation and needs a valid target collection`);
+      }
+      field.collection = target;
+    }
     if (def.max != null) {
       const max = Number(def.max);
       if (!Number.isInteger(max) || max < 1 || max > 20_000) throw new Error(`Field "${key}" has an invalid max`);
       field.max = max;
     }
-    if (def.values != null) {
+    if (def.values != null && type !== 'json' && type !== 'number' && type !== 'boolean') {
       if (!Array.isArray(def.values) || def.values.length > 20 || def.values.some((item) => typeof item !== 'string')) {
         throw new Error(`Field "${key}" values must be a short list of strings`);
       }
@@ -79,7 +98,49 @@ export function sanitizeRecord(schema: CollectionSchema, input: unknown, partial
   return next;
 }
 
+const DATE_ONLY_RE = /^\d{4}-\d{2}-\d{2}$/;
+const RELATION_ID_RE = /^[a-zA-Z0-9][a-zA-Z0-9_-]{0,79}$/;
+
+/** Normalize a date/datetime to a sortable ISO string, or throw. */
+export function coerceDateValue(key: string, value: unknown): string {
+  if (typeof value !== 'string') throw new Error(`Field "${key}" must be an ISO date string`);
+  const text = value.trim();
+  if (DATE_ONLY_RE.test(text)) {
+    const parsed = new Date(`${text}T00:00:00Z`);
+    if (Number.isNaN(parsed.getTime()) || parsed.toISOString().slice(0, 10) !== text) {
+      throw new Error(`Field "${key}" is not a real calendar date`);
+    }
+    return text;
+  }
+  const parsed = new Date(text);
+  if (Number.isNaN(parsed.getTime()) || !/^\d{4}-\d{2}-\d{2}[T ]/.test(text)) {
+    throw new Error(`Field "${key}" must be an ISO date string`);
+  }
+  return parsed.toISOString();
+}
+
 function coerceField(key: string, field: FieldDef, value: unknown) {
+  if (field.type === 'date') return coerceDateValue(key, value);
+  if (field.type === 'json') {
+    if (value === undefined) throw new Error(`Field "${key}" must be JSON data`);
+    let encoded: string;
+    try {
+      encoded = JSON.stringify(value);
+    } catch {
+      throw new Error(`Field "${key}" must be JSON data`);
+    }
+    if (encoded === undefined || encoded.length > 16_000) {
+      throw new Error(`Field "${key}" JSON value is too large`);
+    }
+    // Round-trip so only plain JSON data is stored, never live objects.
+    return JSON.parse(encoded) as unknown;
+  }
+  if (field.type === 'relation') {
+    if (typeof value !== 'string' || !RELATION_ID_RE.test(value)) {
+      throw new Error(`Field "${key}" must be a record id in collection "${field.collection}"`);
+    }
+    return value;
+  }
   if (field.type === 'boolean') {
     if (typeof value !== 'boolean') throw new Error(`Field "${key}" must be a boolean`);
     return value;
@@ -171,8 +232,11 @@ function coerceCompare(field: FieldDef, key: string, op: string, value: unknown)
     if (!Array.isArray(value) || value.length < 1 || value.length > 20) throw new Error(`Filter "${key}" in-list is invalid`);
     return value.map((item) => coerceField(key, { ...field, required: false }, item));
   }
+  if (field.type === 'json' && op !== 'eq' && op !== 'neq' && op !== 'in') {
+    throw new Error(`Field "${key}" only supports eq, neq, and in filters`);
+  }
   if (op === 'contains') {
-    if (field.type === 'number' || field.type === 'boolean') throw new Error(`Field "${key}" does not support contains`);
+    if (field.type === 'number' || field.type === 'boolean' || field.type === 'json') throw new Error(`Field "${key}" does not support contains`);
     if (typeof value !== 'string' || value.length > 200) throw new Error(`Filter "${key}" contains must be a short string`);
     return value;
   }
@@ -197,13 +261,27 @@ function compileNode(
     return parts.length ? `(${parts.join(' OR ')})` : '';
   }
   const field = schema.fields[node.field];
-  const expr = field.type === 'number' ? `(data->>$${next()})::numeric` : `data->>$${next()}`;
+  const expr =
+    field.type === 'number'
+      ? `(data->>$${next()})::numeric`
+      : field.type === 'json'
+        ? `data->$${next()}`
+        : `data->>$${next()}`;
   params.push(node.field);
+  const paramFor = (value: unknown) =>
+    field.type === 'number'
+      ? Number(value)
+      : field.type === 'boolean'
+        ? String(value)
+        : field.type === 'json'
+          ? JSON.stringify(value)
+          : String(value);
+  const slotFor = () => (field.type === 'json' ? `$${next()}::jsonb` : `$${next()}`);
   if (node.op === 'in') {
     const values = node.value as unknown[];
     const slots = values.map((value) => {
-      params.push(field.type === 'number' ? Number(value) : field.type === 'boolean' ? String(value) : String(value));
-      return `$${next()}`;
+      params.push(paramFor(value));
+      return slotFor();
     });
     return `${expr} IN (${slots.join(', ')})`;
   }
@@ -212,8 +290,8 @@ function compileNode(
     return `${expr} ILIKE $${next()}`;
   }
   const op = node.op === 'neq' ? '<>' : node.op === 'gt' ? '>' : node.op === 'gte' ? '>=' : node.op === 'lt' ? '<' : node.op === 'lte' ? '<=' : '=';
-  params.push(field.type === 'boolean' ? String(node.value) : field.type === 'number' ? Number(node.value) : String(node.value));
-  return `${expr} ${op} $${next()}`;
+  params.push(paramFor(node.value));
+  return `${expr} ${op} ${slotFor()}`;
 }
 
 function escapeLike(value: string) {
@@ -229,6 +307,49 @@ function compileOrder(schema: CollectionSchema, input: unknown) {
   const direction = record.direction === 'asc' ? 'ASC' : 'DESC';
   if (field === 'createdAt' || field === 'updatedAt') return `"${field}" ${direction}`;
   const type = schema.fields[field].type;
+  if (type === 'json') throw new Error('Cannot order by a json field');
   if (type === 'number') return `(data->>'${field}')::numeric ${direction}`;
   return `data->>'${field}' ${direction}`;
+}
+
+/** Fields declared unique in a schema. */
+export function uniqueFields(schema: CollectionSchema): string[] {
+  return Object.entries(schema.fields)
+    .filter(([, field]) => field.unique)
+    .map(([key]) => key);
+}
+
+/** Relation fields with their target collection. */
+export function relationFields(schema: CollectionSchema): { key: string; collection: string }[] {
+  return Object.entries(schema.fields)
+    .filter(([, field]) => field.type === 'relation' && field.collection)
+    .map(([key, field]) => ({ key, collection: field.collection as string }));
+}
+
+/** Canonical comparison key for a unique field value. */
+export function uniqueValueKey(value: unknown): string {
+  return JSON.stringify(value ?? null);
+}
+
+/**
+ * Unique-field clashes between a candidate record and existing records.
+ * `existing` rows are `{ id, data }`; the record being updated is excluded
+ * by id. Missing/null candidate values never clash.
+ */
+export function uniqueViolations(
+  schema: CollectionSchema,
+  candidate: Record<string, unknown>,
+  existing: readonly { id: string; data: Record<string, unknown> }[],
+  excludeId?: string,
+): string[] {
+  const clashes: string[] = [];
+  for (const key of uniqueFields(schema)) {
+    if (!(key in candidate) || candidate[key] == null) continue;
+    const wanted = uniqueValueKey(candidate[key]);
+    const clash = existing.some(
+      (row) => row.id !== excludeId && row.data && uniqueValueKey(row.data[key]) === wanted,
+    );
+    if (clash) clashes.push(key);
+  }
+  return clashes;
 }

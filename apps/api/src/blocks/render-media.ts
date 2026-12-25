@@ -1,3 +1,4 @@
+import { duotoneFilterDefs, sanitizeBlockStyles } from './block-styles';
 import { registerServerBlock } from './render-types';
 
 function figure(url: string, caption: string, inner: string) {
@@ -9,7 +10,18 @@ registerServerBlock('image', (block, ctx) => {
   const url = ctx.url(String(block.props?.url ?? ''));
   const caption = ctx.escape(String(block.props?.caption ?? block.props?.alt ?? ''));
   const alt = ctx.escape(String(block.props?.alt ?? block.props?.caption ?? ''));
-  return figure(url, caption, `<img src="${ctx.escape(url)}" alt="${alt}" />`);
+  const styles = sanitizeBlockStyles(block.props);
+  const imgStyle = [
+    styles.objectFit ? `object-fit:${styles.objectFit}` : '',
+    styles.aspectRatio ? `aspect-ratio:${styles.aspectRatio}` : '',
+  ]
+    .filter(Boolean)
+    .join(';');
+  // The duotone filter itself is emitted on the style wrapper by
+  // blockStyleCss; the SVG filter definition must be present in the page.
+  const defs = duotoneFilterDefs(block.props?.duotone);
+  const img = `<img src="${ctx.escape(url)}" alt="${alt}"${imgStyle ? ` style="${ctx.escape(imgStyle)}"` : ''} />`;
+  return figure(url, caption, `${defs}${img}`);
 });
 
 registerServerBlock('gallery', (block, ctx) => `<figure class="op-gallery">${ctx.children(block)}</figure>`);
@@ -32,7 +44,8 @@ registerServerBlock('cover', (block, ctx) => {
   const rawDim = Number(block.props?.dim ?? 50);
   const dim = (Number.isFinite(rawDim) ? Math.min(100, Math.max(0, rawDim)) : 50) / 100;
   const image = url ? `background-image:${cssUrl(url)};` : '';
-  return `<div class="op-cover" style="${image}position:relative"><div style="background:rgba(0,0,0,${dim})"></div><div class="op-cover-inner">${ctx.inline(block.content)}${ctx.children(block)}</div></div>`;
+  const defs = duotoneFilterDefs(block.props?.duotone);
+  return `<div class="op-cover" style="${image}position:relative">${defs}<div style="background:rgba(0,0,0,${dim})"></div><div class="op-cover-inner">${ctx.inline(block.content)}${ctx.children(block)}</div></div>`;
 });
 
 registerServerBlock('video', (block, ctx) => {

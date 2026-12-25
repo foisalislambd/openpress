@@ -101,7 +101,8 @@ test('block styles, details, customizer preview, widget order, and hooks', async
   await expect
     .poll(async () => preview.locator('html').evaluate((node) => getComputedStyle(node).getPropertyValue('--op-accent').trim()).catch(() => ''))
     .toBe('#aa3344');
-  await page.locator('label', { hasText: 'Background' }).locator('xpath=following-sibling::input[1]').fill('#ddeeff');
+  // Exact label: the customizer also has a "Background image URL" field.
+  await page.getByRole('textbox', { name: 'Background', exact: true }).fill('#ddeeff');
   await expect
     .poll(async () => preview.locator('.op-site').evaluate((node) => getComputedStyle(node).backgroundColor).catch(() => ''))
     .toBe('rgb(221, 238, 255)');

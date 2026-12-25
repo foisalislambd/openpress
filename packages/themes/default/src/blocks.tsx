@@ -1,5 +1,18 @@
 import React from 'react';
-import { blockStyleObject, embedIframeSrc, safeMediaUrl, safeUrl, sanitizeHtml } from '@openpress/shared';
+import {
+  DYNAMIC_BLOCK_NAMES,
+  blockStyleObject,
+  duotoneFilterDefs,
+  duotoneFilterId,
+  embedIframeSrc,
+  safeMediaUrl,
+  safeUrl,
+  sanitizeBlockStyles,
+  sanitizeHtml,
+} from '@openpress/shared';
+import { imageSizes, imageSources } from './image';
+
+const DYNAMIC_BLOCKS = new Set<string>(DYNAMIC_BLOCK_NAMES);
 
 // Renders BlockNote-style block JSON into semantic HTML.
 // Themes can override this to style blocks differently.
@@ -54,31 +67,57 @@ function tableRows(block: Block): string[][] {
   }
 }
 
-function safeSrcSet(value: unknown): string {
-  if (typeof value !== 'string' || !value) return '';
-  return value
-    .split(',')
-    .map((candidate) => candidate.trim())
-    .filter(Boolean)
-    .map((candidate) => {
-      const [url, descriptor] = candidate.split(/\s+/, 2);
-      const safe = safeMediaUrl(url, { allowDataImage: true });
-      if (!safe) return '';
-      return descriptor && /^[0-9]+(w|x)$/.test(descriptor) ? `${safe} ${descriptor}` : safe;
-    })
-    .filter(Boolean)
-    .join(', ');
+const sanitizeMedia = (url: string) => safeMediaUrl(url, { allowDataImage: true });
+
+interface BlockContext {
+  /** Path of the first image/cover block: it loads eager + high priority. */
+  priorityPath?: string;
+  inGallery?: boolean;
 }
 
-function BlockView({ block }: { block: Block }) {
+/** First image/cover block in render order (depth-first, children last). */
+function firstMediaPath(blocks: Block[], prefix = ''): string | undefined {
+  for (let i = 0; i < blocks.length; i += 1) {
+    const path = `${prefix}${i}`;
+    if (blocks[i].type === 'image' || blocks[i].type === 'cover') return path;
+    if (blocks[i].children?.length) {
+      const found = firstMediaPath(blocks[i].children as Block[], `${path}.`);
+      if (found) return found;
+    }
+  }
+  return undefined;
+}
+
+function BlockView({
+  block,
+  path = '',
+  context = {},
+}: {
+  block: Block;
+  path?: string;
+  context?: BlockContext;
+}) {
   const key = block.id ?? Math.random().toString(36);
   const inline = Array.isArray(block.content)
     ? renderInline(block.content, key)
     : null;
   const children = block.children?.length ? (
-    <BlockList blocks={block.children} />
+    <BlockList
+      blocks={block.children}
+      pathPrefix={`${path}.`}
+      context={{ ...context, inGallery: context.inGallery || block.type === 'gallery' }}
+    />
   ) : null;
+  const isPriorityMedia = path !== '' && path === context.priorityPath;
   const style = blockStyleObject(block.props);
+  // Duotone is applied to the image/cover background itself (below), not to
+  // the style wrapper, so captions and overlay text stay unfiltered.
+  const duotoneId = duotoneFilterId(block.props?.duotone);
+  if (duotoneId && (block.type === 'image' || block.type === 'cover')) delete style.filter;
+  const duotoneDefs =
+    duotoneId && (block.type === 'image' || block.type === 'cover') ? (
+      <span aria-hidden="true" dangerouslySetInnerHTML={{ __html: duotoneFilterDefs(block.props?.duotone) }} />
+    ) : null;
   const wrap = (node: React.ReactNode) =>
     Object.keys(style).length ? (
       <div className="op-block-style" style={style}>
@@ -87,6 +126,28 @@ function BlockView({ block }: { block: Block }) {
     ) : (
       node
     );
+
+  // Dynamic blocks are resolved from live site data by the API/theme data
+  // layer. When pre-rendered HTML is supplied in props.html it is shown
+  // (allowlist-sanitized); otherwise an empty placeholder keeps the layout
+  // slot and any inner blocks.
+  if (DYNAMIC_BLOCKS.has(block.type)) {
+    if (typeof block.props?.html === 'string' && block.props.html) {
+      return wrap(
+        <div
+          className="op-dynamic-block"
+          data-block={block.type}
+          dangerouslySetInnerHTML={{ __html: sanitizeHtml(block.props.html) }}
+        />,
+      );
+    }
+    return wrap(
+      <div className="op-dynamic-block" data-block={block.type}>
+        {inline}
+        {children}
+      </div>,
+    );
+  }
 
   switch (block.type) {
     case 'heading': {
@@ -147,25 +208,45 @@ function BlockView({ block }: { block: Block }) {
       );
     case 'image': {
       const src = safeMediaUrl(block.props?.url, { allowDataImage: true }) ?? '';
-      const srcSet = safeSrcSet(block.props?.srcset ?? block.props?.srcSet);
-      const webp = safeSrcSet(block.props?.webpSrcset);
+      const sources = imageSources(src, block.props, sanitizeMedia);
+      const sizes = imageSizes(
+        block.props?.sizes,
+        context.inGallery ? '(min-width: 900px) 360px, 50vw' : '(min-width: 900px) 720px, 100vw',
+      );
       const focalX = Number(block.props?.focalX ?? 0.5);
       const focalY = Number(block.props?.focalY ?? 0.5);
+      const mediaStyles = sanitizeBlockStyles(block.props);
       const img = (
         // eslint-disable-next-line @next/next/no-img-element
         <img
           src={src}
-          srcSet={srcSet || undefined}
-          sizes={srcSet ? '(min-width: 900px) 720px, 100vw' : undefined}
+          srcSet={sources.srcSet}
+          sizes={sources.srcSet || sources.webpSrcSet || sources.avifSrcSet ? sizes : undefined}
           alt={String(block.props?.alt ?? block.props?.caption ?? '')}
-          style={{ objectPosition: `${focalX * 100}% ${focalY * 100}%` }}
+          width={sources.width}
+          height={sources.height}
+          loading={isPriorityMedia ? 'eager' : 'lazy'}
+          fetchPriority={isPriorityMedia ? 'high' : undefined}
+          decoding="async"
+          style={{
+            objectPosition: `${focalX * 100}% ${focalY * 100}%`,
+            objectFit: mediaStyles.objectFit as React.CSSProperties['objectFit'],
+            aspectRatio: mediaStyles.aspectRatio,
+            filter: duotoneId ? `url(#${duotoneId})` : undefined,
+          }}
         />
       );
       return wrap(
         <figure>
-          {webp ? (
+          {duotoneDefs}
+          {sources.avifSrcSet || sources.webpSrcSet ? (
             <picture>
-              <source type="image/webp" srcSet={webp} sizes="(min-width: 900px) 720px, 100vw" />
+              {sources.avifSrcSet ? (
+                <source type="image/avif" srcSet={sources.avifSrcSet} sizes={sizes} />
+              ) : null}
+              {sources.webpSrcSet ? (
+                <source type="image/webp" srcSet={sources.webpSrcSet} sizes={sizes} />
+              ) : null}
               {img}
             </picture>
           ) : (
@@ -181,19 +262,61 @@ function BlockView({ block }: { block: Block }) {
       return wrap(<figure className="op-gallery">{children}</figure>);
     case 'cover': {
       const url = safeMediaUrl(block.props?.url, { allowDataImage: true }) ?? '';
+      const sources = imageSources(url, block.props, sanitizeMedia);
+      const sizes = imageSizes(block.props?.sizes, '(min-width: 900px) 720px, 100vw');
       const dim = Math.min(100, Math.max(0, Number(block.props?.dim ?? 50))) / 100;
+      const mediaStyles = sanitizeBlockStyles(block.props);
+      // A real <img> (not a CSS background) so the hero gets srcset,
+      // avif/webp variants and fetch priority like other images.
+      const coverImg = url ? (
+        // eslint-disable-next-line @next/next/no-img-element
+        <img
+          src={url}
+          srcSet={sources.srcSet}
+          sizes={sources.srcSet || sources.webpSrcSet || sources.avifSrcSet ? sizes : undefined}
+          alt=""
+          aria-hidden="true"
+          width={sources.width}
+          height={sources.height}
+          loading={isPriorityMedia ? 'eager' : 'lazy'}
+          fetchPriority={isPriorityMedia ? 'high' : undefined}
+          decoding="async"
+          style={{
+            position: 'absolute',
+            inset: 0,
+            width: '100%',
+            height: '100%',
+            objectFit: 'cover',
+            objectPosition: 'center',
+            filter: duotoneId ? `url(#${duotoneId})` : undefined,
+          }}
+        />
+      ) : null;
       return wrap(
         <div
           className="op-cover"
           style={{
             position: 'relative',
-            minHeight: 180,
-            backgroundImage: url ? `url("${url.replace(/"/g, '%22')}")` : undefined,
-            backgroundSize: 'cover',
+            minHeight: mediaStyles.minHeight ?? 180,
             color: '#fff',
+            overflow: 'hidden',
           }}
         >
-          <div style={{ background: `rgba(0,0,0,${dim})`, padding: 24 }}>
+          {duotoneDefs}
+          {coverImg && (sources.avifSrcSet || sources.webpSrcSet) ? (
+            <picture>
+              {sources.avifSrcSet ? (
+                <source type="image/avif" srcSet={sources.avifSrcSet} sizes={sizes} />
+              ) : null}
+              {sources.webpSrcSet ? (
+                <source type="image/webp" srcSet={sources.webpSrcSet} sizes={sizes} />
+              ) : null}
+              {coverImg}
+            </picture>
+          ) : (
+            coverImg
+          )}
+          <div style={{ position: 'relative', background: `rgba(0,0,0,${dim})`, padding: 24 }}>
             {inline}
             {children}
           </div>
@@ -366,21 +489,35 @@ function styleClass(props?: Block['props']) {
   return /^[a-z0-9-]{1,40}$/.test(style) ? ` is-style-${style}` : '';
 }
 
-export function BlockList({ blocks }: { blocks: Block[] }) {
+export function BlockList({
+  blocks,
+  pathPrefix = '',
+  context = {},
+}: {
+  blocks: Block[];
+  pathPrefix?: string;
+  context?: BlockContext;
+}) {
   if (!Array.isArray(blocks)) return null;
   return (
     <>
       {blocks.map((block, i) => (
-        <BlockView key={block.id ?? i} block={block} />
+        <BlockView
+          key={block.id ?? i}
+          block={block}
+          path={`${pathPrefix}${i}`}
+          context={context}
+        />
       ))}
     </>
   );
 }
 
 export function BlockRenderer({ blocks }: { blocks: unknown }) {
+  const list = Array.isArray(blocks) ? (blocks as Block[]) : [];
   return (
     <div className="op-prose">
-      <BlockList blocks={(blocks as Block[]) ?? []} />
+      <BlockList blocks={list} context={{ priorityPath: firstMediaPath(list) }} />
     </div>
   );
 }

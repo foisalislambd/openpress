@@ -9,12 +9,15 @@ import { AuthService } from './auth.service';
 import { JwtStrategy } from './jwt.strategy';
 import { SecurityService } from './security.service';
 import { JobsModule } from '../jobs/jobs.module';
+import { MediaModule } from '../media/media.module';
 
 @Module({
   imports: [
     PassportModule,
     // MailService, for password-reset and security notifications.
     JobsModule,
+    // MediaService, for avatar uploads through the media pipeline.
+    MediaModule,
     // registerAsync ensures secrets are read AFTER ConfigModule loads .env,
     // so sign and verify always use the same secret.
     JwtModule.registerAsync({

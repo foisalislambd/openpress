@@ -12,6 +12,12 @@ import {
   isCoreHookName,
 } from '../hooks/hook-catalog';
 import { currentSiteId } from '../sites/site-context';
+import {
+  initialCommentStatus,
+  matchesWordList,
+  parseWordList,
+  spamVerdict,
+} from '../comments/comment-policy';
 import { CoreRegistry } from '../core/core-registry';
 import { ExtensionRegistry } from './extension-registry';
 import { PluginManifest, PluginPermission } from './plugin-manifest';
@@ -19,7 +25,10 @@ import {
   CollectionSchema,
   compileCollectionFilter,
   parseCollectionSchema,
+  relationFields,
   sanitizeRecord,
+  uniqueFields,
+  uniqueValueKey,
 } from './collections';
 
 export const NOT_HANDLED = Symbol('not-handled');
@@ -299,16 +308,72 @@ function schemaFor(registry: ExtensionRegistry, pluginId: string, name: string) 
   return schema;
 }
 
-async function dataCall(db: Db, registry: ExtensionRegistry, pluginId: string, method: string, args: unknown[]) {
+type TxDb = Db & { tx?: <T>(fn: (db: Db) => Promise<T>) => Promise<T> };
+
+/**
+ * Unique + relation enforcement for collection writes. Runs inside a
+ * transaction with a per-value advisory lock when the Db supports it, so
+ * concurrent inserts cannot both pass the unique check.
+ */
+async function assertCollectionConstraints(
+  db: Db,
+  registry: ExtensionRegistry,
+  pluginId: string,
+  schema: CollectionSchema,
+  candidate: Record<string, unknown>,
+  excludeId?: string,
+) {
+  for (const { key, collection } of relationFields(schema)) {
+    if (!(key in candidate) || candidate[key] == null) continue;
+    if (!registry.collection(pluginId, collection)) {
+      throw new Error(
+        `Field "${key}" relates to collection "${collection}", which is not defined`,
+      );
+    }
+    const target = await db.one(
+      'SELECT id FROM plugin_records WHERE "pluginId" = $1 AND collection = $2 AND id = $3',
+      [pluginId, collection, String(candidate[key])],
+    );
+    if (!target) {
+      throw new Error(`Field "${key}" points at a missing "${collection}" record`);
+    }
+  }
+  for (const key of uniqueFields(schema)) {
+    if (!(key in candidate) || candidate[key] == null) continue;
+    await db.query('SELECT pg_advisory_xact_lock(hashtext($1))', [
+      `${pluginId}:${schema.name}:${key}:${uniqueValueKey(candidate[key])}`,
+    ]).catch(() => undefined);
+    const clash = await db.one<{ id: string }>(
+      `SELECT id FROM plugin_records
+       WHERE "pluginId" = $1 AND collection = $2 AND data->$3 = $4::jsonb AND id <> $5
+       LIMIT 1`,
+      [pluginId, schema.name, key, JSON.stringify(candidate[key]), excludeId ?? ''],
+    );
+    if (clash) throw new Error(`Field "${key}" must be unique in collection "${schema.name}"`);
+  }
+}
+
+async function dataCall(
+  db: TxDb,
+  registry: ExtensionRegistry,
+  pluginId: string,
+  method: string,
+  args: unknown[],
+) {
   const name = String(args[0] ?? '');
   const schema = schemaFor(registry, pluginId, name);
+  const inTx = async <T>(run: (tx: Db) => Promise<T>): Promise<T> =>
+    db.tx ? db.tx(run) : run(db);
   if (method === 'data.insert') {
     const data = sanitizeRecord(schema, args[1], false);
     const id = newId();
-    await db.query(
-      `INSERT INTO plugin_records (id, "pluginId", collection, data) VALUES ($1, $2, $3, $4::jsonb)`,
-      [id, pluginId, schema.name, JSON.stringify(data)],
-    );
+    await inTx(async (tx) => {
+      await assertCollectionConstraints(tx, registry, pluginId, schema, data);
+      await tx.query(
+        `INSERT INTO plugin_records (id, "pluginId", collection, data) VALUES ($1, $2, $3, $4::jsonb)`,
+        [id, pluginId, schema.name, JSON.stringify(data)],
+      );
+    });
     return { id, data };
   }
   if (method === 'data.get') {
@@ -318,16 +383,26 @@ async function dataCall(db: Db, registry: ExtensionRegistry, pluginId: string, m
     );
   }
   if (method === 'data.update') {
+    const recordId = String(args[1] ?? '').slice(0, 80);
     const patch = sanitizeRecord(schema, args[2], true);
-    const row = await db.one(
-      `UPDATE plugin_records
-       SET data = data || $4::jsonb, "updatedAt" = now()
-       WHERE "pluginId" = $1 AND collection = $2 AND id = $3
-       RETURNING id, data, "updatedAt"`,
-      [pluginId, schema.name, String(args[1] ?? '').slice(0, 80), JSON.stringify(patch)],
-    );
-    if (!row) throw new Error('Record not found');
-    return row;
+    return inTx(async (tx) => {
+      const existing = await tx.one<{ data: Record<string, unknown> }>(
+        'SELECT data FROM plugin_records WHERE "pluginId" = $1 AND collection = $2 AND id = $3',
+        [pluginId, schema.name, recordId],
+      );
+      if (!existing) throw new Error('Record not found');
+      const merged = { ...(existing.data ?? {}), ...patch };
+      await assertCollectionConstraints(tx, registry, pluginId, schema, merged, recordId);
+      const row = await tx.one(
+        `UPDATE plugin_records
+         SET data = data || $4::jsonb, "updatedAt" = now()
+         WHERE "pluginId" = $1 AND collection = $2 AND id = $3
+         RETURNING id, data, "updatedAt"`,
+        [pluginId, schema.name, recordId, JSON.stringify(patch)],
+      );
+      if (!row) throw new Error('Record not found');
+      return row;
+    });
   }
   if (method === 'data.remove') {
     const row = await db.one(
@@ -602,6 +677,27 @@ async function grantCapability(
   return { userId: id, capability: cap, granted: true };
 }
 
+/** Discussion settings with the per-site option overlay (as CommentsService). */
+async function discussionSettings(db: Db): Promise<Record<string, unknown>> {
+  const keys = ['commentModeration', 'commentModerationWords', 'commentDisallowedWords'];
+  const rows = await db
+    .query<{ key: string; value: unknown }>(
+      `SELECT key, value FROM site_options WHERE "siteId" = $2 AND key = ANY($1::text[])
+       UNION ALL
+       SELECT key, value FROM settings WHERE key = ANY($1::text[])
+         AND NOT EXISTS (SELECT 1 FROM site_options so WHERE so."siteId" = $2 AND so.key = settings.key)`,
+      [keys, currentSiteId()],
+    )
+    .catch(async () =>
+      db.query<{ key: string; value: unknown }>(
+        'SELECT key, value FROM settings WHERE key = ANY($1::text[])',
+        [keys],
+      ),
+    )
+    .catch(() => [] as { key: string; value: unknown }[]);
+  return Object.fromEntries(rows.map((row) => [row.key, row.value]));
+}
+
 async function commentCall(
   db: Db,
   hooks: HooksService,
@@ -638,11 +734,54 @@ async function commentCall(
       [contentId, currentSiteId()],
     );
     if (!target) throw new Error('Content not found on this site');
+    const name = String(input.name ?? input.guestName ?? 'Plugin').slice(0, 80);
+    const email = String(input.email ?? input.guestEmail ?? '').slice(0, 200);
+    const url = String(input.url ?? input.guestUrl ?? '').slice(0, 500);
+    // Same word-list / spam-check policy as public comments (the plugin
+    // permission check already happened in the bridge): disallowed words
+    // land in SPAM, moderation words hold for review, the
+    // comment.spam_check filter verdict applies, and the site moderation
+    // toggle decides the rest. The spam filter does not receive the
+    // guest email (PII stays core-side, as on the public path).
+    const settings = await discussionSettings(db);
+    const previouslyApproved = email
+      ? Boolean(
+          await db.one(
+            `SELECT c.id FROM comments c JOIN contents ct ON ct.id = c."contentId"
+             WHERE lower(c."guestEmail") = lower($1) AND c.status = 'APPROVED' AND ct."siteId" = $2
+             LIMIT 1`,
+            [email, currentSiteId()],
+          ),
+        )
+      : false;
+    const identityFields = { body, name, email, url };
+    const verdict = spamVerdict(
+      await hooks.applyFilters('comment.spam_check', null, {
+        contentId,
+        body,
+        authorId: null,
+        guestName: name,
+        guestUrl: url || null,
+        parentId: null,
+        previouslyApproved,
+        pluginId: manifest.id,
+      }),
+    );
+    const status = initialCommentStatus({
+      body,
+      authenticated: false,
+      moderation: settings.commentModeration !== false,
+      trusted: false,
+      previouslyApproved,
+      disallowed: matchesWordList(identityFields, parseWordList(settings.commentDisallowedWords)),
+      moderationWord: matchesWordList(identityFields, parseWordList(settings.commentModerationWords)),
+      pluginVerdict: verdict,
+    });
     const row = await db.one(
       `INSERT INTO comments (id, "contentId", "guestName", "guestEmail", body, status)
-       VALUES ($1, $2, $3, $4, $5, 'PENDING')
+       VALUES ($1, $2, $3, $4, $5, $6::"CommentStatus")
        RETURNING id, "contentId", status`,
-      [newId(), contentId, String(input.name ?? 'Plugin').slice(0, 80), String(input.email ?? '').slice(0, 200), body],
+      [newId(), contentId, name, email, body, status],
     );
     await hooks.doAction('comment.created', row);
     return row;

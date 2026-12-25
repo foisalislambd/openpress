@@ -3,6 +3,11 @@ import defaultTheme from '@openpress/theme-default';
 import { buildRuntimeTheme, RuntimeThemeManifest } from './runtime-theme';
 import { loadCodeTheme } from './code-theme';
 import { buildTemplateTheme } from './template-theme';
+import {
+  applyTemplateOverrides,
+  fetchTemplateOverrides,
+  previewThemeId,
+} from './site-editor-theme';
 
 const API_URL = process.env.NEXT_PUBLIC_API_URL ?? 'http://localhost:4000';
 
@@ -13,7 +18,9 @@ const builtInThemes: Record<string, ThemeDefinition> = {
 };
 
 export async function resolveTheme(id: string): Promise<ThemeDefinition> {
-  if (builtInThemes[id]) return builtInThemes[id];
+  if (builtInThemes[id]) {
+    return applyTemplateOverrides(builtInThemes[id], await fetchTemplateOverrides(id));
+  }
   try {
     const res = await fetch(`${API_URL}/api/themes/installed/${encodeURIComponent(id)}`, {
       // No data cache: theme activation/update must take effect on the
@@ -30,6 +37,7 @@ export async function resolveTheme(id: string): Promise<ThemeDefinition> {
         updatedAt: number;
       };
       if (manifest.engine === 'template-v1') {
+        // Override HTML is served by the template endpoint itself.
         return buildTemplateTheme(manifest);
       }
       if (manifest.engine === 'react-v1') {
@@ -38,9 +46,14 @@ export async function resolveTheme(id: string): Promise<ThemeDefinition> {
           manifest.version,
           manifest.updatedAt,
         );
-        if (theme) return theme;
+        if (theme) {
+          return applyTemplateOverrides(theme, await fetchTemplateOverrides(manifest.id));
+        }
       } else {
-        return buildRuntimeTheme(manifest as RuntimeThemeManifest);
+        return applyTemplateOverrides(
+          buildRuntimeTheme(manifest as RuntimeThemeManifest),
+          await fetchTemplateOverrides(manifest.id),
+        );
       }
     }
   } catch (err) {
@@ -54,4 +67,15 @@ export function listBuiltInThemes() {
     ...t.manifest,
     builtIn: true,
   }));
+}
+
+/**
+ * Theme for a public render: an admin's verified ?theme= preview wins
+ * over the active theme; everyone else gets the active theme. The
+ * preview header is set by middleware only after the API confirms the
+ * session may edit themes, so visitors cannot preview inactive themes.
+ */
+export async function resolveThemeFor(settings: { activeTheme: string }): Promise<ThemeDefinition> {
+  const preview = await previewThemeId();
+  return resolveTheme(preview || settings.activeTheme);
 }

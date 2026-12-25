@@ -11,7 +11,20 @@ import {
 } from '@openpress/shared';
 import { BlockRenderer } from './blocks';
 import { CommentForm } from './comment-form';
-import { CommentList, Pagination, PostCard, formatDate } from './components';
+import {
+  AuthorByline,
+  CommentList,
+  CommentPagination,
+  DateByline,
+  Pagination,
+  PostCard,
+  formatClassOf,
+  termHref,
+  type CommentPaginationInfo,
+} from './components';
+import { imageSources } from './image';
+
+const sanitizeMedia = (url: string) => safeMediaUrl(url, { allowDataImage: true });
 
 type MenuItem = { label: string; url: string; children?: MenuItem[] };
 type NavMenu = { name?: string; items?: MenuItem[] };
@@ -124,6 +137,20 @@ function Layout({ settings, pages, children }: ThemeLayoutProps) {
   const privacyHref = privacy
     ? safeUrl(privacy.permalink) ?? `/${encodeURIComponent(privacy.slug)}`
     : undefined;
+  const headerImage = safeUrl(settings.headerImage);
+  const headerSources = headerImage
+    ? imageSources(
+        headerImage,
+        {
+          srcset: settings.headerImageSrcset,
+          webpSrcset: settings.headerImageWebpSrcset,
+          avifSrcset: settings.headerImageAvifSrcset,
+          width: settings.headerImageWidth,
+          height: settings.headerImageHeight,
+        },
+        sanitizeMedia,
+      )
+    : undefined;
   return (
     <div className="flex min-h-screen flex-col text-zinc-900 dark:text-zinc-100">
       {chrome.head?.map((tag, index) => (
@@ -132,7 +159,14 @@ function Layout({ settings, pages, children }: ThemeLayoutProps) {
       <header className="border-b border-zinc-200 bg-white/80 backdrop-blur dark:border-zinc-800 dark:bg-zinc-900/80">
         <div className="mx-auto flex max-w-4xl items-center justify-between gap-4 px-4 py-4">
           <a href="/" className="inline-flex items-center gap-2 text-lg font-extrabold tracking-tight">
-            <img src="/openpress-icon.svg" alt="" width={24} height={24} style={{ width: 24, height: 24, flex: '0 0 auto' }} />
+            <img
+              src={safeUrl(settings.siteLogo) ?? '/openpress-icon.svg'}
+              alt=""
+              width={24}
+              height={24}
+              decoding="async"
+              style={{ width: 24, height: 24, flex: '0 0 auto', objectFit: 'contain' }}
+            />
             <span data-op-site-title>{settings.siteTitle}</span>
           </a>
           <nav aria-label="Primary" className="flex flex-wrap items-center gap-4 text-sm font-medium text-zinc-600 dark:text-zinc-300">
@@ -157,6 +191,45 @@ function Layout({ settings, pages, children }: ThemeLayoutProps) {
           </nav>
         </div>
       </header>
+      {headerImage ? (
+        headerSources?.avifSrcSet || headerSources?.webpSrcSet ? (
+          <picture>
+            {headerSources.avifSrcSet ? (
+              <source type="image/avif" srcSet={headerSources.avifSrcSet} sizes="100vw" />
+            ) : null}
+            {headerSources.webpSrcSet ? (
+              <source type="image/webp" srcSet={headerSources.webpSrcSet} sizes="100vw" />
+            ) : null}
+            {/* eslint-disable-next-line @next/next/no-img-element */}
+            <img
+              src={headerImage}
+              srcSet={headerSources.srcSet}
+              sizes={headerSources.srcSet ? '100vw' : undefined}
+              alt=""
+              width={headerSources.width}
+              height={headerSources.height}
+              loading="eager"
+              fetchPriority="high"
+              decoding="async"
+              style={{ width: '100%', maxHeight: 320, objectFit: 'cover', display: 'block' }}
+            />
+          </picture>
+        ) : (
+          /* eslint-disable-next-line @next/next/no-img-element */
+          <img
+            src={headerImage}
+            srcSet={headerSources?.srcSet}
+            sizes={headerSources?.srcSet ? '100vw' : undefined}
+            alt=""
+            width={headerSources?.width}
+            height={headerSources?.height}
+            loading="eager"
+            fetchPriority="high"
+            decoding="async"
+            style={{ width: '100%', maxHeight: 320, objectFit: 'cover', display: 'block' }}
+          />
+        )
+      ) : null}
       <main className="mx-auto grid w-full max-w-4xl flex-1 gap-8 px-4 py-10 lg:grid-cols-[minmax(0,1fr)_220px]">
         <div>{children}</div>
         {chrome.areas?.sidebar?.length ? (
@@ -237,8 +310,8 @@ function Home({ settings, posts }: ThemeHomeProps) {
         <p className="mt-2 text-zinc-500">{settings.siteDescription}</p>
       </div>
       <div className="grid gap-6 sm:grid-cols-2">
-        {posts.items.map((post) => (
-          <PostCard key={post.id} post={post} settings={settings} />
+        {posts.items.map((post, index) => (
+          <PostCard key={post.id} post={post} settings={settings} priority={index === 0} />
         ))}
       </div>
       <Pagination page={posts.page} totalPages={posts.totalPages} basePath="/" />
@@ -246,16 +319,45 @@ function Home({ settings, posts }: ThemeHomeProps) {
   );
 }
 
-function Post({ content, comments, settings }: ThemeSingleProps) {
+function Post(props: ThemeSingleProps) {
+  const { content, comments, settings } = props;
+  // Extra prop from the public post page (not part of ThemeSingleProps):
+  // present when comments are paginated via ?cpage=.
+  const commentPagination = (
+    props as ThemeSingleProps & { commentPagination?: CommentPaginationInfo }
+  ).commentPagination;
   const cover = content.coverImage
     ? safeMediaUrl(content.coverImage, { allowDataImage: true })
     : undefined;
+  const coverSources = cover
+    ? imageSources(cover, content as unknown as Record<string, unknown>, sanitizeMedia)
+    : undefined;
+  const coverSizes = '(min-width: 900px) 720px, 100vw';
+  const coverImg = cover ? (
+    /* eslint-disable-next-line @next/next/no-img-element */
+    <img
+      src={cover}
+      srcSet={coverSources?.srcSet}
+      sizes={
+        coverSources?.srcSet || coverSources?.webpSrcSet || coverSources?.avifSrcSet
+          ? coverSizes
+          : undefined
+      }
+      alt={content.title}
+      width={coverSources?.width}
+      height={coverSources?.height}
+      loading="eager"
+      fetchPriority="high"
+      decoding="async"
+      className="mt-6 w-full rounded-2xl object-cover"
+    />
+  ) : null;
   return (
-    <article>
+    <article className={formatClassOf(content)}>
       <header className="mb-8">
         <div className="flex flex-wrap gap-2 text-sm font-medium text-indigo-600 dark:text-indigo-400">
           {content.categories?.map((c) => (
-            <a key={c.id} href={`/category/${encodeURIComponent(c.slug)}`} className="hover:underline">
+            <a key={c.id} href={termHref(c as { slug: string; link?: string }, 'category', settings)} className="hover:underline">
               {c.name}
             </a>
           ))}
@@ -263,19 +365,25 @@ function Post({ content, comments, settings }: ThemeSingleProps) {
         <h1 className="mt-2 text-4xl font-extrabold tracking-tight">{content.title}</h1>
         <LanguageSwitch content={content} />
         <div className="mt-3 text-sm text-zinc-500">
-          By {content.author?.name} on{' '}
-          <time dateTime={content.publishedAt ?? undefined} data-week-start={String(settings.weekStartsOn ?? '1')}>
-            {formatDate(content.publishedAt, settings)}
-          </time>
+          By{' '}
+          <AuthorByline
+            author={content.author as { name?: string; slug?: string | null } | undefined}
+          />{' '}
+          on <DateByline date={content.publishedAt} settings={settings} />
         </div>
-        {cover ? (
-          /* eslint-disable-next-line @next/next/no-img-element */
-          <img
-            src={cover}
-            alt={content.title}
-            className="mt-6 w-full rounded-2xl object-cover"
-          />
-        ) : null}
+        {coverImg && (coverSources?.avifSrcSet || coverSources?.webpSrcSet) ? (
+          <picture>
+            {coverSources.avifSrcSet ? (
+              <source type="image/avif" srcSet={coverSources.avifSrcSet} sizes={coverSizes} />
+            ) : null}
+            {coverSources.webpSrcSet ? (
+              <source type="image/webp" srcSet={coverSources.webpSrcSet} sizes={coverSizes} />
+            ) : null}
+            {coverImg}
+          </picture>
+        ) : (
+          coverImg
+        )}
       </header>
       <BlockRenderer blocks={content.blocks} />
       {content.tags?.length ? (
@@ -283,7 +391,7 @@ function Post({ content, comments, settings }: ThemeSingleProps) {
           {content.tags.map((t) => (
             <a
               key={t.id}
-              href={`/tag/${encodeURIComponent(t.slug)}`}
+              href={termHref(t as { slug: string; link?: string }, 'tag', settings)}
               className="rounded-full bg-zinc-200 px-3 py-1 text-xs font-medium text-zinc-700 hover:bg-zinc-300 dark:bg-zinc-800 dark:text-zinc-300"
             >
               #{t.name}
@@ -291,9 +399,13 @@ function Post({ content, comments, settings }: ThemeSingleProps) {
           ))}
         </div>
       ) : null}
-      <section className="mt-12 border-t border-zinc-200 pt-8 dark:border-zinc-800">
-        <h2 className="mb-6 text-xl font-bold">Comments</h2>
+      <section id="comments" className="mt-12 border-t border-zinc-200 pt-8 dark:border-zinc-800">
+        <h2 className="mb-6 text-xl font-bold">
+          Comments
+          {commentPagination?.total !== undefined ? ` (${commentPagination.total})` : ''}
+        </h2>
         <CommentList comments={comments} settings={settings} />
+        {commentPagination ? <CommentPagination {...commentPagination} /> : null}
         <CommentForm contentId={content.id} closed={content.commentStatus === 'closed'} />
       </section>
     </article>
@@ -302,7 +414,7 @@ function Post({ content, comments, settings }: ThemeSingleProps) {
 
 function Page({ content }: ThemeSingleProps) {
   return (
-    <article>
+    <article className={formatClassOf(content)}>
       <h1 className="mb-8 text-4xl font-extrabold tracking-tight">{content.title}</h1>
       <BlockRenderer blocks={content.blocks} />
     </article>
@@ -346,13 +458,29 @@ function ArchiveTag(props: ThemeArchiveProps) {
   );
 }
 
+function ArchiveAuthor(props: ThemeArchiveProps) {
+  return (
+    <div data-template="author">
+      <Archive {...props} />
+    </div>
+  );
+}
+
+function ArchiveDate(props: ThemeArchiveProps) {
+  return (
+    <div data-template="date">
+      <Archive {...props} />
+    </div>
+  );
+}
+
 function Archive({ title, posts, settings, paginationBasePath }: ThemeArchiveProps) {
   return (
     <div>
       <h1 className="mb-8 text-3xl font-extrabold tracking-tight">{title}</h1>
       <div className="grid gap-6 sm:grid-cols-2">
-        {posts.items.map((post) => (
-          <PostCard key={post.id} post={post} settings={settings} />
+        {posts.items.map((post, index) => (
+          <PostCard key={post.id} post={post} settings={settings} priority={index === 0} />
         ))}
       </div>
       <Pagination
@@ -385,6 +513,8 @@ const theme: ThemeDefinition = {
     single: Post,
     'archive-category': ArchiveCategory,
     'archive-tag': ArchiveTag,
+    author: ArchiveAuthor,
+    date: ArchiveDate,
     archive: Archive,
     search: Archive,
   },

@@ -15,7 +15,17 @@ export async function buildTemplateTheme(manifest: {
   author?: string;
   templates?: string[];
 }): Promise<ThemeDefinition> {
-  const names = [...new Set([...(manifest.templates ?? []), 'layout', 'index', 'single', 'page', 'archive', 'header', 'footer'])];
+  // Full template hierarchy: canonical names plus whatever the theme
+  // declares. Site-editor overrides are served by the same endpoint, so
+  // an override for e.g. 'author' or '404' is picked up here directly.
+  const names = [
+    ...new Set([
+      ...(manifest.templates ?? []),
+      'layout', 'front-page', 'home', 'index', 'single', 'page', 'archive',
+      'category', 'tag', 'author', 'date', 'search', '404',
+      'header', 'footer', 'sidebar',
+    ]),
+  ];
   const files: TemplateFiles = {};
   await Promise.all(
     names.map(async (name) => {
@@ -43,8 +53,27 @@ export async function buildTemplateTheme(manifest: {
     menuLocations?: unknown;
     widgets?: unknown;
   }) => themeView(settings);
+  // {{> header}} includes a template part (theme file or site-editor
+  // override, both served by the template endpoint). A part override the
+  // layout never references is still honoured: header is injected before
+  // the yield, footer/sidebar after it.
+  const expandParts = (source: string, depth = 0): string => {
+    if (depth > 4) return source;
+    return source.replace(/\{\{\s*>\s*([a-z0-9][a-z0-9-]*)\s*\}\}/g, (_match, part: string) =>
+      files[part] ? expandParts(files[part], depth + 1) : '',
+    );
+  };
   const Layout = (({ settings, children }: ThemeLayoutProps) => {
-    const html = renderThemeTemplate(files.layout || '<header><h1>{{site.title}}</h1></header>{{yield}}<footer></footer>', siteData(settings));
+    let source = files.layout || '<header><h1>{{site.title}}</h1></header>{{yield}}<footer></footer>';
+    for (const part of ['header', 'footer', 'sidebar'] as const) {
+      if (files[part] && !new RegExp(`\\{\\{\\s*>\\s*${part}\\s*\\}\\}`).test(source)) {
+        source =
+          part === 'header'
+            ? `{{> header}}\n${source}`
+            : `${source}\n{{> ${part}}}`;
+      }
+    }
+    const html = renderThemeTemplate(expandParts(source), siteData(settings));
     const parts = splitYield(html);
     return (
       <div>
@@ -55,28 +84,59 @@ export async function buildTemplateTheme(manifest: {
       </div>
     );
   }) as ComponentType<ThemeLayoutProps>;
-  const Home = (({ settings, posts }: ThemeHomeProps) => {
-    const html = renderThemeTemplate(files.index || files.home || '<h1>{{site.title}}</h1>{{#posts}}<p><a href="{{url}}">{{title}}</a></p>{{/posts}}', {
-      ...siteData(settings),
-      posts: posts.items.map((item) => ({
-        title: item.title,
-        excerpt: item.excerpt ?? '',
-        url: safeUrl(item.permalink) ?? `/${encodeURIComponent(item.slug)}`,
-      })),
-    });
-    return <div dangerouslySetInnerHTML={{ __html: html }} />;
-  }) as ComponentType<ThemeHomeProps>;
+  const homeView = (file: string | undefined) =>
+    (({ settings, posts }: ThemeHomeProps) => {
+      const html = renderThemeTemplate(
+        expandParts(file || '<h1>{{site.title}}</h1>{{#posts}}<p><a href="{{url}}">{{title}}</a></p>{{/posts}}'),
+        {
+          ...siteData(settings),
+          posts: posts.items.map((item) => ({
+            title: item.title,
+            excerpt: item.excerpt ?? '',
+            url: safeUrl(item.permalink) ?? `/${encodeURIComponent(item.slug)}`,
+          })),
+        },
+      );
+      return <div dangerouslySetInnerHTML={{ __html: html }} />;
+    }) as ComponentType<ThemeHomeProps>;
+  const Home = homeView(files.index || files.home);
   const single = (file: string | undefined) =>
-    ((props: ThemeSingleProps) => <SingleTemplate source={file} {...props} />) as ComponentType<ThemeSingleProps>;
-  const Archive = (({ settings, title, posts, paginationBasePath }: ThemeArchiveProps) => {
-    const html = renderThemeTemplate(files.archive || files.index || '<h1>{{title}}</h1>', {
-      ...siteData(settings),
-      title,
-      pagination: paginationModel(posts, paginationBasePath),
-      posts: posts.items.map((item) => ({ title: item.title, excerpt: item.excerpt ?? '', url: safeUrl(item.permalink) ?? `/${encodeURIComponent(item.slug)}` })),
-    });
-    return <div dangerouslySetInnerHTML={{ __html: html }} />;
-  }) as ComponentType<ThemeArchiveProps>;
+    ((props: ThemeSingleProps) => (
+      <SingleTemplate source={file ? expandParts(file) : file} {...props} />
+    )) as ComponentType<ThemeSingleProps>;
+  const archiveView = (file: string | undefined) =>
+    (({ settings, title, posts, paginationBasePath }: ThemeArchiveProps) => {
+      const html = renderThemeTemplate(expandParts(file || '<h1>{{title}}</h1>'), {
+        ...siteData(settings),
+        title,
+        pagination: paginationModel(posts, paginationBasePath),
+        posts: posts.items.map((item) => ({
+          title: item.title,
+          excerpt: item.excerpt ?? '',
+          url: safeUrl(item.permalink) ?? `/${encodeURIComponent(item.slug)}`,
+        })),
+      });
+      return <div dangerouslySetInnerHTML={{ __html: html }} />;
+    }) as ComponentType<ThemeArchiveProps>;
+  const Archive = archiveView(files.archive || files.index);
+  // Every fetched template (theme file or site-editor override) becomes a
+  // named view, so hierarchy names like author/date/search/404 and
+  // per-page template selections resolve through renderTemplate.
+  const templates: Record<string, ComponentType<ThemeHomeProps>> = { index: Home };
+  for (const [name, file] of Object.entries(files)) {
+    if (['layout', 'header', 'footer', 'sidebar'].includes(name)) continue;
+    if (name === 'home' || name === 'front-page' || name === 'index') {
+      templates[name] = homeView(file);
+    } else if (
+      name === 'archive' || name === 'category' || name === 'tag' ||
+      name === 'author' || name === 'date' || name === 'search' ||
+      name.startsWith('archive-') || name.startsWith('taxonomy-')
+    ) {
+      templates[name] = archiveView(file) as ComponentType<ThemeHomeProps>;
+    } else {
+      templates[name] = single(file) as unknown as ComponentType<ThemeHomeProps>;
+    }
+  }
   return {
     manifest: {
       id: manifest.id,
@@ -90,14 +150,7 @@ export async function buildTemplateTheme(manifest: {
     Post: single(files.single || files.index),
     Page: single(files.page || files.single || files.index),
     Archive,
-    templates: {
-      ...(files['front-page'] ? { 'front-page': Home } : {}),
-      ...(files.home ? { home: Home } : {}),
-      ...(files.single ? { single: single(files.single) } : {}),
-      ...(files.page ? { page: single(files.page) } : {}),
-      ...(files.archive ? { archive: Archive } : {}),
-      index: Home,
-    },
+    templates,
   };
 }
 
@@ -157,6 +210,15 @@ function widgetModel(widgets: unknown) {
   return out;
 }
 
+function formatClassOf(content: unknown): string {
+  const row = (content ?? {}) as { formatClass?: unknown; format?: unknown };
+  if (typeof row.formatClass === 'string' && /^format-[a-z]+$/.test(row.formatClass)) {
+    return row.formatClass;
+  }
+  const format = typeof row.format === 'string' ? row.format : 'standard';
+  return /^[a-z]+$/.test(format) ? `format-${format}` : 'format-standard';
+}
+
 function SingleTemplate({ source, settings, content }: ThemeSingleProps & { source?: string }) {
   const html = renderThemeTemplate(source || '<h1>{{title}}</h1><p>{{excerpt}}</p>{{yield}}', {
     site: { title: settings.siteTitle, description: settings.siteDescription ?? '' },
@@ -165,7 +227,7 @@ function SingleTemplate({ source, settings, content }: ThemeSingleProps & { sour
   });
   const parts = splitYield(html);
   return (
-    <article>
+    <article className={formatClassOf(content)}>
       <div dangerouslySetInnerHTML={{ __html: parts.before }} />
       <BlockRenderer blocks={content.blocks as Content['blocks']} />
       <div dangerouslySetInnerHTML={{ __html: parts.after }} />

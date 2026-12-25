@@ -20,6 +20,15 @@ import { LoginDto, RegisterDto } from './auth.dto';
 import { hashRefreshToken } from './refresh-token';
 import { hashPassword, hashResetToken, verifyPasswordUpgradable } from './password';
 import { ensureAuthSchema } from './auth-schema';
+import { isSafeAvatarUrl } from './auth-policy';
+import { normalizeAvatarRating } from '../comments/comment-policy';
+import { authorSlugBase, normalizeWebsite } from '../users/profile-policy';
+import {
+  normalizeGraceDays,
+  normalizeRequiredRoles,
+  twoFactorDecision,
+  type TwoFactorDecision,
+} from './two-factor-policy';
 import {
   firstWebOrigin,
   lockoutMs,
@@ -29,7 +38,8 @@ import {
   sessionExpired,
 } from './auth-policy';
 
-const PUBLIC_USER = `id, email, name, role, "avatarUrl", bio, "createdAt"`;
+const PUBLIC_USER = `id, email, name, "displayName", nickname, "firstName", "lastName",
+  website, slug, role, "avatarUrl", "avatarRating", bio, "emailVerifiedAt", "pendingEmail", "createdAt"`;
 
 /** Compared against when the account does not exist, so login timing
  * does not reveal whether an email is registered. */
@@ -45,9 +55,18 @@ type PublicUser = {
   id: string;
   email: string;
   name: string;
+  displayName: string | null;
+  nickname: string | null;
+  firstName: string | null;
+  lastName: string | null;
+  website: string | null;
+  slug: string | null;
   role: string;
   avatarUrl: string | null;
+  avatarRating: string;
   bio: string | null;
+  emailVerifiedAt: Date | null;
+  pendingEmail: string | null;
   createdAt: Date;
 };
 
@@ -108,21 +127,30 @@ export class AuthService {
         );
         if (existing) throw new ConflictException('Email already registered');
 
-        return sql.one<AuthUser>(
-          `INSERT INTO users (id, email, name, "passwordHash", role, "networkAdmin", "updatedAt")
-           VALUES ($1, $2, $3, $4, $5, $6, now())
+        const verifySetting = await sql.one<{ value: unknown }>(
+          'SELECT value FROM settings WHERE key = $1',
+          ['registrationEmailVerification'],
+        );
+        const needsVerification = userCount > 0 && verifySetting?.value === true;
+        const slug = await this.allocateAuthorSlug(sql, dto.name);
+        const created = await sql.one<AuthUser & { needsVerification: boolean }>(
+          `INSERT INTO users (id, email, name, slug, "passwordHash", role, "networkAdmin", "emailVerifiedAt", "updatedAt")
+           VALUES ($1, $2, $3, $4, $5, $6, $7, $8, now())
            RETURNING id, email, role`,
           [
             newId(),
             email,
             dto.name.trim().slice(0, 80),
+            slug,
             passwordHash,
             role,
             // The first account owns the network; without this the
             // network features are unreachable on a fresh install.
             userCount === 0,
+            needsVerification ? null : new Date(),
           ],
         );
+        return created ? { ...created, needsVerification } : created;
       });
     } catch (error) {
       if (isUniqueViolation(error)) {
@@ -133,6 +161,14 @@ export class AuthService {
     if (!user) throw new ConflictException('Email already registered');
     await this.audit.record('auth.register', { email: user.email, role: user.role }, user.id);
     await this.hooks.doAction('user_register', { id: user.id, email: user.email, role: user.role });
+    await this.hooks.doAction('user.registered', { id: user.id, email: user.email, role: user.role });
+    if ((user as { needsVerification?: boolean }).needsVerification) {
+      await this.sendEmailVerification(user.id, user.email);
+      return {
+        verificationRequired: true as const,
+        message: 'Check your email to verify your account before signing in.',
+      };
+    }
     return this.issueTokens(user.id, user.email, user.role, meta);
   }
 
@@ -145,8 +181,8 @@ export class AuthService {
       await this.hooks.doAction('wp_login_failed', { email });
       throw new UnauthorizedException('Invalid credentials');
     }
-    const user = await this.db.one<AuthUser>(
-      'SELECT id, email, role, "passwordHash" FROM users WHERE lower(email) = $1',
+    const user = await this.db.one<AuthUser & { emailVerifiedAt: Date | null }>(
+      'SELECT id, email, role, "passwordHash", "emailVerifiedAt" FROM users WHERE lower(email) = $1',
       [email],
     );
     const checked = await verifyPasswordUpgradable(
@@ -160,6 +196,17 @@ export class AuthService {
       throw new UnauthorizedException('Invalid credentials');
     }
     await this.clearLoginFailures(email);
+    if (!user.emailVerifiedAt) {
+      const verifySetting = await this.db.one<{ value: unknown }>(
+        'SELECT value FROM settings WHERE key = $1',
+        ['registrationEmailVerification'],
+      );
+      if (verifySetting?.value === true) {
+        throw new ForbiddenException(
+          'Verify your email address before signing in. Use the link we sent, or request a new one.',
+        );
+      }
+    }
     if (checked.upgrade) {
       await this.db.query('UPDATE users SET "passwordHash" = $2 WHERE id = $1', [
         user.id,
@@ -186,7 +233,100 @@ export class AuthService {
     }
     await this.audit.record('auth.login', { email: user.email, ip: meta?.ip }, user.id);
     await this.hooks.doAction('wp_login', { id: user.id, email: user.email, role: user.role });
-    return this.issueTokens(user.id, user.email, user.role, meta);
+    const tokens = await this.issueTokens(user.id, user.email, user.role, meta);
+    // Enforced-2FA policy: login is never refused (the user must sign
+    // in to enroll); the decision drives warn/grace/setup-redirect.
+    const twoFactor = await this.twoFactorStatus(user.id, user.role);
+    return { ...tokens, twoFactor };
+  }
+
+  /**
+   * Enforced two-factor policy status for a user. Enrollment = TOTP
+   * enabled or a registered passkey. The grace deadline is recorded in
+   * user_meta the first time the policy applies and cleared once the
+   * user enrolls or the policy no longer covers their role.
+   */
+  async twoFactorStatus(userId: string, role: string): Promise<TwoFactorDecision> {
+    try {
+      const rows = await this.db.query<{ key: string; value: unknown }>(
+        'SELECT key, value FROM settings WHERE key = ANY($1::text[])',
+        [['require2faRoles', 'require2faGraceDays']],
+      );
+      const stored = Object.fromEntries(rows.map((row) => [row.key, row.value]));
+      const requiredRoles = normalizeRequiredRoles(stored.require2faRoles);
+      if (!requiredRoles.includes(role.toUpperCase())) {
+        return twoFactorDecision(requiredRoles, 7, {
+          role,
+          enrolled: true,
+          graceUntil: null,
+          soleAdmin: false,
+        });
+      }
+      const [totp, passkeys, admins, grace] = await Promise.all([
+        this.db.one<{ enabled: boolean }>(
+          'SELECT enabled FROM user_totp WHERE "userId" = $1',
+          [userId],
+        ),
+        this.db
+          .one<{ count: number }>(
+            'SELECT count(*)::int AS count FROM webauthn_credentials WHERE "userId" = $1',
+            [userId],
+          )
+          .catch(() => ({ count: 0 })),
+        this.db.one<{ count: number }>(
+          "SELECT count(*)::int AS count FROM users WHERE role = 'ADMIN'",
+        ),
+        this.db
+          .one<{ metaValue: unknown }>(
+            'SELECT "metaValue" FROM user_meta WHERE "userId" = $1 AND "metaKey" = $2',
+            [userId, 'two_factor_grace_until'],
+          )
+          .catch(() => null),
+      ]);
+      const enrolled = Boolean(totp?.enabled) || (passkeys?.count ?? 0) > 0;
+      const graceUntil =
+        typeof grace?.metaValue === 'string' ? grace.metaValue : null;
+      const decision = twoFactorDecision(
+        requiredRoles,
+        normalizeGraceDays(stored.require2faGraceDays),
+        {
+          role,
+          enrolled,
+          graceUntil,
+          soleAdmin: role.toUpperCase() === 'ADMIN' && (admins?.count ?? 0) <= 1,
+        },
+      );
+      if (enrolled) {
+        if (graceUntil) {
+          await this.db
+            .query('DELETE FROM user_meta WHERE "userId" = $1 AND "metaKey" = $2', [
+              userId,
+              'two_factor_grace_until',
+            ])
+            .catch(() => undefined);
+        }
+      } else if (decision.graceUntil && decision.graceUntil !== graceUntil) {
+        await this.db
+          .query(
+            `INSERT INTO user_meta (id, "userId", "metaKey", "metaValue")
+             VALUES ($1, $2, $3, $4::jsonb)
+             ON CONFLICT ("userId", "metaKey")
+             DO UPDATE SET "metaValue" = EXCLUDED."metaValue"`,
+            [newId(), userId, 'two_factor_grace_until', JSON.stringify(decision.graceUntil)],
+          )
+          .catch(() => undefined);
+      }
+      return decision;
+    } catch {
+      // Policy lookup must never break sign-in.
+      return {
+        required: false,
+        enrolled: false,
+        graceUntil: null,
+        setupRequired: false,
+        warning: false,
+      };
+    }
   }
 
   async confirmMfa(ticket: string, code: string, verify: (userId: string, code: string) => Promise<boolean>, meta?: SessionMeta) {
@@ -445,11 +585,12 @@ export class AuthService {
         }
         role = await this.defaultRole(sql);
       }
+      const slug = await this.allocateAuthorSlug(sql, profile.name);
       const created = await sql.one<AuthUser>(
-        `INSERT INTO users (id, email, name, "passwordHash", role, "networkAdmin", "updatedAt")
-         VALUES ($1, $2, $3, $4, $5, $6, now())
+        `INSERT INTO users (id, email, name, slug, "passwordHash", role, "networkAdmin", "emailVerifiedAt", "updatedAt")
+         VALUES ($1, $2, $3, $4, $5, $6, $7, now(), now())
          RETURNING id, email, role`,
-        [newId(), email, profile.name.slice(0, 80), passwordHash, role, userCount === 0],
+        [newId(), email, profile.name.slice(0, 80), slug, passwordHash, role, userCount === 0],
       );
       if (!created) throw new UnauthorizedException();
       await sql.query(
@@ -539,7 +680,8 @@ export class AuthService {
       );
       if (!row) throw new BadRequestException('That reset link is invalid or has expired');
       const updated = await sql.one<{ id: string; email: string }>(
-        `UPDATE users SET "passwordHash" = $2, "updatedAt" = now()
+        `UPDATE users SET "passwordHash" = $2,
+           "emailVerifiedAt" = COALESCE("emailVerifiedAt", now()), "updatedAt" = now()
          WHERE id = $1 RETURNING id, email`,
         [row.userId, passwordHash],
       );
@@ -559,7 +701,18 @@ export class AuthService {
 
   async updateProfile(
     userId: string,
-    input: { name?: string; bio?: string; password?: string },
+    input: {
+      name?: string;
+      bio?: string;
+      password?: string;
+      displayName?: string | null;
+      nickname?: string | null;
+      firstName?: string | null;
+      lastName?: string | null;
+      website?: string | null;
+      avatarUrl?: string | null;
+      avatarRating?: string;
+    },
     options: { currentSessionId?: string } = {},
   ) {
     const sets: string[] = [];
@@ -570,6 +723,26 @@ export class AuthService {
     };
     if (input.name) add('name', input.name.trim().slice(0, 80));
     if (input.bio !== undefined) add('bio', input.bio.slice(0, 1000));
+    if (input.displayName !== undefined) add('"displayName"', input.displayName?.trim().slice(0, 80) || null);
+    if (input.nickname !== undefined) add('nickname', input.nickname?.trim().slice(0, 80) || null);
+    if (input.firstName !== undefined) add('"firstName"', input.firstName?.trim().slice(0, 80) || null);
+    if (input.lastName !== undefined) add('"lastName"', input.lastName?.trim().slice(0, 80) || null);
+    if (input.website !== undefined) {
+      const website = normalizeWebsite(input.website);
+      if (input.website?.trim() && !website) {
+        throw new BadRequestException('Website must be an http(s) URL');
+      }
+      add('website', website);
+    }
+    if (input.avatarUrl !== undefined) {
+      if (input.avatarUrl && !isSafeAvatarUrl(input.avatarUrl)) {
+        throw new BadRequestException('avatarUrl must be an http(s) URL or a site-relative path');
+      }
+      add('"avatarUrl"', input.avatarUrl?.trim() || null);
+    }
+    if (input.avatarRating !== undefined) {
+      add('"avatarRating"', normalizeAvatarRating(input.avatarRating));
+    }
     if (input.password) add('"passwordHash"', await hashPassword(input.password));
     sets.push('"updatedAt" = now()');
     params.push(userId);
@@ -594,6 +767,218 @@ export class AuthService {
       await this.audit.record('auth.profile_updated', { email: user.email }, userId);
     }
     return user;
+  }
+
+
+  /** First free author slug for a display name (base, base-2, ...). */
+  async allocateAuthorSlug(sql: Db, name: string): Promise<string> {
+    const base = authorSlugBase(name);
+    for (let suffix = 1; suffix <= 1000; suffix += 1) {
+      const candidate = suffix === 1 ? base : `${base}-${suffix}`;
+      const taken = await sql.one<{ id: string }>(
+        'SELECT id FROM users WHERE slug = $1',
+        [candidate],
+      );
+      if (!taken) return candidate;
+    }
+    return `${base}-${randomBytes(4).toString('hex')}`;
+  }
+
+  private async createEmailToken(
+    userId: string,
+    kind: 'verify' | 'change',
+    newEmail: string | null,
+    ttlMs: number,
+  ): Promise<string> {
+    await ensureAuthSchema(this.db);
+    const token = randomBytes(32).toString('base64url');
+    await this.db.query(
+      'DELETE FROM user_email_tokens WHERE "userId" = $1 AND kind = $2',
+      [userId, kind],
+    );
+    await this.db.query(
+      `INSERT INTO user_email_tokens (id, "userId", kind, "tokenHash", "newEmail", "expiresAt")
+       VALUES ($1, $2, $3, $4, $5, $6)`,
+      [newId(), userId, kind, hashResetToken(token), newEmail, new Date(Date.now() + ttlMs)],
+    );
+    return token;
+  }
+
+  /** Send (or resend) the registration verification link. */
+  async sendEmailVerification(userId: string, email: string) {
+    const token = await this.createEmailToken(userId, 'verify', null, 24 * 60 * 60 * 1000);
+    const link = `${firstWebOrigin(process.env.WEB_ORIGIN)}/admin/verify-email?token=${encodeURIComponent(token)}`;
+    const sent = await this.mail.send(
+      email,
+      'Verify your OpenPress account',
+      `Confirm this email address to finish creating your account:\n${link}\n\nThe link works for 24 hours. If you did not sign up, ignore this email.`,
+    );
+    if (sent.status === 'SENT') {
+      await this.db.query('DELETE FROM mail_queue WHERE id = $1', [sent.id]).catch(() => undefined);
+    }
+    return sent;
+  }
+
+  /** Enumeration-safe resend: same response whether or not it applies. */
+  async resendEmailVerification(emailInput: string) {
+    const generic = {
+      ok: true,
+      message: 'If that account still needs verification, a new link is on its way.',
+    };
+    const email = normalizeEmail(emailInput);
+    const user = await this.db.one<{ id: string; email: string; emailVerifiedAt: Date | null }>(
+      'SELECT id, email, "emailVerifiedAt" FROM users WHERE lower(email) = $1',
+      [email],
+    );
+    if (!user || user.emailVerifiedAt) return generic;
+    try {
+      await this.sendEmailVerification(user.id, user.email);
+      await this.audit.record('auth.email_verification_resent', { email: user.email }, user.id);
+    } catch {
+      // Never reveal account state to the caller.
+    }
+    return generic;
+  }
+
+  async confirmEmailVerification(token: string) {
+    await ensureAuthSchema(this.db);
+    const user = await this.db.tx(async (sql) => {
+      const row = await sql.one<{ userId: string }>(
+        `DELETE FROM user_email_tokens
+         WHERE "tokenHash" = $1 AND kind = 'verify' AND "expiresAt" > now()
+         RETURNING "userId"`,
+        [hashResetToken(token)],
+      );
+      if (!row) throw new BadRequestException('That verification link is invalid or has expired');
+      const updated = await sql.one<{ id: string; email: string }>(
+        `UPDATE users SET "emailVerifiedAt" = COALESCE("emailVerifiedAt", now()), "updatedAt" = now()
+         WHERE id = $1 RETURNING id, email`,
+        [row.userId],
+      );
+      if (!updated) throw new BadRequestException('That verification link is invalid or has expired');
+      return updated;
+    });
+    await this.audit.record('auth.email_verified', { email: user.email }, user.id);
+    return { ok: true };
+  }
+
+  /**
+   * Start an email change (step-up is enforced by the controller). The
+   * confirmation link goes to the NEW address; the old address is told a
+   * change was requested. Response is generic when the address is taken,
+   * so signed-in probing cannot enumerate registered emails.
+   */
+  async requestEmailChange(userId: string, emailInput: string) {
+    const email = normalizeEmail(emailInput);
+    const generic = {
+      ok: true,
+      message: 'If that address can be used, a confirmation link is on its way to it.',
+    };
+    const me = await this.db.one<{ email: string }>(
+      'SELECT email FROM users WHERE id = $1',
+      [userId],
+    );
+    if (!me) throw new UnauthorizedException();
+    if (email === me.email.toLowerCase()) {
+      throw new BadRequestException('That is already your email address');
+    }
+    const taken = await this.db.one<{ id: string }>(
+      'SELECT id FROM users WHERE lower(email) = $1 AND id <> $2',
+      [email, userId],
+    );
+    if (taken) return generic;
+    const token = await this.createEmailToken(userId, 'change', email, 24 * 60 * 60 * 1000);
+    await this.db.query(
+      'UPDATE users SET "pendingEmail" = $2, "updatedAt" = now() WHERE id = $1',
+      [userId, email],
+    );
+    const link = `${firstWebOrigin(process.env.WEB_ORIGIN)}/admin/verify-email?token=${encodeURIComponent(token)}&change=1`;
+    const sent = await this.mail.send(
+      email,
+      'Confirm your new OpenPress email address',
+      `Confirm this address to finish changing your account email:\n${link}\n\nThe link works for 24 hours. If you did not ask for this, ignore this email and your address stays unchanged.`,
+    );
+    if (sent.status === 'SENT') {
+      await this.db.query('DELETE FROM mail_queue WHERE id = $1', [sent.id]).catch(() => undefined);
+    }
+    await this.notify(
+      me.email,
+      'Email change requested for your OpenPress account',
+      `A change of your account email to ${email} was requested. It only takes effect when the confirmation link sent to the new address is opened. If this was not you, change your password now.`,
+    );
+    await this.audit.record('auth.email_change_requested', { email: me.email, pendingEmail: email }, userId);
+    return generic;
+  }
+
+  async confirmEmailChange(token: string) {
+    await ensureAuthSchema(this.db);
+    const result = await this.db.tx(async (sql) => {
+      const row = await sql.one<{ userId: string; newEmail: string }>(
+        `DELETE FROM user_email_tokens
+         WHERE "tokenHash" = $1 AND kind = 'change' AND "expiresAt" > now()
+         RETURNING "userId", "newEmail"`,
+        [hashResetToken(token)],
+      );
+      if (!row?.newEmail) {
+        throw new BadRequestException('That confirmation link is invalid or has expired');
+      }
+      const taken = await sql.one<{ id: string }>(
+        'SELECT id FROM users WHERE lower(email) = $1 AND id <> $2',
+        [row.newEmail, row.userId],
+      );
+      if (taken) throw new ConflictException('That email address is no longer available');
+      const before = await sql.one<{ email: string }>(
+        'SELECT email FROM users WHERE id = $1',
+        [row.userId],
+      );
+      const updated = await sql.one<{ id: string; email: string }>(
+        `UPDATE users SET email = $2, "pendingEmail" = NULL,
+           "emailVerifiedAt" = now(), "updatedAt" = now()
+         WHERE id = $1 RETURNING id, email`,
+        [row.userId, row.newEmail],
+      );
+      if (!updated) throw new BadRequestException('That confirmation link is invalid or has expired');
+      return { ...updated, previousEmail: before?.email ?? null };
+    });
+    await this.audit.record(
+      'auth.email_changed',
+      { email: result.email, previousEmail: result.previousEmail },
+      result.id,
+    );
+    if (result.previousEmail && result.previousEmail !== result.email) {
+      await this.notify(
+        result.previousEmail,
+        'Your OpenPress email address was changed',
+        `Your account email is now ${result.email}. If this was not you, contact an administrator immediately.`,
+      );
+    }
+    return { ok: true, email: result.email };
+  }
+
+  /**
+   * Admin invite: a set-password link (reset-token machinery, longer TTL).
+   * Opening it proves the mailbox, so redeeming also verifies the email.
+   */
+  async sendSetPasswordLink(userId: string, email: string, invitedBy?: string) {
+    await ensureAuthSchema(this.db);
+    const token = randomBytes(32).toString('base64url');
+    await this.db.query('DELETE FROM password_reset_tokens WHERE "userId" = $1', [userId]);
+    await this.db.query(
+      `INSERT INTO password_reset_tokens (id, "userId", "tokenHash", "expiresAt")
+       VALUES ($1, $2, $3, $4)`,
+      [newId(), userId, hashResetToken(token), new Date(Date.now() + 7 * 24 * 60 * 60 * 1000)],
+    );
+    const link = `${firstWebOrigin(process.env.WEB_ORIGIN)}/admin/reset-password?token=${encodeURIComponent(token)}`;
+    const sent = await this.mail.send(
+      email,
+      'You have been invited to OpenPress',
+      `An administrator created an account for you. Choose your password here:\n${link}\n\nThe link works for 7 days.`,
+    );
+    if (sent.status === 'SENT') {
+      await this.db.query('DELETE FROM mail_queue WHERE id = $1', [sent.id]).catch(() => undefined);
+    }
+    await this.audit.record('user.invited', { userId, email }, invitedBy);
+    return sent;
   }
 
   /** Revoke sessions (except keepSessionId), API keys, app passwords. */
@@ -642,11 +1027,15 @@ export class AuthService {
     );
     if (!user) throw new UnauthorizedException();
     const membership = await this.caps.membership(userId);
+    const role = membership?.siteRole ?? user.role;
+    const twoFactor = await this.twoFactorStatus(userId, role);
     return {
       ...user,
-      role: membership?.siteRole ?? user.role,
+      role,
       networkAdmin: membership?.networkAdmin ?? false,
       capabilities: await this.caps.list(userId),
+      twoFactor,
+      twoFactorSetupRequired: twoFactor.setupRequired,
     };
   }
 

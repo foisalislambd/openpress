@@ -1,2 +1,10 @@
 import { AddUserScreen } from '@/components/admin/extra-screens';
-export default function Page() { return <AddUserScreen />; }
+import { InviteUserForm } from '@/components/admin/parity-p2-screens';
+export default function Page() {
+  return (
+    <>
+      <AddUserScreen />
+      <InviteUserForm />
+    </>
+  );
+}

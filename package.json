@@ -1,6 +1,6 @@
 {
   "name": "openpress",
-  "version": "1.1.0",
+  "version": "1.2.0",
   "private": true,
   "description": "OpenPress - a modern, open-source WordPress alternative built with NestJS, Next.js and PostgreSQL",
   "license": "MIT AND GPL-2.0-or-later",
@@ -11,8 +11,8 @@
     "build": "turbo run build --filter=@openpress/api --filter=@openpress/web --filter=@openpress/plugin-sdk --filter=@openpress/theme-sdk",
     "build:api": "pnpm --filter @openpress/api build",
     "build:web": "pnpm --filter @openpress/web build",
-    "lint": "pnpm --filter @openpress/web lint && pnpm --filter @openpress/api lint && pnpm --filter @openpress/shared lint && pnpm --filter create-openpress build && node --check scripts/version.mjs && node --check scripts/local-postgres.mjs",
-    "typecheck": "pnpm --filter @openpress/api exec tsc --noEmit -p tsconfig.json && pnpm --filter @openpress/shared exec tsc --noEmit && pnpm --filter @openpress/web exec tsc --noEmit && pnpm --filter @openpress/plugin-sdk exec tsc --noEmit && pnpm --filter @openpress/theme-sdk exec tsc --noEmit && pnpm --filter @openpress/web exec tsc --noEmit --skipLibCheck --strict false --jsx react-jsx --module esnext --moduleResolution bundler --target es2022 --types node ../../packages/themes/default/src/index.tsx && pnpm --filter @openpress/web exec tsc --noEmit --skipLibCheck --strict false --module esnext --moduleResolution bundler --target es2022 --types node ../../playwright.config.ts ../../e2e/admin-session.spec.ts ../../e2e/extension-platform.spec.ts ../../e2e/parity-tranche.spec.ts ../../e2e/global-setup.ts",
+    "lint": "pnpm --filter @openpress/web lint && pnpm --filter @openpress/api lint && pnpm --filter @openpress/shared lint && pnpm --filter create-openpress build && node --check scripts/version.mjs && node --check scripts/local-postgres.mjs && node scripts/check-a11y.mjs",
+    "typecheck": "pnpm --filter @openpress/api exec tsc --noEmit -p tsconfig.json && pnpm --filter @openpress/shared exec tsc --noEmit && pnpm --filter @openpress/web exec tsc --noEmit && pnpm --filter @openpress/plugin-sdk exec tsc --noEmit && pnpm --filter @openpress/theme-sdk exec tsc --noEmit && pnpm --filter @openpress/web exec tsc --noEmit --skipLibCheck --strict false --jsx react-jsx --module esnext --moduleResolution bundler --target es2022 --types node --allowImportingTsExtensions ../../packages/themes/default/src/index.tsx && pnpm --filter @openpress/web exec tsc --noEmit --skipLibCheck --strict false --module esnext --moduleResolution bundler --target es2022 --types node ../../playwright.config.ts ../../e2e/admin-session.spec.ts ../../e2e/extension-platform.spec.ts ../../e2e/parity-tranche.spec.ts ../../e2e/global-setup.ts",
     "db:local": "node scripts/local-postgres.mjs",
     "db:migrate": "pnpm --filter @openpress/api db:migrate",
     "db:seed": "pnpm --filter @openpress/api db:seed",
@@ -20,7 +20,8 @@
     "test:e2e": "playwright test",
     "test:release": "node --test scripts/version.spec.mjs packages/create-openpress/cli.spec.mjs",
     "release:bump": "node scripts/version.mjs bump",
-    "audit": "pnpm audit --prod --audit-level high"
+    "audit": "pnpm audit --prod --audit-level high",
+    "check:a11y": "node scripts/check-a11y.mjs"
   },
   "devDependencies": {
     "@playwright/test": "^1.59.1",

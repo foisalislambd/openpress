@@ -114,6 +114,60 @@ node packages/create-openpress/bin/create-openpress.mjs pack ./harbor --out ./ha
 
 The sample themes in this repo are `examples/themes/harbor` and `examples/themes/harbor-child`.
 
+## Design system (global styles)
+
+Any engine may declare a `design` section and `variations` in theme.json.
+This is OpenPress's own design-system format (not WordPress theme.json):
+values are allowlist-sanitized, then served as CSS variables and element /
+per-block rules on every public page, and as presets in the editor
+inspector. Resolution order: legacy `tokens` -> theme `design` -> the
+owner's chosen style variation -> owner overrides from
+**Appearance -> Global styles** -> customizer accent/background/font.
+
+```json
+"design": {
+  "palette": [{ "slug": "accent", "name": "Accent", "value": "#0f6e8c" }],
+  "typography": {
+    "fontFamilies": [{ "slug": "serif", "name": "Serif", "stack": "Georgia, serif" }],
+    "fontSizes": [{ "slug": "large", "name": "Large", "value": "1.5rem" }],
+    "fontWeights": [{ "slug": "bold", "name": "Bold", "value": "700" }],
+    "lineHeights": [{ "slug": "relaxed", "name": "Relaxed", "value": "1.7" }],
+    "bodyFont": "serif",
+    "headingFont": "serif"
+  },
+  "spacing": [{ "slug": "medium", "name": "Medium", "value": "1rem" }],
+  "layout": { "contentWidth": "46rem", "wideWidth": "72rem" },
+  "elements": {
+    "h1": { "fontSize": "2.25rem" },
+    "link": { "textColor": "#0f6e8c" },
+    "button": { "backgroundColor": "#0f6e8c", "textColor": "#ffffff" }
+  },
+  "blocks": { "paragraph": { "lineHeight": "1.7" } }
+},
+"variations": [{
+  "id": "midnight",
+  "name": "Midnight",
+  "design": { "elements": { "body": { "backgroundColor": "#0b1220", "textColor": "#e2e8f0" } } },
+  "tokens": { "background": "#0b1220", "text": "#e2e8f0" }
+}]
+```
+
+Generated variables: `--op-color-<slug>`, `--op-font-family-<slug>`,
+`--op-font-size-<slug>`, `--op-font-weight-<slug>`,
+`--op-line-height-<slug>`, `--op-spacing-<slug>`, `--op-layout-content`,
+`--op-layout-wide`, plus `--op-font` / `--op-font-heading` for the chosen
+body/heading families. Per-block defaults target `.op-block-<type>`.
+Child themes layer their design over the parent's; variations merge by id.
+
+**Font library:** owners upload woff2/woff/ttf/otf (max 5 MB, magic-byte
+checked) in Appearance -> Global styles. Files are served from
+`/api/fonts/<id>/file` with immutable cache headers and generated
+`@font-face` rules; uploaded families join the body/heading font lists.
+Themes declare family stacks only — font files never load from a stack.
+
+`GET /api/design` returns the resolved design, variations, fonts and the
+generated stylesheet for the active theme.
+
 ## react-v1 (full-code theme)
 
 Write your own React components — any folder structure, own block renderer, own CSS.

@@ -44,6 +44,15 @@ class PostTypeDto {
   @IsOptional()
   @IsArray()
   supports?: string[];
+
+  @IsOptional()
+  @IsObject()
+  capabilities?: Record<string, string>;
+
+  @IsOptional()
+  @IsString()
+  @MaxLength(61)
+  rewriteBase?: string;
 }
 
 class TaxonomyDto {
@@ -70,6 +79,15 @@ class TaxonomyDto {
   @IsOptional()
   @IsArray()
   postTypes?: string[];
+
+  @IsOptional()
+  @IsObject()
+  capabilities?: Record<string, string>;
+
+  @IsOptional()
+  @IsString()
+  @MaxLength(61)
+  rewriteBase?: string;
 }
 
 class TermDto {
@@ -134,6 +152,15 @@ class PatternDto {
   @IsOptional()
   @IsBoolean()
   synced?: boolean;
+
+  @IsOptional()
+  @IsString()
+  @MaxLength(80)
+  category?: string;
+
+  /** String array or comma-separated string; normalized in the service. */
+  @IsOptional()
+  keywords?: unknown;
 }
 
 @Controller('modeling')
@@ -238,7 +265,10 @@ export class ModelingController {
     const settings = await this.settings.getAll();
     const themeId = String(settings.activeTheme || '');
     if (!themeId || themeId === 'default') return stored;
-    let manifest: { id: string; patterns?: { name: string; title: string; blocks?: unknown[] }[] };
+    let manifest: {
+      id: string;
+      patterns?: { name: string; title: string; blocks?: unknown[]; category?: string; keywords?: string[] }[];
+    };
     try {
       manifest = this.themes.resolved(themeId);
     } catch {
@@ -249,6 +279,8 @@ export class ModelingController {
       title: pattern.title,
       content: Array.isArray(pattern.blocks) ? pattern.blocks : [],
       synced: false,
+      category: typeof pattern.category === 'string' ? pattern.category : '',
+      keywords: Array.isArray(pattern.keywords) ? pattern.keywords : [],
       source: 'theme',
     }));
     return [...extras, ...stored];
@@ -257,7 +289,13 @@ export class ModelingController {
   @Post('patterns')
   async createPattern(@Body() dto: PatternDto, @CurrentUser() user: JwtPayload) {
     await this.assertPatternWrite(user, Boolean(dto.synced));
-    return this.modeling.createPattern({ title: dto.title ?? '', content: dto.content, synced: dto.synced });
+    return this.modeling.createPattern({
+      title: dto.title ?? '',
+      content: dto.content,
+      synced: dto.synced,
+      category: dto.category,
+      keywords: dto.keywords,
+    });
   }
 
   @Patch('patterns/:id')
@@ -272,5 +310,26 @@ export class ModelingController {
     const existing = await this.modeling.getPattern(id);
     await this.assertPatternWrite(user, Boolean(existing?.synced));
     return this.modeling.deletePattern(id);
+  }
+}
+
+/** Public custom-taxonomy archive data for /taxonomy/:taxonomy/:term. */
+@Controller('taxonomy')
+export class TaxonomyArchiveController {
+  constructor(private modeling: ModelingService) {}
+
+  @Get(':taxonomy/:term/archive')
+  archive(
+    @Param('taxonomy') taxonomy: string,
+    @Param('term') term: string,
+    @Query('page') page?: string,
+    @Query('perPage') perPage?: string,
+  ) {
+    return this.modeling.termArchive(
+      taxonomy,
+      term,
+      Number(page) || 1,
+      Number(perPage) || 10,
+    );
   }
 }

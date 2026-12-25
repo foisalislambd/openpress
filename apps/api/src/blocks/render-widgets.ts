@@ -1,4 +1,13 @@
 import { registerServerBlock } from './render-types';
+import { DYNAMIC_BLOCK_NAMES } from '../dynamic-blocks/dynamic-names';
+
+// Dynamic blocks render on the server at decoration time
+// (DynamicBlocksService.expand replaces them with html blocks).
+// Registering placeholder renderers here is what lets validateBlocks
+// accept them on save; serializing an unexpanded one yields nothing.
+for (const name of DYNAMIC_BLOCK_NAMES) {
+  registerServerBlock(name, () => '');
+}
 
 registerServerBlock('embed', (block, ctx) => {
   const href = ctx.url(String(block.props?.url ?? ''));

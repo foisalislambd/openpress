@@ -5,6 +5,7 @@
 
 import { compileMetaQuery, compileTaxQuery, MetaClause, MetaGroup, TaxGroup } from '../query/meta-tax-query';
 import { ContentQueryError } from '../query/query-error';
+import { normalizeSortDirection, pickOrderby } from '../core/list-sort';
 import { libraryScopeSql } from './content-access';
 
 export { ContentQueryError };
@@ -19,6 +20,10 @@ export interface ContentQueryInput {
   status?: string | string[];
   visibility?: string | string[];
   authorId?: string;
+  /** Post format filter (standard/aside/gallery/...). */
+  format?: string;
+  /** Page hierarchy filter: parent page id, or '0'/'none' for top level. */
+  parentId?: string;
   search?: string;
   category?: string | string[];
   tag?: string | string[];
@@ -29,9 +34,19 @@ export interface ContentQueryInput {
   before?: string;
   /** YYYYMM, matched against publish, schedule, or create time. */
   month?: string;
+  /** Date-archive filter (UTC): year, optional month 1-12, optional day. */
+  year?: string | number;
+  archiveMonth?: string | number;
+  day?: string | number;
+  /** WordPress `m` archive param: YYYYMM or YYYYMMDD. */
+  m?: string;
   dateColumn?: 'publishedAt' | 'createdAt' | 'updatedAt';
-  orderBy?: 'date' | 'title' | 'modified' | 'relevance';
-  order?: 'ASC' | 'DESC';
+  /** Whitelisted sort key; unknown values fall back to the default sort. */
+  orderBy?: string;
+  /** Alias of orderBy (WordPress spelling). */
+  orderby?: string;
+  /** `asc` / `desc` in any case; unknown values fall back to DESC. */
+  order?: string;
   sticky?: 'only' | 'exclude';
   publicOnly?: boolean;
   /** Library viewer: restricts non-public rows to own/editor-visible content. */
@@ -121,23 +136,66 @@ export function buildContentQuery(input: ContentQueryInput): BuiltContentQuery {
     add('c."authorId" = $?', input.authorId);
   }
 
+  if (input.format) {
+    if (
+      !['standard', 'aside', 'gallery', 'link', 'image', 'quote', 'status', 'video', 'audio', 'chat'].includes(
+        input.format,
+      )
+    ) {
+      throw new ContentQueryError('Invalid post format');
+    }
+    add('c.format = $?', input.format);
+  }
+
+  if (input.parentId) {
+    if (input.parentId === '0' || input.parentId === 'none') {
+      clauses.push('c."parentId" IS NULL');
+    } else {
+      if (!/^[A-Za-z0-9_-]{1,64}$/.test(input.parentId)) throw new ContentQueryError('Invalid parent');
+      add('c."parentId" = $?', input.parentId);
+    }
+  }
+
   let searchParam: number | null = null;
   if (input.search?.trim()) {
     if (input.search.length > 200) throw new ContentQueryError('Search is too long');
     const like = `%${input.search.replace(/[\\%_]/g, (char) => `\\${char}`)}%`;
     const text = input.search.replace(/[^\p{L}\p{N}\s]+/gu, ' ').trim();
+    // Body text (searchText/searchVector, maintained by the 013 trigger)
+    // only matches where the viewer may read the body: public rows, or
+    // library rows the viewer owns / may edit. A password or private
+    // body must never become a search oracle.
+    const pushParam = (value: unknown) => {
+      params.push(value);
+      return `$${params.length}`;
+    };
+    const likeParam = pushParam(like);
+    let bodyGuard = `c.visibility = 'PUBLIC'`;
+    if (!input.publicOnly && input.viewer) {
+      const viewer = input.viewer;
+      if (viewer.editOthers && viewer.editPages) {
+        bodyGuard = 'TRUE';
+      } else {
+        const parts = [`c.visibility = 'PUBLIC'`, `c."authorId" = ${pushParam(viewer.userId)}`];
+        if (viewer.editOthers) parts.push(`c.type <> 'PAGE'`);
+        if (viewer.editPages) parts.push(`c.type = 'PAGE'`);
+        bodyGuard = `(${parts.join(' OR ')})`;
+      }
+    }
     if (text) {
-      add(
-        `(c.title ILIKE $? ESCAPE '\\' OR c.excerpt ILIKE $? ESCAPE '\\'
-          OR to_tsvector('english', coalesce(c.title, '') || ' ' || coalesce(c.excerpt, ''))
-             @@ plainto_tsquery('english', $?))`,
-        like,
-        like,
-        text,
+      const textParam = pushParam(text);
+      clauses.push(
+        `(c.title ILIKE ${likeParam} ESCAPE '\\' OR c.excerpt ILIKE ${likeParam} ESCAPE '\\'
+          OR (${bodyGuard} AND (coalesce(c."searchVector", ''::tsvector)
+                @@ plainto_tsquery('english', ${textParam})
+              OR c."searchText" ILIKE ${likeParam} ESCAPE '\\')))`,
       );
       searchParam = params.length;
     } else {
-      add(`(c.title ILIKE $? ESCAPE '\\' OR c.excerpt ILIKE $? ESCAPE '\\')`, like, like);
+      clauses.push(
+        `(c.title ILIKE ${likeParam} ESCAPE '\\' OR c.excerpt ILIKE ${likeParam} ESCAPE '\\'
+          OR (${bodyGuard} AND c."searchText" ILIKE ${likeParam} ESCAPE '\\'))`,
+      );
     }
   }
 
@@ -177,6 +235,21 @@ export function buildContentQuery(input: ContentQueryInput): BuiltContentQuery {
       input.month,
     );
   }
+  const archive = parseDateArchive({
+    year: input.year,
+    month: input.archiveMonth,
+    day: input.day,
+    m: input.m,
+  });
+  if (archive) {
+    // Public archives filter on publish time; the library falls back to
+    // schedule/create time so drafts still land in their month.
+    const expr = input.publicOnly
+      ? `c."${column}"`
+      : `coalesce(c."publishedAt", c."scheduledAt", c."createdAt")`;
+    add(`${expr} >= $?::timestamptz`, archive.after);
+    add(`${expr} < $?::timestamptz`, archive.before);
+  }
 
   if (input.sticky === 'only') clauses.push('c.sticky = true');
   if (input.sticky === 'exclude') clauses.push('c.sticky = false');
@@ -201,19 +274,103 @@ export function buildContentQuery(input: ContentQueryInput): BuiltContentQuery {
   };
 }
 
+/**
+ * Whitelisted sort keys -> fixed SQL expressions. Raw `orderby` input is
+ * only a lookup key here, never SQL text. `author` needs the `users u`
+ * join the list query already performs. Unknown keys fall back to the
+ * default sort (sticky-first publish date publicly, publish date in the
+ * library, relevance for search).
+ */
+export const CONTENT_SORT_COLUMNS: Record<string, string> = {
+  title: 'c.title',
+  date: 'c."publishedAt"',
+  published: 'c."publishedAt"',
+  updated: 'c."updatedAt"',
+  modified: 'c."updatedAt"',
+  created: 'c."createdAt"',
+  author: 'lower(u.name)',
+  status: 'c.status::text',
+  menuorder: 'c."menuOrder"',
+  menu_order: 'c."menuOrder"',
+};
+
 function orderClause(input: ContentQueryInput, searchParam: number | null) {
-  if (!input.orderBy && !input.publicOnly) {
-    return `ORDER BY c."publishedAt" DESC NULLS FIRST, c."createdAt" DESC`;
+  const requested = pickOrderby(input.orderby, input.orderBy)?.trim().toLowerCase();
+  const explicit =
+    requested !== undefined &&
+    Object.prototype.hasOwnProperty.call(CONTENT_SORT_COLUMNS, requested);
+  const dir = normalizeSortDirection(input.order) ?? (requested === 'menuorder' || requested === 'menu_order' ? 'ASC' : 'DESC');
+  if (searchParam && (!explicit || requested === 'relevance')) {
+    // Ranked search by default. Non-public bodies contribute nothing to
+    // the rank either (same oracle guard as the match clause).
+    return `ORDER BY ts_rank(
+        CASE WHEN c.visibility = 'PUBLIC' THEN coalesce(c."searchVector", ''::tsvector)
+             ELSE to_tsvector('english', coalesce(c.title, '') || ' ' || coalesce(c.excerpt, '')) END,
+        plainto_tsquery('english', $${searchParam})) DESC,
+      c."publishedAt" DESC NULLS LAST, c.id ASC`;
   }
-  const dir = input.order === 'ASC' ? 'ASC' : 'DESC';
-  const sticky = input.publicOnly && !input.orderBy ? 'c.sticky DESC, ' : '';
-  if (input.orderBy === 'title') return `ORDER BY ${sticky}c.title ${dir}, c.id ASC`;
-  if (input.orderBy === 'modified') return `ORDER BY ${sticky}c."updatedAt" ${dir}, c.id ASC`;
-  if (input.orderBy === 'relevance' && searchParam) {
-    return `ORDER BY ${sticky}ts_rank(to_tsvector('english', coalesce(c.title, '') || ' ' || coalesce(c.excerpt, '')), plainto_tsquery('english', $${searchParam})) DESC, c."publishedAt" DESC NULLS LAST`;
+  if (explicit) {
+    const column = CONTENT_SORT_COLUMNS[requested as string];
+    const nulls =
+      requested === 'date' || requested === 'published'
+        ? input.publicOnly
+          ? ' NULLS LAST'
+          : ' NULLS FIRST'
+        : '';
+    return `ORDER BY ${column} ${dir}${nulls}, c.id ASC`;
   }
-  const nulls = input.publicOnly ? 'NULLS LAST' : 'NULLS FIRST';
-  return `ORDER BY ${sticky}c."publishedAt" ${dir} ${nulls}, c."createdAt" ${dir}`;
+  if (!input.publicOnly) {
+    return `ORDER BY c."publishedAt" ${dir} NULLS FIRST, c."createdAt" ${dir}`;
+  }
+  return `ORDER BY c.sticky DESC, c."publishedAt" ${dir} NULLS LAST, c."createdAt" ${dir}`;
+}
+
+/**
+ * Parse a date-archive filter into a half-open UTC range
+ * [after, before). Accepts year (+ month 1-12 + day) or the WordPress
+ * `m` param (YYYYMM / YYYYMMDD). Returns null when no archive param is
+ * present; throws ContentQueryError on out-of-range or impossible dates.
+ */
+export function parseDateArchive(input: {
+  year?: string | number;
+  month?: string | number;
+  day?: string | number;
+  m?: string;
+}): { after: string; before: string } | null {
+  let { year, month, day } = input;
+  if (input.m !== undefined && input.m !== '') {
+    if (!/^\d{6}(\d{2})?$/.test(input.m)) throw new ContentQueryError('Invalid date archive');
+    year = input.m.slice(0, 4);
+    month = input.m.slice(4, 6);
+    if (input.m.length === 8) day = input.m.slice(6, 8);
+  }
+  const has = (value: string | number | undefined) => value !== undefined && value !== '';
+  if (!has(year) && !has(month) && !has(day)) return null;
+  if (!has(year)) throw new ContentQueryError('Date archive month/day requires a year');
+  if (has(day) && !has(month)) throw new ContentQueryError('Date archive day requires a month');
+  const y = archivePart(year, 'year');
+  const mo = has(month) ? archivePart(month, 'month') : undefined;
+  const d = has(day) ? archivePart(day, 'day') : undefined;
+  if (y < 1900 || y > 2100) throw new ContentQueryError('Invalid archive year');
+  if (mo !== undefined && (mo < 1 || mo > 12)) throw new ContentQueryError('Invalid archive month');
+  if (d !== undefined) {
+    const daysInMonth = new Date(Date.UTC(y, mo as number, 0)).getUTCDate();
+    if (d < 1 || d > daysInMonth) throw new ContentQueryError('Invalid archive day');
+  }
+  const start = Date.UTC(y, (mo ?? 1) - 1, d ?? 1);
+  const end =
+    d !== undefined
+      ? Date.UTC(y, (mo as number) - 1, d + 1)
+      : mo !== undefined
+        ? Date.UTC(y, mo, 1)
+        : Date.UTC(y + 1, 0, 1);
+  return { after: new Date(start).toISOString(), before: new Date(end).toISOString() };
+}
+
+function archivePart(value: string | number | undefined, label: string): number {
+  const text = String(value).trim();
+  if (!/^\d{1,4}$/.test(text)) throw new ContentQueryError(`Invalid archive ${label}`);
+  return Number(text);
 }
 
 function asList(value: string | string[] | undefined) {

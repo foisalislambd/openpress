@@ -28,6 +28,18 @@ import {
   writeNew,
 } from './lib/scaffold.mjs';
 import { zipStore } from './lib/zip.mjs';
+import {
+  SiteCliError,
+  buildAuthHeaders,
+  buildRequest,
+  normalizeApiBase,
+  parseOptionValue,
+  parseSiteArgs,
+  planSearchReplace,
+  resolveSiteConfig,
+  runSiteCommand,
+  siteMain,
+} from './lib/site-cli.mjs';
 
 const here = dirname(fileURLToPath(import.meta.url));
 const repoRoot = join(here, '../..');
@@ -528,4 +540,405 @@ test('cancellation leaves a pre-existing empty directory in place', async () => 
     (error) => error.code === 'CANCELLED',
   );
   assert.equal(exists(dest), true);
+});
+
+// ---- site operations CLI (lib/site-cli.mjs) ----
+
+const SITE_ENV = { OPENPRESS_URL: 'http://localhost:4000', OPENPRESS_API_KEY: 'opk_testsecret123' };
+
+function fakeFetch(routes) {
+  const calls = [];
+  const fetchImpl = async (url, init = {}) => {
+    const parsed = new URL(url);
+    const call = {
+      url,
+      path: parsed.pathname + parsed.search,
+      method: init.method ?? 'GET',
+      headers: init.headers ?? {},
+      body: typeof init.body === 'string' ? JSON.parse(init.body) : init.body,
+    };
+    calls.push(call);
+    for (const [method, pattern, reply] of routes) {
+      const matches = pattern instanceof RegExp ? pattern.test(call.path) : call.path === pattern;
+      if (call.method === method && matches) {
+        const { status = 200, body = null } = typeof reply === 'function' ? reply(call) : reply;
+        return new Response(body === null ? '' : JSON.stringify(body), {
+          status,
+          headers: { 'content-type': 'application/json' },
+        });
+      }
+    }
+    return new Response(JSON.stringify({ message: `no fake route for ${call.method} ${call.path}` }), {
+      status: 404,
+      headers: { 'content-type': 'application/json' },
+    });
+  };
+  return { calls, fetchImpl };
+}
+
+function siteIo() {
+  const out = [];
+  const err = [];
+  return {
+    out,
+    err,
+    log: (message) => out.push(String(message)),
+    error: (message) => err.push(String(message)),
+  };
+}
+
+test('site: parseSiteArgs routes commands and rejects bad usage', () => {
+  assert.deepEqual(parseSiteArgs(['plugin', 'list', '--json']).command, 'plugin list');
+  assert.deepEqual(parseSiteArgs(['search-replace', 'a', 'b']).flags.apply, undefined);
+  assert.equal(parseSiteArgs(['content', 'list', '--type', 'post']).flags.type, 'POST');
+  assert.equal(parseSiteArgs(['--help']).command, 'help');
+  assert.throws(() => parseSiteArgs(['plugin', 'frobnicate']), /Unknown command/);
+  assert.throws(() => parseSiteArgs(['plugin', 'activate']), /Usage: openpress plugin activate/);
+  assert.throws(() => parseSiteArgs(['plugin', 'list', '--apply']), /does not apply/);
+  assert.throws(() => parseSiteArgs(['search-replace', 'same', 'same']), /identical/);
+  assert.throws(() => parseSiteArgs(['search-replace', 'a', 'b', '--apply', '--dry-run']), /either --apply or --dry-run/);
+  assert.throws(() => parseSiteArgs(['cron', 'run', 'some-hook']), /Usage: openpress cron run/);
+  assert.throws(() => parseSiteArgs(['content', 'list', '--status', 'NOPE']), /--status must be one of/);
+  assert.throws(() => parseSiteArgs(['plugin', 'list', '--bogus']), /Unknown option/);
+  try {
+    parseSiteArgs(['bogus']);
+    assert.fail('should have thrown');
+  } catch (error) {
+    assert.equal(error.exitCode, 2);
+  }
+});
+
+test('site: URL normalization and auth headers', () => {
+  assert.equal(normalizeApiBase('http://localhost:4000'), 'http://localhost:4000/api');
+  assert.equal(normalizeApiBase('https://example.com/api/'), 'https://example.com/api');
+  assert.equal(normalizeApiBase('https://example.com/blog'), 'https://example.com/blog/api');
+  assert.throws(() => normalizeApiBase('ftp://example.com'), /http/);
+  assert.throws(() => normalizeApiBase('http://user:pass@example.com'), /credentials/);
+  assert.deepEqual(buildAuthHeaders({ OPENPRESS_API_KEY: 'opk_abc' }), { authorization: 'Bearer opk_abc' });
+  assert.deepEqual(buildAuthHeaders({ OPENPRESS_USER: 'admin', OPENPRESS_APP_PASSWORD: 'pw' }), {
+    authorization: `Basic ${Buffer.from('admin:pw').toString('base64')}`,
+  });
+  assert.equal(buildAuthHeaders({}), null);
+  assert.throws(() => buildAuthHeaders({ OPENPRESS_API_KEY: 'not-a-key' }), /opk_/);
+  assert.throws(() => buildAuthHeaders({ OPENPRESS_USER: 'admin' }), /both/);
+  assert.throws(
+    () => buildAuthHeaders({ OPENPRESS_API_KEY: 'opk_abc', OPENPRESS_USER: 'a', OPENPRESS_APP_PASSWORD: 'b' }),
+    /either/,
+  );
+  const config = resolveSiteConfig(SITE_ENV, {});
+  const { url, init } = buildRequest(config, 'GET', '/content', { query: { page: 2, search: '' } });
+  assert.equal(url, 'http://localhost:4000/api/content?page=2');
+  assert.equal(init.headers.authorization, 'Bearer opk_testsecret123');
+});
+
+test('site: plugin list/activate/deactivate use list + toggle idempotently', async () => {
+  const plugins = [
+    { id: 'hello', name: 'Hello', version: '1.0.0', enabled: false, loaded: false },
+    { id: 'world', name: 'World', version: '2.0.0', enabled: true, loaded: true },
+  ];
+  const { calls, fetchImpl } = fakeFetch([
+    ['GET', '/api/plugins', { body: plugins }],
+    ['PATCH', '/api/plugins/hello/toggle', { body: { id: 'hello', enabled: true, loaded: true } }],
+  ]);
+  const io = siteIo();
+  await siteMain(['plugin', 'list'], io, { env: SITE_ENV, fetch: fetchImpl });
+  assert.match(io.out.join('\n'), /hello\s+Hello\s+1\.0\.0\s+no/);
+  assert.equal(calls[0].headers.authorization, 'Bearer opk_testsecret123');
+
+  const activated = await runSiteCommand(parseSiteArgs(['plugin', 'activate', 'hello']), {
+    env: SITE_ENV,
+    fetch: fetchImpl,
+  });
+  assert.equal(activated.data.changed, true);
+  // Already active: no second toggle call.
+  const before = calls.length;
+  const again = await runSiteCommand(parseSiteArgs(['plugin', 'activate', 'world']), {
+    env: SITE_ENV,
+    fetch: fetchImpl,
+  });
+  assert.equal(again.data.changed, false);
+  assert.equal(calls.filter((c) => c.method === 'PATCH').length, 1);
+  assert.equal(calls.length, before + 1); // only the list read
+  await assert.rejects(
+    () => runSiteCommand(parseSiteArgs(['plugin', 'activate', 'missing']), { env: SITE_ENV, fetch: fetchImpl }),
+    /not installed/,
+  );
+  await assert.rejects(
+    () => runSiteCommand(parseSiteArgs(['plugin', 'delete', 'hello']), { env: SITE_ENV, fetch: fetchImpl }),
+    /--yes/,
+  );
+});
+
+test('site: plugin install-zip stages then commits multipart', async () => {
+  const { calls, fetchImpl } = fakeFetch([
+    [
+      'POST',
+      '/api/plugins/stage',
+      { body: { token: 'tok-1', manifest: { id: 'hello', version: '1.0.0' }, signatureStatus: 'unsigned', permissions: [] } },
+    ],
+    ['POST', '/api/plugins/stage/tok-1/commit', { body: { id: 'hello', version: '1.0.0' } }],
+  ]);
+  const result = await runSiteCommand(parseSiteArgs(['plugin', 'install-zip', '/tmp/hello.zip']), {
+    env: SITE_ENV,
+    fetch: fetchImpl,
+    readFile: () => Buffer.from('PK fake zip'),
+  });
+  assert.match(result.human, /Installed plugin hello 1\.0\.0/);
+  assert.equal(calls[0].body instanceof FormData, true);
+  assert.equal(calls[0].headers['content-type'], undefined);
+  assert.equal(calls[1].path, '/api/plugins/stage/tok-1/commit');
+  await assert.rejects(
+    () =>
+      runSiteCommand(parseSiteArgs(['plugin', 'install-zip', '/tmp/hello.tar']), {
+        env: SITE_ENV,
+        fetch: fetchImpl,
+        readFile: () => Buffer.from('x'),
+      }),
+    /\.zip/,
+  );
+});
+
+test('site: theme list marks active, activate writes activeTheme option', async () => {
+  const { calls, fetchImpl } = fakeFetch([
+    ['GET', '/api/themes/installed', { body: [{ id: 'harbor', name: 'Harbor', version: '1.0.0' }] }],
+    ['GET', '/api/settings', { body: { activeTheme: 'harbor', siteTitle: 'Site' } }],
+    ['PUT', '/api/settings/option', { body: { key: 'activeTheme', value: 'default' } }],
+  ]);
+  const list = await runSiteCommand(parseSiteArgs(['theme', 'list']), { env: {}, fetch: fetchImpl });
+  assert.equal(list.data.activeTheme, 'harbor');
+  assert.match(list.human, /harbor\s+Harbor\s+1\.0\.0\s+yes/);
+  assert.match(list.human, /default\s+Default \(built-in\)/);
+  const activated = await runSiteCommand(parseSiteArgs(['theme', 'activate', 'default']), {
+    env: SITE_ENV,
+    fetch: fetchImpl,
+  });
+  assert.match(activated.human, /Active theme is now default/);
+  assert.deepEqual(calls.at(-1).body, { key: 'activeTheme', value: 'default' });
+  await assert.rejects(
+    () => runSiteCommand(parseSiteArgs(['theme', 'activate', 'nope']), { env: SITE_ENV, fetch: fetchImpl }),
+    /not installed/,
+  );
+});
+
+test('site: user create invites without a password and never prints one', async () => {
+  const { calls, fetchImpl } = fakeFetch([
+    ['POST', '/api/users', (call) => ({ body: { id: 'u1', email: call.body.email, role: call.body.role ?? 'AUTHOR' } })],
+    ['GET', /^\/api\/users\?/, { body: { items: [{ id: 'u9', email: 'ada@example.com', name: 'Ada', role: 'EDITOR' }], total: 1, page: 1, perPage: 50, totalPages: 1 } }],
+    ['PATCH', '/api/users/u9', { body: { id: 'u9', email: 'ada@example.com' } }],
+  ]);
+  const invited = await runSiteCommand(
+    parseSiteArgs(['user', 'create', 'ada@example.com', '--name', 'Ada', '--role', 'editor']),
+    { env: SITE_ENV, fetch: fetchImpl },
+  );
+  assert.deepEqual(calls[0].body, { email: 'ada@example.com', name: 'Ada', role: 'EDITOR', invite: true });
+  assert.match(invited.human, /invited by email/);
+
+  const env = { ...SITE_ENV, OPENPRESS_NEW_PASSWORD: 'correct horse battery' };
+  const reset = await runSiteCommand(parseSiteArgs(['user', 'reset-password', 'ada@example.com']), {
+    env,
+    fetch: fetchImpl,
+  });
+  assert.deepEqual(calls.at(-1).body, { password: 'correct horse battery' });
+  assert.doesNotMatch(reset.human, /correct horse/);
+  await assert.rejects(
+    () => runSiteCommand(parseSiteArgs(['user', 'reset-password', 'u9']), { env: SITE_ENV, fetch: fetchImpl }),
+    /OPENPRESS_NEW_PASSWORD/,
+  );
+});
+
+test('site: option get/set typing and private-key honesty', async () => {
+  assert.equal(parseOptionValue('10'), 10);
+  assert.equal(parseOptionValue('10', 'string'), '10');
+  assert.equal(parseOptionValue('true'), true);
+  assert.deepEqual(parseOptionValue('{"a":1}'), { a: 1 });
+  assert.equal(parseOptionValue('Hello'), 'Hello');
+  const { calls, fetchImpl } = fakeFetch([
+    ['GET', '/api/settings', { body: { siteTitle: 'My Site', postsPerPage: 10 } }],
+    ['GET', '/api/settings/registry', { body: [{ key: 'adminEmail', defaultValue: '' }] }],
+    ['PUT', '/api/settings/option', (call) => ({ body: { key: call.body.key, value: call.body.value } })],
+  ]);
+  const got = await runSiteCommand(parseSiteArgs(['option', 'get', 'siteTitle']), { env: {}, fetch: fetchImpl });
+  assert.equal(got.human, 'My Site');
+  await assert.rejects(
+    () => runSiteCommand(parseSiteArgs(['option', 'get', 'adminEmail']), { env: SITE_ENV, fetch: fetchImpl }),
+    /not exposed/,
+  );
+  await assert.rejects(
+    () => runSiteCommand(parseSiteArgs(['option', 'get', 'nope']), { env: SITE_ENV, fetch: fetchImpl }),
+    /not registered/,
+  );
+  const set = await runSiteCommand(parseSiteArgs(['option', 'set', 'postsPerPage', '25']), {
+    env: SITE_ENV,
+    fetch: fetchImpl,
+  });
+  assert.deepEqual(calls.at(-1).body, { key: 'postsPerPage', value: 25 });
+  assert.equal(set.human, 'postsPerPage = 25');
+});
+
+test('site: cron, maintenance, backup step-up and health', async () => {
+  const { calls, fetchImpl } = fakeFetch([
+    ['GET', '/api/cron', { body: [{ id: 'c1', hook: 'publish_due', nextRunAt: '2026-01-01T00:00:00Z', intervalSeconds: 60, attempts: 0, lastError: null }] }],
+    ['POST', '/api/cron/run', { body: { ran: 2 } }],
+    ['GET', '/api/ops/maintenance', { body: { enabled: false, message: 'x', retryAfterSeconds: 3600, bypass: false } }],
+    ['POST', '/api/ops/maintenance', (call) => ({ body: { enabled: call.body.enabled, message: call.body.message ?? 'm', retryAfterSeconds: 3600 } })],
+    ['POST', '/api/ops/backup', { body: { id: 'b1', kind: 'manual', sizeBytes: 1234, createdAt: '2026-01-01T00:00:00Z' } }],
+    ['GET', '/api/health', { body: { ok: true, service: 'openpress-api' } }],
+    ['GET', '/api/ops/health/checks', { body: { status: 'good', checks: [{ id: 'database', label: 'Database', status: 'good', detail: 'PostgreSQL responded.' }] } }],
+  ]);
+  const cron = await runSiteCommand(parseSiteArgs(['cron', 'list']), { env: SITE_ENV, fetch: fetchImpl });
+  assert.match(cron.human, /publish_due/);
+  const ran = await runSiteCommand(parseSiteArgs(['cron', 'run']), { env: SITE_ENV, fetch: fetchImpl });
+  assert.match(ran.human, /Ran 2 due/);
+  const on = await runSiteCommand(parseSiteArgs(['maintenance', 'on', '--message', 'Back soon', '--retry-after', '600']), {
+    env: SITE_ENV,
+    fetch: fetchImpl,
+  });
+  assert.deepEqual(calls.find((c) => c.path === '/api/ops/maintenance' && c.method === 'POST').body, {
+    enabled: true,
+    message: 'Back soon',
+    retryAfterSeconds: 600,
+  });
+  assert.match(on.human, /Maintenance mode is ON/);
+  await assert.rejects(
+    () => runSiteCommand(parseSiteArgs(['backup', 'create']), { env: SITE_ENV, fetch: fetchImpl }),
+    /step-up/,
+  );
+  const backup = await runSiteCommand(parseSiteArgs(['backup', 'create']), {
+    env: { ...SITE_ENV, OPENPRESS_TOTP_CODE: '123456' },
+    fetch: fetchImpl,
+  });
+  assert.deepEqual(calls.at(-1).body, { code: '123456' });
+  assert.match(backup.human, /Created backup b1/);
+  assert.doesNotMatch(backup.human, /123456/);
+  const io = siteIo();
+  await siteMain(['health', '--json'], io, { env: SITE_ENV, fetch: fetchImpl });
+  const parsed = JSON.parse(io.out.join('\n'));
+  assert.equal(parsed.health.ok, true);
+  assert.equal(parsed.checks.status, 'good');
+});
+
+test('site: content export paginates and refuses to overwrite', async () => {
+  const page = (items, totalPages) => ({ body: { items, total: 3, page: 1, perPage: 100, totalPages } });
+  const { calls, fetchImpl } = fakeFetch([
+    ['GET', /page=1/, page([{ id: '1' }, { id: '2' }], 2)],
+    ['GET', /page=2/, page([{ id: '3' }], 2)],
+  ]);
+  const written = [];
+  const result = await runSiteCommand(parseSiteArgs(['content', 'export', '/tmp/out.json', '--type', 'POST']), {
+    env: SITE_ENV,
+    fetch: fetchImpl,
+    exists: () => false,
+    writeFile: (file, text) => written.push([file, text]),
+  });
+  assert.equal(result.data.total, 3);
+  assert.equal(JSON.parse(written[0][1]).items.length, 3);
+  assert.match(calls[0].path, /type=POST/);
+  await assert.rejects(
+    () =>
+      runSiteCommand(parseSiteArgs(['content', 'export', '/tmp/out.json']), {
+        env: SITE_ENV,
+        fetch: fetchImpl,
+        exists: () => true,
+        writeFile: () => {},
+      }),
+    /already exists/,
+  );
+});
+
+test('site: search-replace is a dry run by default and applies on --apply', async () => {
+  const items = [
+    {
+      id: '1',
+      slug: 'hello',
+      type: 'POST',
+      title: 'Old brand news',
+      excerpt: 'Old brand',
+      blocks: [{ type: 'paragraph', text: 'Visit Old brand and Old brand again' }],
+      seo: { description: 'Old brand' },
+    },
+    { id: '2', slug: 'secret', type: 'POST', title: 'Old brand', passwordRequired: true, blocks: [] },
+    { id: '3', slug: 'plain', type: 'PAGE', title: 'Nothing here', blocks: [] },
+  ];
+  const plan = planSearchReplace(items, 'Old brand', 'New brand');
+  assert.equal(plan.totalOccurrences, 5);
+  assert.equal(plan.skipped, 1);
+  assert.equal(plan.changes[0].patch.title, 'New brand news');
+  assert.equal(items[0].title, 'Old brand news'); // input not mutated
+
+  const { calls, fetchImpl } = fakeFetch([
+    ['GET', /^\/api\/content\?/, { body: { items, total: 3, page: 1, perPage: 100, totalPages: 1 } }],
+    ['PATCH', '/api/content/1', { body: { id: '1' } }],
+  ]);
+  const dry = await runSiteCommand(parseSiteArgs(['search-replace', 'Old brand', 'New brand']), {
+    env: SITE_ENV,
+    fetch: fetchImpl,
+  });
+  assert.equal(dry.data.dryRun, true);
+  assert.match(dry.human, /Dry run: 5 occurrence\(s\) in 1 of 3/);
+  assert.equal(calls.filter((c) => c.method === 'PATCH').length, 0);
+
+  const applied = await runSiteCommand(parseSiteArgs(['search-replace', 'Old brand', 'New brand', '--apply']), {
+    env: SITE_ENV,
+    fetch: fetchImpl,
+  });
+  assert.equal(applied.data.applied, 1);
+  const patch = calls.find((c) => c.method === 'PATCH');
+  assert.equal(patch.body.blocks[0].text, 'Visit New brand and New brand again');
+  assert.equal('slug' in patch.body, false);
+});
+
+test('site: errors are clear, non-zero and never leak secrets', async () => {
+  const { fetchImpl } = fakeFetch([
+    ['GET', '/api/plugins', { status: 403, body: { message: 'API key scope does not allow this request' } }],
+  ]);
+  const io = siteIo();
+  await assert.rejects(
+    () => siteMain(['plugin', 'list'], io, { env: SITE_ENV, fetch: fetchImpl }),
+    (error) => {
+      assert.ok(error instanceof SiteCliError);
+      assert.match(error.message, /GET \/plugins failed \(403\)/);
+      assert.match(error.message, /scope/);
+      assert.doesNotMatch(error.message, /opk_testsecret123/);
+      return true;
+    },
+  );
+  // No credentials for an admin command: fail before any request.
+  await assert.rejects(
+    () => runSiteCommand(parseSiteArgs(['cron', 'list']), { env: {}, fetch: fetchImpl }),
+    /needs credentials/,
+  );
+  // Unreachable API.
+  await assert.rejects(
+    () =>
+      runSiteCommand(parseSiteArgs(['health']), {
+        env: {},
+        fetch: async () => {
+          throw new TypeError('fetch failed', { cause: new Error('ECONNREFUSED') });
+        },
+      }),
+    /Could not reach the OpenPress API at http:\/\/localhost:4000\/api.*ECONNREFUSED/,
+  );
+  // Cache flush calls the ops endpoint.
+  const flush = fakeFetch([
+    ['POST', /^\/api\/ops\/cache\/flush$/, { body: { flushed: true, transientsDeleted: 3 } }],
+  ]);
+  const flushed = await runSiteCommand(parseSiteArgs(['cache', 'flush']), {
+    env: SITE_ENV,
+    fetch: flush.fetchImpl,
+  });
+  assert.match(flushed.human, /3 transients deleted/);
+});
+
+test('site: --json list output is parseable and app-password auth is Basic', async () => {
+  const { calls, fetchImpl } = fakeFetch([
+    ['GET', /^\/api\/users\?/, { body: { items: [{ id: 'u1', email: 'a@example.com', name: 'A', role: 'ADMIN' }], total: 1, page: 1, perPage: 50, totalPages: 1 } }],
+  ]);
+  const io = siteIo();
+  await siteMain(['user', 'list', '--json'], io, {
+    env: { OPENPRESS_USER: 'admin', OPENPRESS_APP_PASSWORD: 'app pw' },
+    fetch: fetchImpl,
+  });
+  assert.equal(JSON.parse(io.out.join('\n')).items[0].email, 'a@example.com');
+  assert.equal(calls[0].headers.authorization, `Basic ${Buffer.from('admin:app pw').toString('base64')}`);
+  assert.doesNotMatch(io.out.join('\n'), /app pw/);
 });

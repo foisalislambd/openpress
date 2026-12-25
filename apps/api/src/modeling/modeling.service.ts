@@ -3,20 +3,158 @@ import { DbService } from '../db/db.service';
 import { newId } from '../db/ids';
 import { isFieldType, isMachineSlug } from '../cms/publishing';
 import { validateBlocks } from '../blocks/block-document';
+import { BLOCK_STYLE_KEYS } from '../blocks/block-styles';
 import { currentSiteId } from '../sites/site-context';
 import { findUniqueSlug } from '../db/slug';
 import { isUniqueViolation } from '../db/errors';
+import { HooksService, NOOP_HOOKS } from '../hooks/hooks.service';
 
 const RESERVED_TYPES = ['post', 'page', 'attachment', 'revision', 'nav_menu_item'];
 const RESERVED_TAXONOMIES = ['category', 'post_tag'];
 
+export function normalizePatternCategory(value: unknown): string {
+  return typeof value === 'string' ? value.trim().slice(0, 80) : '';
+}
+
+/** Keywords arrive as a string array or a comma-separated string. */
+export function normalizePatternKeywords(value: unknown): string[] {
+  const raw = Array.isArray(value)
+    ? value
+    : typeof value === 'string'
+      ? value.split(',')
+      : [];
+  const seen = new Set<string>();
+  const keywords: string[] = [];
+  for (const item of raw) {
+    if (typeof item !== 'string') continue;
+    const keyword = item.trim().slice(0, 60);
+    if (!keyword || seen.has(keyword.toLowerCase())) continue;
+    seen.add(keyword.toLowerCase());
+    keywords.push(keyword);
+    if (keywords.length >= 20) break;
+  }
+  return keywords;
+}
+
+/**
+ * Per-instance overrides for a synced pattern reference, stored as a
+ * JSON string in props.overrides: { [blockId]: { text?, props? } }.
+ * Only the text and an allowlist of props may be overridden — never
+ * html, patternId, or plugin block names — and the cloned pattern
+ * blocks are copied before anything is applied, so the stored
+ * pattern is never mutated.
+ */
+const OVERRIDABLE_PROPS = new Set<string>([
+  'align', 'anchor', 'className', 'level', 'url', 'href', 'src', 'alt',
+  'caption', 'label', 'text', 'title', 'buttonText', 'placeholder',
+  ...BLOCK_STYLE_KEYS,
+]);
+
+type PatternOverride = { text?: string; props?: Record<string, string | number | boolean> };
+
+export function parsePatternOverrides(raw: unknown): Map<string, PatternOverride> {
+  const overrides = new Map<string, PatternOverride>();
+  if (typeof raw !== 'string' || !raw || raw.length > 20_000) return overrides;
+  let parsed: unknown;
+  try {
+    parsed = JSON.parse(raw);
+  } catch {
+    return overrides;
+  }
+  if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) return overrides;
+  for (const [blockId, value] of Object.entries(parsed as Record<string, unknown>).slice(0, 100)) {
+    if (!blockId || blockId.length > 80 || !value || typeof value !== 'object') continue;
+    const record = value as { text?: unknown; props?: unknown };
+    const override: PatternOverride = {};
+    if (typeof record.text === 'string') override.text = record.text.slice(0, 5000);
+    if (record.props && typeof record.props === 'object' && !Array.isArray(record.props)) {
+      const props: Record<string, string | number | boolean> = {};
+      for (const [key, propValue] of Object.entries(record.props as Record<string, unknown>)) {
+        if (!OVERRIDABLE_PROPS.has(key)) continue;
+        if (typeof propValue === 'string') props[key] = propValue.slice(0, 2000);
+        else if (typeof propValue === 'boolean') props[key] = propValue;
+        else if (typeof propValue === 'number' && Number.isFinite(propValue)) props[key] = propValue;
+      }
+      if (Object.keys(props).length) override.props = props;
+    }
+    if (override.text !== undefined || override.props) overrides.set(blockId, override);
+  }
+  return overrides;
+}
+
+export function applyPatternOverrides(blocks: unknown[], overrides: Map<string, PatternOverride>): unknown[] {
+  if (overrides.size === 0) return blocks;
+  const walk = (list: unknown[], depth: number): unknown[] => {
+    if (depth > 12) return [];
+    return list.map((block) => {
+      if (!block || typeof block !== 'object') return block;
+      const record = block as {
+        id?: string;
+        props?: Record<string, unknown>;
+        content?: unknown;
+        children?: unknown[];
+      };
+      const override = record.id ? overrides.get(record.id) : undefined;
+      const children = Array.isArray(record.children) ? walk(record.children, depth + 1) : record.children;
+      if (!override) return children === record.children ? block : { ...record, children };
+      return {
+        ...record,
+        ...(override.props ? { props: { ...(record.props ?? {}), ...override.props } } : {}),
+        ...(override.text !== undefined
+          ? { content: [{ type: 'text', text: override.text, styles: {} }] }
+          : {}),
+        ...(children !== undefined ? { children } : {}),
+      };
+    });
+  };
+  return walk(blocks, 0);
+}
+
+
+const CAPABILITY_KEYS = ['edit', 'editOthers', 'publish', 'delete', 'deleteOthers', 'manageTerms'] as const;
+
+/** Validate a per-type capability map; unknown keys/values are dropped. */
+export function normalizeCapabilityMap(value: unknown): Record<string, string> {
+  if (!value || typeof value !== 'object' || Array.isArray(value)) return {};
+  const out: Record<string, string> = {};
+  for (const key of CAPABILITY_KEYS) {
+    const cap = (value as Record<string, unknown>)[key];
+    if (typeof cap === 'string' && /^[a-z][a-z0-9_]{0,63}$/.test(cap)) out[key] = cap;
+  }
+  return out;
+}
+
+/** Rewrite base slug (WP rewrite slug), or null for the default route. */
+export function normalizeRewriteBase(value: unknown): string | null {
+  if (typeof value !== 'string') return null;
+  const base = value.trim().toLowerCase().replace(/^\/+|\/+$/g, '');
+  if (!base) return null;
+  if (!/^[a-z0-9][a-z0-9-]{0,60}$/.test(base)) {
+    throw new BadRequestException('Rewrite base must be a lowercase slug');
+  }
+  const reserved = new Set([
+    'admin', 'api', 'author', 'category', 'date', 'search', 'tag',
+    'taxonomy', 'archive', 'feed', 'wp-json', 'uploads',
+  ]);
+  if (reserved.has(base)) throw new BadRequestException('That rewrite base is reserved');
+  return base;
+}
+
 @Injectable()
 export class ModelingService {
-  constructor(private db: DbService) {}
+  private readonly hooks: HooksService;
+
+  constructor(
+    private db: DbService,
+    hooks?: HooksService,
+  ) {
+    this.hooks = hooks ?? NOOP_HOOKS;
+  }
 
   listPostTypes() {
     return this.db.query(
-      `SELECT slug, label, singular, description, public, hierarchical, "hasArchive", supports, builtin, "createdAt"
+      `SELECT slug, label, singular, description, public, hierarchical, "hasArchive", supports, builtin,
+              capabilities, "rewriteBase", "createdAt"
        FROM post_types
        ORDER BY builtin DESC, label ASC LIMIT 200`,
     );
@@ -31,6 +169,8 @@ export class ModelingService {
     hierarchical?: boolean;
     hasArchive?: boolean;
     supports?: string[];
+    capabilities?: Record<string, string>;
+    rewriteBase?: string;
   }) {
     const slug = input.slug.trim().toLowerCase();
     if (!isMachineSlug(slug, RESERVED_TYPES)) {
@@ -38,10 +178,10 @@ export class ModelingService {
     }
     if (!input.label.trim()) throw new BadRequestException('Label is required');
     const row = await this.db.one(
-      `INSERT INTO post_types (slug, label, singular, description, public, hierarchical, "hasArchive", supports, builtin)
-       VALUES ($1, $2, $3, $4, $5, $6, $7, $8::jsonb, false)
+      `INSERT INTO post_types (slug, label, singular, description, public, hierarchical, "hasArchive", supports, builtin, capabilities, "rewriteBase")
+       VALUES ($1, $2, $3, $4, $5, $6, $7, $8::jsonb, false, $9::jsonb, $10)
        ON CONFLICT (slug) DO NOTHING
-       RETURNING slug, label, singular, description, public, hierarchical, "hasArchive", supports, builtin`,
+       RETURNING slug, label, singular, description, public, hierarchical, "hasArchive", supports, builtin, capabilities, "rewriteBase"`,
       [
         slug,
         input.label.trim(),
@@ -51,6 +191,8 @@ export class ModelingService {
         Boolean(input.hierarchical),
         input.hasArchive !== false,
         JSON.stringify(input.supports ?? ['title', 'editor', 'excerpt', 'thumbnail']),
+        JSON.stringify(normalizeCapabilityMap(input.capabilities)),
+        normalizeRewriteBase(input.rewriteBase),
       ],
     );
     if (!row) throw new BadRequestException('That post type already exists');
@@ -77,7 +219,8 @@ export class ModelingService {
 
   listTaxonomies() {
     return this.db.query(
-      `SELECT slug, label, singular, hierarchical, public, "postTypes", builtin, "createdAt"
+      `SELECT slug, label, singular, hierarchical, public, "postTypes", builtin,
+              capabilities, "rewriteBase", "createdAt"
        FROM taxonomies
        ORDER BY builtin DESC, label ASC LIMIT 200`,
     );
@@ -90,16 +233,18 @@ export class ModelingService {
     hierarchical?: boolean;
     public?: boolean;
     postTypes?: string[];
+    capabilities?: Record<string, string>;
+    rewriteBase?: string;
   }) {
     const slug = input.slug.trim().toLowerCase();
     if (!isMachineSlug(slug, RESERVED_TAXONOMIES)) {
       throw new BadRequestException('Taxonomy slug must be lowercase and not a reserved name');
     }
     const row = await this.db.one(
-      `INSERT INTO taxonomies (slug, label, singular, hierarchical, public, "postTypes", builtin)
-       VALUES ($1, $2, $3, $4, $5, $6::jsonb, false)
+      `INSERT INTO taxonomies (slug, label, singular, hierarchical, public, "postTypes", builtin, capabilities, "rewriteBase")
+       VALUES ($1, $2, $3, $4, $5, $6::jsonb, false, $7::jsonb, $8)
        ON CONFLICT (slug) DO NOTHING
-       RETURNING slug, label, singular, hierarchical, public, "postTypes", builtin`,
+       RETURNING slug, label, singular, hierarchical, public, "postTypes", builtin, capabilities, "rewriteBase"`,
       [
         slug,
         input.label.trim(),
@@ -107,6 +252,8 @@ export class ModelingService {
         Boolean(input.hierarchical),
         input.public !== false,
         JSON.stringify(input.postTypes?.length ? input.postTypes : ['post']),
+        JSON.stringify(normalizeCapabilityMap(input.capabilities)),
+        normalizeRewriteBase(input.rewriteBase),
       ],
     );
     if (!row) throw new BadRequestException('That taxonomy already exists');
@@ -154,12 +301,14 @@ export class ModelingService {
       ),
     );
     try {
-      return await this.db.one(
+      const created = await this.db.one(
         `INSERT INTO terms (id, taxonomy, name, slug, description, "parentId", "siteId")
          VALUES ($1, $2, $3, $4, $5, $6, $7)
          RETURNING id, taxonomy, name, slug, description, "parentId"`,
         [newId(), taxonomy, name, slug, input.description?.trim().slice(0, 1000) || null, input.parentId || null, currentSiteId()],
       );
+      await this.hooks.doAction('term.created', { taxonomy, term: created });
+      return created;
     } catch (error) {
       if (isUniqueViolation(error)) throw new BadRequestException('A term with this slug already exists');
       throw error;
@@ -172,6 +321,7 @@ export class ModelingService {
       currentSiteId(),
     ]);
     if (!row) throw new NotFoundException('Term not found');
+    await this.hooks.doAction('term.deleted', { id });
     return row;
   }
 
@@ -291,14 +441,21 @@ export class ModelingService {
 
   listPatterns() {
     return this.db.query(
-      `SELECT id, title, content, synced, "createdAt" FROM patterns WHERE "siteId" = $1 ORDER BY title ASC LIMIT 200`,
+      `SELECT id, title, content, synced, category, keywords, "createdAt" FROM patterns WHERE "siteId" = $1 ORDER BY title ASC LIMIT 200`,
       [currentSiteId()],
     );
   }
 
   async getPattern(id: string) {
-    return this.db.one<{ id: string; title: string; content: unknown; synced: boolean }>(
-      'SELECT id, title, content, synced FROM patterns WHERE id = $1 AND "siteId" = $2',
+    return this.db.one<{
+      id: string;
+      title: string;
+      content: unknown;
+      synced: boolean;
+      category: string;
+      keywords: string[];
+    }>(
+      'SELECT id, title, content, synced, category, keywords FROM patterns WHERE id = $1 AND "siteId" = $2',
       [id, currentSiteId()],
     );
   }
@@ -309,18 +466,35 @@ export class ModelingService {
     return validated.blocks;
   }
 
-  async createPattern(input: { title: string; content?: unknown[]; synced?: boolean }) {
+  async createPattern(input: {
+    title: string;
+    content?: unknown[];
+    synced?: boolean;
+    category?: string;
+    keywords?: unknown;
+  }) {
     if (!input.title.trim()) throw new BadRequestException('Title is required');
     const content = this.validatedPatternContent(input.content);
     return this.db.one(
-      `INSERT INTO patterns (id, title, content, synced, "siteId")
-       VALUES ($1, $2, $3::jsonb, $4, $5)
-       RETURNING id, title, content, synced, "createdAt"`,
-      [newId(), input.title.trim().slice(0, 120), JSON.stringify(content), Boolean(input.synced), currentSiteId()],
+      `INSERT INTO patterns (id, title, content, synced, category, keywords, "siteId")
+       VALUES ($1, $2, $3::jsonb, $4, $5, $6::jsonb, $7)
+       RETURNING id, title, content, synced, category, keywords, "createdAt"`,
+      [
+        newId(),
+        input.title.trim().slice(0, 120),
+        JSON.stringify(content),
+        Boolean(input.synced),
+        normalizePatternCategory(input.category),
+        JSON.stringify(normalizePatternKeywords(input.keywords)),
+        currentSiteId(),
+      ],
     );
   }
 
-  async updatePattern(id: string, input: { title?: string; content?: unknown[]; synced?: boolean }) {
+  async updatePattern(
+    id: string,
+    input: { title?: string; content?: unknown[]; synced?: boolean; category?: string; keywords?: unknown },
+  ) {
     const sets: string[] = [];
     const params: unknown[] = [];
     if (input.title != null) {
@@ -336,11 +510,19 @@ export class ModelingService {
       params.push(input.synced);
       sets.push(`synced = $${params.length}`);
     }
+    if (input.category != null) {
+      params.push(normalizePatternCategory(input.category));
+      sets.push(`category = $${params.length}`);
+    }
+    if (input.keywords != null) {
+      params.push(JSON.stringify(normalizePatternKeywords(input.keywords)));
+      sets.push(`keywords = $${params.length}::jsonb`);
+    }
     if (sets.length === 0) throw new BadRequestException('Nothing to update');
     params.push(id, currentSiteId());
     const row = await this.db.one(
       `UPDATE patterns SET ${sets.join(', ')} WHERE id = $${params.length - 1} AND "siteId" = $${params.length}
-       RETURNING id, title, content, synced, "createdAt"`,
+       RETURNING id, title, content, synced, category, keywords, "createdAt"`,
       params,
     );
     if (!row) throw new NotFoundException('Pattern not found');
@@ -398,13 +580,18 @@ export class ModelingService {
       for (const block of list) {
         if (budget <= 0) break;
         if (!block || typeof block !== 'object') continue;
-        const record = block as { type?: string; props?: { patternId?: string }; children?: unknown[] };
+        const record = block as {
+          type?: string;
+          props?: { patternId?: string; overrides?: string };
+          children?: unknown[];
+        };
         const patternId = record.props?.patternId;
         if (record.type === 'pattern' && patternId && synced.has(patternId)) {
           if (seen.has(patternId) || depth >= MAX_PATTERN_DEPTH) continue;
           const next = new Set(seen);
           next.add(patternId);
-          out.push(...replace(synced.get(patternId) ?? [], next, depth + 1));
+          const cloned = replace(synced.get(patternId) ?? [], next, depth + 1);
+          out.push(...applyPatternOverrides(cloned, parsePatternOverrides(record.props?.overrides)));
           continue;
         }
         budget -= 1;
@@ -421,4 +608,59 @@ export class ModelingService {
     return validated.ok ? validated.blocks : [];
   }
 
+  /**
+   * Public custom-taxonomy term archive: published/public contents carrying
+   * the term on the current site. Unknown/private taxonomy or term 404s.
+   */
+  async termArchive(taxonomy: string, termSlug: string, page = 1, perPage = 10) {
+    const tax = await this.db.one<{
+      slug: string; label: string; singular: string; public: boolean; rewriteBase: string | null;
+    }>(
+      'SELECT slug, label, singular, public, "rewriteBase" FROM taxonomies WHERE slug = $1',
+      [taxonomy],
+    );
+    if (!tax || !tax.public) throw new NotFoundException('Taxonomy not found');
+    const term = await this.db.one<{
+      id: string; taxonomy: string; name: string; slug: string; description: string | null; parentId: string | null;
+    }>(
+      `SELECT id, taxonomy, name, slug, description, "parentId" FROM terms
+       WHERE taxonomy = $1 AND slug = $2 AND "siteId" = $3`,
+      [taxonomy, termSlug, currentSiteId()],
+    );
+    if (!term) throw new NotFoundException('Term not found');
+    const safePage = Math.min(1000, Math.max(1, Math.trunc(page) || 1));
+    const safePerPage = Math.min(100, Math.max(1, Math.trunc(perPage) || 10));
+    const where = `c."siteId" = $1 AND c.status = 'PUBLISHED' AND c.visibility = 'PUBLIC'
+      AND (c."publishedAt" IS NULL OR c."publishedAt" <= now())
+      AND EXISTS (SELECT 1 FROM content_terms ct WHERE ct."contentId" = c.id AND ct."termId" = $2)`;
+    const [items, totalRow] = await Promise.all([
+      this.db.query(
+        `SELECT c.id, c.type, c.status, c.visibility, c.title, c.slug, c.excerpt, c.blocks,
+                c."postType", c."coverImage", c."publishedAt", c."authorId", c."createdAt", c."updatedAt",
+                json_build_object('id', u.id, 'name', u.name, 'avatarUrl', u."avatarUrl", 'slug', u.slug) AS author
+         FROM contents c JOIN users u ON u.id = c."authorId"
+         WHERE ${where}
+         ORDER BY c."publishedAt" DESC NULLS LAST, c."createdAt" DESC
+         LIMIT $3 OFFSET $4`,
+        [currentSiteId(), term.id, safePerPage, (safePage - 1) * safePerPage],
+      ),
+      this.db.one<{ count: number }>(
+        `SELECT count(*)::int AS count FROM contents c WHERE ${where}`,
+        [currentSiteId(), term.id],
+      ),
+    ]);
+    const total = totalRow?.count ?? 0;
+    return {
+      taxonomy: tax,
+      term,
+      posts: {
+        items,
+        total,
+        page: safePage,
+        perPage: safePerPage,
+        totalPages: Math.max(1, Math.ceil(total / safePerPage)),
+      },
+      templates: [`taxonomy-${taxonomy}-${termSlug}`, `taxonomy-${taxonomy}`, 'archive', 'index'],
+    };
+  }
 }
