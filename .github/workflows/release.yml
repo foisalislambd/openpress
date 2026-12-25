@@ -311,7 +311,7 @@ jobs:
             fi
             # Lifecycle scripts must run: create-openpress prepack copies the
             # project template into the tarball.
-            if ! npm publish --access public --provenance --tag "${tag}" "${dir}"; then
+            if ! npm publish --access public --provenance --tag "${tag}" "./${dir}"; then
               echo "::error title=npm publish failed::${name}@${version} was NOT published. Trusted publishing needs one-time owner setup (docs/releasing.md): 1) create the @openpress org on npmjs.com, 2) publish each package once manually (npm login, then npm publish), 3) in each package's npm settings add a trusted publisher for GitHub Actions: repository foisalislambd/openpress, workflow release.yml, allow publish. Then re-run this workflow with retry. The git tag, GitHub Release, and container images already published."
               failed=1
             fi

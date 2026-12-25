@@ -379,7 +379,7 @@ test('the release workflow publishes SDKs and create-openpress via trusted publi
   assert.equal(pkg.publishConfig.access, 'public');
   assert.equal(pkg.bin['create-openpress'], './bin/create-openpress.mjs');
   assert.match(workflow, /for dir in packages\/plugin-sdk packages\/theme-sdk packages\/create-openpress; do/);
-  assert.match(workflow, /npm publish --access public --provenance --tag "\$\{tag\}" "\$\{dir\}"/);
+  assert.match(workflow, /npm publish --access public --provenance --tag "\$\{tag\}" "\.\/\$\{dir\}"/);
   assert.doesNotMatch(workflow, /--ignore-scripts/);
   assert.doesNotMatch(workflow, /NPM_TOKEN|NODE_AUTH_TOKEN/);
   assert.match(workflow, /id-token: write/);
