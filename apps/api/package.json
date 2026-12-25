@@ -44,14 +44,14 @@
     "tsx": "^4.19.0"
   },
   "devDependencies": {
-    "@nestjs/cli": "^11.0.0",
-    "@types/adm-zip": "^0.5.8",
+    "@nestjs/cli": "^12.1.0",
+    "@types/adm-zip": "^0.6.0",
     "@types/express": "^5.0.0",
-    "@types/multer": "^1.4.12",
-    "@types/node": "^22.0.0",
-    "@types/passport-jwt": "^4.0.1",
+    "@types/multer": "^2.3.0",
+    "@types/node": "^26.6.12",
+    "@types/passport-jwt": "^4.0.2",
     "@types/pg": "^8.15.5",
-    "typescript": "^5.7.0"
+    "typescript": "^7.1.2"
   },
   "license": "MIT"
 }
