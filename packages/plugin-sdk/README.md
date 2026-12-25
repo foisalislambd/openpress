@@ -28,6 +28,9 @@ export default definePlugin((ctx) => {
 Plugins that OpenPress loads are still CommonJS (`module.exports = { activate }`). Compile to that, or write the plugin in JavaScript and use this package only for checking. `ctx.db` is typed as `never` because raw SQL is not part of the public contract. Structured plugin data is `ctx.data`. Core hooks are listed in `CORE_HOOKS` and in `docs/hooks.md`.
 
 Permission names match `docs/plugins.md` in the OpenPress repository.
+There is no `mustUse` manifest field: must-use is an operator decision
+(the plugin is placed in the must-use directory), not something a plugin
+can declare for itself.
 
 ## Testing a plugin
 

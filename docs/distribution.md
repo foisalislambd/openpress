@@ -16,7 +16,7 @@ OpenPress is released under the [MIT License](../LICENSE), with one exception: `
 | **Plugins** | Zip upload or share zip publicly | Your choice (MIT recommended) |
 | **Services** | Hosting, setup, support, custom development | Commercial — allowed |
 
-OpenPress publishes container images and the `@openpress/plugin-sdk` and `@openpress/theme-sdk` packages from [`VERSION.md`](../VERSION.md). `create-openpress` is kept in the GitHub repository and is not published to a registry. The site itself is still self-hosted. See [Releasing](releasing.md).
+OpenPress publishes container images and the `@openpress/plugin-sdk`, `@openpress/theme-sdk`, and `create-openpress` packages from [`VERSION.md`](../VERSION.md), via npm trusted publishing. The site itself is still self-hosted. See [Releasing](releasing.md).
 
 ---
 
@@ -173,7 +173,7 @@ Plugins run server-side with database access. Only distribute plugins from sourc
 | **Your own docs site** | Installation guides for clients |
 | **Theme/plugin repo** | Separate repos per extension |
 | **GHCR** | Official `openpress-api` / `openpress-web` images per release; see [deployment.md](deployment.md) (web image is localhost-baked, rebuild for a domain) |
-| **Package registries** | `@openpress/plugin-sdk` and `@openpress/theme-sdk` only. `create-openpress` and the API/web apps stay in git |
+| **Package registries** | `@openpress/plugin-sdk`, `@openpress/theme-sdk`, and `create-openpress` on npm. The API/web apps stay in git |
 
 Official Docker images for API + Web are published to GHCR on every release (signed with cosign, with SBOM/provenance attestations). The web image has `NEXT_PUBLIC_API_URL=http://localhost:4000` baked in, so rebuild it with your public API origin for a real domain — see [deployment.md](deployment.md).
 

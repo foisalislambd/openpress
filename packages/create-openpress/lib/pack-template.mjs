@@ -16,5 +16,5 @@ if (process.argv.includes('--clean')) {
   }
   rmSync(template, { recursive: true, force: true });
   const count = copyTree(checkout, template);
-  console.error(`prepack: copied ${count} files into the create-openpress template. This does not publish the package.`);
+  console.error(`prepack: copied ${count} files into the create-openpress template.`);
 }

@@ -182,6 +182,12 @@ export class UsersController {
 export class AuthorsController {
   constructor(private users: UsersService) {}
 
+  /** Fallback avatar styles for discussion settings (avatar.defaults). */
+  @Get('avatar-defaults')
+  avatarDefaults() {
+    return this.users.avatarDefaults();
+  }
+
   @Get(':slug')
   async author(
     @Param('slug') slug: string,

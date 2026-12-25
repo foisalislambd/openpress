@@ -14,6 +14,7 @@ import { randomBytes } from 'crypto';
 import { publishCapability } from '../auth/capabilities';
 import { CapabilitiesService } from '../auth/capabilities.service';
 import { validateBlocks } from '../blocks/block-document';
+import { validateClassList } from '../blocks/render-hooks';
 import { buildContentQuery, ContentQueryError, ContentQueryInput } from './content-query';
 import { lockIsHeld, lockUntil } from './content-lock';
 import { TaxGroup } from '../query/meta-tax-query';
@@ -214,6 +215,13 @@ export class ContentService {
   async findAll(query: QueryContentDto, publicOnly = false, viewer?: ContentViewer) {
     // A non-public list without a viewer is never unscoped: fall back to public.
     if (!publicOnly && !viewer) publicOnly = true;
+    if (query.search) {
+      const filteredSearch = await this.hooks.applyFilters('search.query', query.search, {
+        siteId: currentSiteId(),
+        publicOnly,
+      });
+      if (typeof filteredSearch === 'string') query = { ...query, search: filteredSearch.slice(0, 200) };
+    }
     const shaped = publicOnly ? await this.shapePublicQuery(query) : query;
     if (publicOnly) {
       // No private-meta oracle / tax probing on public routes.
@@ -275,7 +283,17 @@ export class ContentService {
         needsBodyRedaction(viewer, item) ? { ...item, blocks: [], passwordRequired: true } : item,
       ) as typeof items;
     }
-    const total = totalRow?.count ?? 0;
+    let total = totalRow?.count ?? 0;
+    if (publicOnly) {
+      await this.hooks.doAction('content.loop_start', { query: request, count: items.length });
+      const filteredItems = await this.hooks.applyFilters('content.results', items, { query: request });
+      if (Array.isArray(filteredItems)) items = filteredItems as typeof items;
+      await this.hooks.doAction('content.loop_end', { query: request, count: items.length });
+      const filteredTotal = await this.hooks.applyFilters('content.found_count', total, { query: request });
+      if (typeof filteredTotal === 'number' && Number.isFinite(filteredTotal)) {
+        total = Math.max(0, Math.trunc(filteredTotal));
+      }
+    }
     return { items, total, page, perPage, totalPages: Math.ceil(total / perPage) };
   }
 
@@ -349,6 +367,19 @@ export class ContentService {
   }
 
   async create(dto: CreateContentDto, user: JwtPayload) {
+    dto = await this.beforeWrite('content.before_create', dto, user);
+    if (!dto.title?.trim()) {
+      const title = await this.hooks.applyFilters('default_title', '', { type: dto.type ?? 'POST', postType: dto.postType });
+      if (typeof title === 'string' && title.trim()) dto = { ...dto, title: title.slice(0, 300) };
+    }
+    if (dto.excerpt === undefined) {
+      const excerpt = await this.hooks.applyFilters('default_excerpt', '', { type: dto.type ?? 'POST', postType: dto.postType });
+      if (typeof excerpt === 'string' && excerpt) dto = { ...dto, excerpt: excerpt.slice(0, 2000) };
+    }
+    if (!dto.blocks?.length) {
+      const blocks = await this.hooks.applyFilters('default_content', [], { type: dto.type ?? 'POST', postType: dto.postType });
+      if (Array.isArray(blocks) && blocks.length) dto = { ...dto, blocks };
+    }
     const resolved = await this.resolvedPostType(dto.type ?? 'POST', dto.postType);
     const type = resolved.type;
     await this.assertCanCreate(user, type, resolved.postType);
@@ -366,6 +397,7 @@ export class ContentService {
     const translationGroup = await this.assertTranslationGroup(dto.translationGroup, user);
     const passwordHash = await this.passwordForWrite(visibility, dto.password, null);
     const blocks = await this.filterBlocks(dto.blocks ?? [], user);
+    await this.assertNotEmpty(dto.title, blocks, dto);
     const fields = await this.validatedFields(dto.fields, resolved.postType, user);
     const categoryIds = await this.categoriesFor(type, dto.categoryIds, true);
     const authorId = await this.validatedAuthorId(dto.authorId, user, type, user.sub);
@@ -433,6 +465,8 @@ export class ContentService {
     bumpPublicCacheVersion();
     await this.hooks.doAction('content.created', content);
     await this.hooks.doAction('save_post', content);
+    await this.emitTransition(content, null, status);
+    if (dto.sticky) await this.hooks.doAction('content.stuck', { contentId: id });
     if (status === 'PUBLISHED') await this.hooks.doAction('content.published', content);
     return content;
   }
@@ -450,6 +484,7 @@ export class ContentService {
     if (lockIsHeld(held, user.sub, new Date()) && !await this.caps.allows(user.sub, 'edit_others_posts')) {
       throw new ConflictException('Someone else is editing this');
     }
+    dto = await this.beforeWrite('content.before_update', dto, user, existing);
     const structuralChange =
       (dto.type != null && dto.type !== existing.type) ||
       (dto.postType != null && dto.postType !== existing.postType) ||
@@ -498,6 +533,7 @@ export class ContentService {
       dto.categoryIds !== undefined,
     );
     const blocks = dto.blocks !== undefined ? await this.filterBlocks(dto.blocks, user, id) : undefined;
+    await this.assertNotEmpty(dto.title ?? existing.title, blocks ?? existing.blocks, dto);
     const nextParentId =
       dto.parentId !== undefined
         ? await this.validatedParentId(dto.parentId, dto.type ?? existing.type, id)
@@ -506,6 +542,7 @@ export class ContentService {
       dto.pageTemplate !== undefined ? this.validatedPageTemplate(dto.pageTemplate) : undefined;
 
     let lastError: unknown = null;
+    const purgedRevisionIds: string[] = [];
     for (let attempt = 0; attempt < 5; attempt += 1) {
       try {
         await this.db.tx(async (sql) => {
@@ -515,12 +552,13 @@ export class ContentService {
             [newId(), id, existing.title, JSON.stringify(existing.blocks ?? []), user.sub],
           );
           // Keep the newest 20 revisions; history must not grow unbounded.
-          await sql.query(
+          const purged = await sql.query<{ id: string }>(
             `DELETE FROM revisions WHERE "contentId" = $1 AND id NOT IN (
                SELECT id FROM revisions WHERE "contentId" = $1 ORDER BY "createdAt" DESC LIMIT 20
-             )`,
+             ) RETURNING id`,
             [id],
           );
+          purgedRevisionIds.push(...purged.map((row) => row.id));
 
           const sets: string[] = [];
           const params: unknown[] = [];
@@ -591,6 +629,16 @@ export class ContentService {
     bumpPublicCacheVersion();
     await this.hooks.doAction('content.updated', content);
     await this.hooks.doAction('save_post', content);
+    for (const revisionId of purgedRevisionIds) {
+      await this.hooks.doAction('content.revision_deleted', { contentId: id, revisionId });
+    }
+    if (existing.status !== nextStatus) await this.emitTransition(content, existing.status, nextStatus);
+    if (existing.status === 'TRASHED' && nextStatus !== 'TRASHED') {
+      await this.hooks.doAction('content.untrashed', { content: this.hookSummary(content) });
+    }
+    if (dto.sticky != null && dto.sticky !== existing.sticky) {
+      await this.hooks.doAction(dto.sticky ? 'content.stuck' : 'content.unstuck', { contentId: id });
+    }
     if (becomingPublished) await this.hooks.doAction('content.published', content);
     return content;
   }
@@ -610,6 +658,7 @@ export class ContentService {
       const trashed = { id, type: existing.type, status: 'TRASHED', title: existing.title, slug: existing.slug };
       bumpPublicCacheVersion();
       await this.hooks.doAction('content.trashed', trashed);
+      await this.emitTransition(trashed, existing.status, 'TRASHED');
       return { id, trashed: true };
     }
     const removed = await this.db.one(
@@ -652,7 +701,13 @@ export class ContentService {
     const sameTitle = existing.title === revision.title;
     const sameBlocks = JSON.stringify(existing.blocks ?? []) === JSON.stringify(blocks);
     if (sameTitle && sameBlocks) return existing;
-    return this.update(contentId, { title: revision.title, blocks }, user);
+    const restored = await this.update(contentId, { title: revision.title, blocks }, user);
+    await this.hooks.doAction('content.revision_restored', {
+      contentId,
+      revisionId,
+      userId: user.sub,
+    });
+    return restored;
   }
 
   async getAutosave(contentId: string, user: JwtPayload) {
@@ -678,7 +733,9 @@ export class ContentService {
        SET title = EXCLUDED.title, blocks = EXCLUDED.blocks, excerpt = EXCLUDED.excerpt, "updatedAt" = now()`,
       [newId(), contentId, user.sub, dto.title, JSON.stringify(blocks), dto.excerpt ?? null],
     );
-    return this.getAutosave(contentId, user);
+    const saved = await this.getAutosave(contentId, user);
+    await this.hooks.doAction('content.autosave_created', { contentId, userId: user.sub });
+    return saved;
   }
 
   async listMeta(contentId: string, viewer?: ContentViewer) {
@@ -707,6 +764,7 @@ export class ContentService {
     }
     const json = JSON.stringify(value ?? null);
     if (json.length > 10_000) throw new BadRequestException('Meta value is too large');
+    const prior = await this.db.one('SELECT id FROM content_meta WHERE "contentId" = $1 AND "metaKey" = $2', [contentId, key]);
     await this.db.query(
       `INSERT INTO content_meta (id, "contentId", "metaKey", "metaValue")
        VALUES ($1, $2, $3, $4::jsonb)
@@ -714,6 +772,8 @@ export class ContentService {
       [newId(), contentId, key, json],
     );
     bumpPublicCacheVersion();
+    // Key only: meta values may be sensitive and never ride the hook.
+    await this.hooks.doAction(prior ? 'content.meta_updated' : 'content.meta_added', { contentId, key });
     return this.listMeta(contentId);
   }
 
@@ -723,11 +783,12 @@ export class ContentService {
     if (!canWriteMetaKey(key, await this.caps.allows(user.sub, 'edit_others_posts'))) {
       throw new ForbiddenException('That meta key is reserved');
     }
-    await this.db.query(
-      'DELETE FROM content_meta WHERE "contentId" = $1 AND "metaKey" = $2',
+    const removed = await this.db.one(
+      'DELETE FROM content_meta WHERE "contentId" = $1 AND "metaKey" = $2 RETURNING id',
       [contentId, key],
     );
     bumpPublicCacheVersion();
+    if (removed) await this.hooks.doAction('content.meta_deleted', { contentId, key });
     return this.listMeta(contentId);
   }
 
@@ -747,6 +808,7 @@ export class ContentService {
       try {
         await runWithSite(row.siteId, async () => {
           const content = await this.findOne(row.id);
+          await this.emitTransition(content, 'SCHEDULED', 'PUBLISHED');
           await this.hooks.doAction('content.published', content);
         });
       } catch (error) {
@@ -873,8 +935,27 @@ export class ContentService {
       filteredRaw && typeof filteredRaw === 'object'
         ? filteredRaw
         : { ...view, blocks: expanded };
-    const title = await this.hooks.applyFilters('the_title', filtered.title, filtered);
-    const excerpt = await this.hooks.applyFilters('the_excerpt', filtered.excerpt ?? '', filtered);
+    let title = await this.hooks.applyFilters('the_title', filtered.title, filtered);
+    const visibility = (filtered as { visibility?: unknown }).visibility;
+    if (visibility === 'PASSWORD' || visibility === 'PRIVATE') {
+      const hook = visibility === 'PASSWORD' ? 'protected_title_format' : 'private_title_format';
+      const fallback = visibility === 'PASSWORD' ? 'Protected: %s' : 'Private: %s';
+      const format = await this.hooks.applyFilters(hook, fallback, filtered);
+      if (typeof format === 'string' && format.includes('%s') && typeof title === 'string') {
+        title = format.slice(0, 200).replace('%s', title);
+      }
+    }
+    let excerptValue = filtered.excerpt ?? '';
+    if (!excerptValue) {
+      const generated = plainTextFromBlocks(Array.isArray(filtered.blocks) ? filtered.blocks : [])
+        .split(/\s+/)
+        .filter(Boolean)
+        .slice(0, 55)
+        .join(' ');
+      const filteredGenerated = await this.hooks.applyFilters('excerpt.generated', generated, filtered);
+      if (typeof filteredGenerated === 'string') excerptValue = filteredGenerated.slice(0, 2000);
+    }
+    const excerpt = await this.hooks.applyFilters('the_excerpt', excerptValue, filtered);
     const blocks = await this.hooks.applyFilters('the_content', filtered.blocks, filtered);
     const templateSource = filtered as unknown as { templates?: unknown };
     const incomingTemplates = Array.isArray(templateSource.templates)
@@ -886,21 +967,150 @@ export class ContentService {
     const templates = Array.isArray(templated)
       ? templated.filter((item): item is string => typeof item === 'string' && /^[a-z0-9-]{1,80}$/.test(item)).slice(0, 12)
       : incomingTemplates;
+    const stickyFiltered = await this.hooks.applyFilters(
+      'is_sticky',
+      Boolean((filtered as { sticky?: unknown }).sticky),
+      filtered,
+    );
+    const authorRecord = (filtered as { author?: unknown }).author;
+    let authorOut: unknown = authorRecord;
+    if (authorRecord && typeof authorRecord === 'object') {
+      const authorName = await this.hooks.applyFilters(
+        'the_author',
+        String((authorRecord as { name?: unknown }).name ?? ''),
+        filtered,
+      );
+      if (typeof authorName === 'string' && authorName) {
+        authorOut = { ...(authorRecord as Record<string, unknown>), name: authorName.slice(0, 200) };
+      }
+    }
+    const formatClass = postFormatClass((filtered as { format?: unknown }).format);
+    const filteredRecord = filtered as {
+      id?: unknown;
+      slug?: unknown;
+      type?: unknown;
+      postType?: unknown;
+      status?: unknown;
+    };
+    const defaultPostClasses = [
+      'post',
+      typeof filteredRecord.postType === 'string'
+        ? `type-${filteredRecord.postType.toLowerCase()}`
+        : '',
+      typeof filteredRecord.status === 'string'
+        ? `status-${filteredRecord.status.toLowerCase()}`
+        : '',
+      formatClass,
+      stickyFiltered === true ? 'sticky' : '',
+    ].filter(Boolean);
+    const postClasses = validateClassList(
+      await this.hooks.applyFilters('post_class', defaultPostClasses, {
+        content: {
+          id: typeof filteredRecord.id === 'string' ? filteredRecord.id : null,
+          slug: typeof filteredRecord.slug === 'string' ? filteredRecord.slug : null,
+          type: typeof filteredRecord.type === 'string' ? filteredRecord.type : null,
+          postType:
+            typeof filteredRecord.postType === 'string' ? filteredRecord.postType : null,
+        },
+      }),
+      defaultPostClasses,
+    );
     const viewOut = {
       ...filtered,
+      ...(typeof stickyFiltered === 'boolean' ? { sticky: stickyFiltered } : {}),
+      ...(authorOut !== undefined ? { author: authorOut } : {}),
       format: normalizePostFormat((filtered as { format?: unknown }).format),
-      formatClass: postFormatClass((filtered as { format?: unknown }).format),
+      formatClass,
+      postClasses,
       ...(templates ? { templates } : {}),
       title: typeof title === 'string' ? title : filtered.title,
       excerpt: typeof excerpt === 'string' ? excerpt : filtered.excerpt,
       blocks: Array.isArray(blocks) ? blocks : filtered.blocks,
     };
-    const seoHead = await this.seoHead(viewOut, settings);
+    const seoHead = await this.seoHead(viewOut as Parameters<ContentService['seoHead']>[0], settings);
     const documentTitle = await this.hooks.applyFilters('document_title', seoHead.title, viewOut);
     return {
       ...viewOut,
       seoHead: { ...seoHead, title: typeof documentTitle === 'string' ? documentTitle : seoHead.title },
     };
+  }
+
+  /** Hook payload summary: never blocks, password, or other private body data. */
+  private hookSummary(content: Record<string, unknown>) {
+    return {
+      id: content.id,
+      type: content.type,
+      postType: content.postType,
+      status: content.status,
+      visibility: content.visibility,
+      slug: content.slug,
+      title: content.title,
+      authorId: content.authorId,
+      sticky: content.sticky,
+    };
+  }
+
+  private async emitTransition(
+    content: Record<string, unknown>,
+    oldStatus: string | null,
+    newStatus: string,
+  ) {
+    const payload = { content: this.hookSummary(content), oldStatus, newStatus };
+    await this.hooks.doAction('transition_post_status', payload);
+    await this.hooks.doAction('content.status_transition', payload);
+  }
+
+  private async filterPermalink(hook: string, url: string, content: unknown) {
+    const filtered = await this.hooks.applyFilters(hook, url, content);
+    if (
+      typeof filtered === 'string' &&
+      filtered.startsWith('/') &&
+      !filtered.startsWith('//') &&
+      !filtered.includes('\\') &&
+      !/[\u0000-\u001f\u007f]/.test(filtered) &&
+      filtered.length <= 500
+    ) {
+      return filtered;
+    }
+    return url;
+  }
+
+  /**
+   * content.before_create / content.before_update: a filter may veto
+   * (return false) or adjust a small allowlist of fields. The payload
+   * never carries the post password, and status/visibility/author/type
+   * cannot be changed by a plugin through this hook.
+   */
+  private async beforeWrite<T extends CreateContentDto | UpdateContentDto>(
+    hook: string,
+    dto: T,
+    user: JwtPayload,
+    existing?: Record<string, unknown>,
+  ): Promise<T> {
+    const { password: _password, ...safe } = dto as unknown as Record<string, unknown>;
+    const result = await this.hooks.applyFilters<unknown>(hook, safe, {
+      userId: user.sub,
+      ...(existing ? { id: existing.id, content: this.hookSummary(existing) } : {}),
+    });
+    if (result === false) throw new ForbiddenException('Blocked by a plugin filter');
+    if (!result || typeof result !== 'object') return dto;
+    const next = { ...dto } as unknown as Record<string, unknown>;
+    const record = result as Record<string, unknown>;
+    for (const key of ['title', 'excerpt', 'slug', 'commentStatus', 'coverImage', 'format']) {
+      if (typeof record[key] === 'string') next[key] = (record[key] as string).slice(0, 2000);
+    }
+    if (typeof record.sticky === 'boolean') next.sticky = record.sticky;
+    if (typeof record.menuOrder === 'number' && Number.isFinite(record.menuOrder)) {
+      next.menuOrder = Math.trunc(record.menuOrder);
+    }
+    return next as T;
+  }
+
+  private async assertNotEmpty(title: string | undefined, blocks: unknown, dto: unknown) {
+    const empty = !title?.trim() && (!Array.isArray(blocks) || blocks.length === 0);
+    void dto;
+    const verdict = await this.hooks.applyFilters('content.empty_check', empty, { title: title ?? null });
+    if (verdict === true) throw new BadRequestException('Content is empty');
   }
 
   private async filterBlocks(blocks: unknown[], user: JwtPayload, id?: string) {
@@ -1395,15 +1605,18 @@ export class ContentService {
       [ids, currentSiteId()],
     );
 
-    return rows.map((row) => {
+    return Promise.all(rows.map(async (row) => {
       const rowCategories = categoriesByContent.get(row.id) ?? [];
       const authorName = row.author?.name;
-      const permalink = buildPermalink(structure, {
+      let permalink = buildPermalink(structure, {
         slug: row.slug,
         publishedAt: row.publishedAt,
         category: rowCategories[0]?.slug,
         author: authorName ? slugBase(authorName, 'author') : null,
       });
+      const summary = this.hookSummary(row);
+      permalink = await this.filterPermalink('post_type_link', permalink, summary);
+      permalink = await this.filterPermalink(row.type === 'PAGE' ? 'page_link' : 'post_link', permalink, summary);
       const siblings = translations
         .filter((item) => item.translationGroup === row.translationGroup)
         .map((item) => ({
@@ -1434,7 +1647,7 @@ export class ContentService {
         ],
         _count: { comments: countsByContent.get(row.id) ?? 0 },
       };
-    });
+    }));
   }
 
   /**
@@ -1622,3 +1835,21 @@ function parseMetaValue(value: string | undefined) {
 }
 
 
+
+
+/** Plain text from block text nodes, for generated excerpts. */
+function plainTextFromBlocks(blocks: unknown[]): string {
+  const parts: string[] = [];
+  const walk = (nodes: unknown[], depth: number) => {
+    if (depth > 10 || parts.join(' ').length > 4000) return;
+    for (const node of nodes) {
+      if (!node || typeof node !== 'object') continue;
+      const record = node as { content?: unknown; children?: unknown; text?: unknown; props?: Record<string, unknown> };
+      if (typeof record.text === 'string') parts.push(record.text);
+      if (Array.isArray(record.content)) walk(record.content, depth + 1);
+      if (Array.isArray(record.children)) walk(record.children, depth + 1);
+    }
+  };
+  walk(blocks, 0);
+  return parts.join(' ').replace(/\s+/g, ' ').trim();
+}

@@ -86,6 +86,15 @@ export const BACKUP_EXCLUDED = [
 /** Settings keys that must never leave the server inside a backup. */
 const SENSITIVE_SETTING_KEY = /secret|token|password|private|credential|api[-_]?key/i;
 
+/**
+ * Shared secret-looking settings-key check (backup redaction list).
+ * Hook payloads reuse this so a key stripped from backups is also
+ * never handed to a plugin filter.
+ */
+export function isSensitiveSettingKey(key: string): boolean {
+  return SENSITIVE_SETTING_KEY.test(key);
+}
+
 export interface BackupDocument {
   format: typeof BACKUP_FORMAT;
   formatVersion: number;

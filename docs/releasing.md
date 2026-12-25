@@ -30,8 +30,7 @@ Rules the workflow enforces:
 2. The bump also sets the version in every workspace `package.json` (root,
    `apps/api`, `apps/web`, `packages/shared`, `packages/themes/default`,
    `packages/plugin-sdk`, `packages/theme-sdk`, and
-   `packages/create-openpress` — version only; that package is not
-   published) and the fallback core version in
+   `packages/create-openpress`) and the fallback core version in
    `apps/api/src/extensions/plugin-manifest.ts`. Commit all of it:
    `node scripts/version.mjs check` (run by the Version file check, CI, and
    the Release workflow) fails when any of them drift from `VERSION.md`.
@@ -89,7 +88,7 @@ Or, from a GitHub checkout, print a Compose file pinned to a version. This does 
 node packages/create-openpress/bin/create-openpress.mjs compose 1.2.0 > docker-compose.ghcr.yml
 ```
 
-`npx create-openpress compose` is not available. `create-openpress` is not published.
+`npx create-openpress@latest compose 1.2.0` prints the same file from npm.
 
 The first push creates the GHCR packages. GitHub often leaves a new package private even when the repository is public. Open each package's settings, link it to `foisalislambd/openpress`, and set the visibility to public if `docker pull` should work without a login.
 
@@ -97,42 +96,46 @@ The first push creates the GHCR packages. GitHub often leaves a new package priv
 
 | Package | What it is |
 |---|---|
+| `create-openpress` | Project scaffolder: `npm create openpress@latest my-site`. Published by the Release workflow. |
 | `@openpress/plugin-sdk` | Types for `plugin.json` and `activate(ctx)`. Published by the Release workflow. |
 | `@openpress/theme-sdk` | Types for `theme.json`. Published by the Release workflow. |
-| `create-openpress` | Project scaffolder. **Not published.** `"private": true`. The workflow's publish loop is `packages/plugin-sdk` and `packages/theme-sdk` only, and it exits if that loop ever names `create-openpress` or a private package. |
 
-The committed SDK versions must already match `VERSION.md` (the workflow checks and fails on drift instead of rewriting them in the runner). Stable SDK versions use the `latest` dist-tag. Prereleases use `next`. Each published tarball includes its `LICENSE` file.
+The committed package versions must already match `VERSION.md` (the workflow checks and fails on drift instead of rewriting them in the runner). Stable versions use the `latest` dist-tag. Prereleases use `next`. Each published tarball includes its `LICENSE` file. `create-openpress` packs the project template via its `prepack` script, so the published tarball scaffolds standalone.
 
 ```bash
+npm create openpress@latest my-site
 npm install -D @openpress/plugin-sdk @openpress/theme-sdk
 ```
 
-Use the scaffolder from a checkout, not from npm:
+### Trusted publishing (no npm token)
 
-```bash
-node packages/create-openpress/bin/create-openpress.mjs ../my-site --yes
-```
+The npm job publishes with **npm trusted publishing** (OIDC): GitHub Actions proves this repository + `release.yml` workflow identity to npm and receives a short-lived publish credential. There is no `NPM_TOKEN` secret — a leftover token in the environment would make the npm CLI use it and never try OIDC, so the workflow sets none. Requirements the workflow already meets: GitHub-hosted runner, `id-token: write`, Node 24 (npm 11.5.1+), `repository.url` in each `package.json` pointing at this repo. Provenance attestations are generated automatically.
 
-`npx create-openpress` and `npm create openpress` are the future commands. They are not published. The npm name is provisional and this document does not claim it is available. A future publish has to remove `"private": true`, confirm the registry name, and add the package to the workflow on purpose. Do not do that as part of an unrelated release.
+Trusted publishing can only be attached to a package that **already exists** on npm, so the first publish of each package is manual (one time, owner only):
 
-Publish of the two SDK packages uses `npm publish --provenance --access public`. Provenance needs the workflow `id-token: write` permission, which this repository's release workflow sets. It also needs `NPM_TOKEN`. The `create-openpress` GitHub Actions workflow only runs tests and has `contents: read`.
+1. **Create the npm organization.** At [npmjs.com/org/create](https://www.npmjs.com/org/create), create an organization named `openpress` with the account that should own the scope (public packages are free; enable 2FA on the account first). `@openpress` is an organization scope, not the GitHub user `foisalislambd`.
+2. **Publish each package once by hand** from a checkout of the release commit:
 
-### If `NPM_TOKEN` is missing
+   ```bash
+   pnpm install --frozen-lockfile
+   pnpm --filter @openpress/plugin-sdk --filter @openpress/theme-sdk --filter create-openpress build
+   npm login
+   npm publish --access public ./packages/plugin-sdk
+   npm publish --access public ./packages/theme-sdk
+   npm publish --access public ./packages/create-openpress
+   ```
 
-The npm job **fails** (the git tag, GitHub Release, and container images have already published). Add the secret and run the workflow again with **retry** to publish the packages for that same version. A green release therefore always means the SDKs really published.
+   (`create-openpress` prepack copies the project template into the tarball; do not pass `--ignore-scripts`.)
+3. **Configure the trusted publisher** for each of the three packages: npmjs.com → package → Settings → Trusted publisher → GitHub Actions, with organization/user `foisalislambd`, repository `openpress`, workflow filename `release.yml`, and **allow publish** enabled (new trusted publishers default to staged publishing only). Do this right before a release run: an unused trusted-publisher configuration expires if its first publish does not succeed within about 48 hours.
+4. **Disallow tokens** (recommended): in each package's publishing access settings, choose "Require two-factor authentication and disallow tokens". From then on only this workflow (or a person with 2FA) can publish. Delete any old `NPM_TOKEN` repository secret.
 
-### Names that were free on 2026-11-02
-
-The registry returned 404 for `@openpress/plugin-sdk`, `@openpress/theme-sdk`, and `create-openpress` on that date. `@open-press/*` (with a hyphen) is a different project. Do not publish there. `create-openpress` stays unpublished: the name was not re-checked for this change and is not reserved by this repository.
-
-`@openpress` is an organization scope, not the GitHub user `foisalislambd`. npm will reject the first publish until that organization exists and the token can write to it.
+After that, merging a higher `VERSION.md` to `main` publishes all three packages automatically. If a publish fails because trust is not configured yet, the job error says so; finish steps 1–3 and re-run the workflow with **retry** — already-published versions are skipped, so a retry only publishes what is missing. A green release therefore always means the packages really published.
 
 ## Secrets and access the owner sets up once
 
-1. **npm organization.** Create an organization named `openpress` at [npmjs.com/org/create](https://www.npmjs.com/org/create) with the account that should own the scope. Public packages are free.
-2. **`NPM_TOKEN`.** In npm, create a granular access token (or an automation token) that can publish `@openpress/plugin-sdk` and `@openpress/theme-sdk`. Do not grant it a publish path for `create-openpress` while that package is source-only. Enable bypass for 2FA / CI so Actions can publish the SDKs. Add it to the GitHub repository as a secret named exactly `NPM_TOKEN` (Settings → Secrets and variables → Actions). The npm job fails the release when it is missing. Longer term, replace the long-lived token with npm trusted publishing (OIDC): configure each SDK package on npmjs.com to trust this repository's `release.yml` workflow, then the token can be deleted — that configuration lives on npm, not in this repo, so it is an owner step.
-3. **Actions permissions.** Settings → Actions → General → Workflow permissions: read and write, so the workflow can push tags and create Releases. The workflow itself grants least privilege per job (read-only by default; `contents: write` only in `prepare`, `packages: write` + `id-token: write` only in `docker`, `id-token: write` only in `npm`).
-4. **GHCR visibility.** After the first release, set `openpress-api` and `openpress-web` to public if pulls should be anonymous.
-5. **Package link.** On each GHCR package, connect it to this repository so the token from Actions keeps working.
+1. **npm organization + first publish + trusted publisher** — see above. No npm token is stored anywhere after that.
+2. **Actions permissions.** Settings → Actions → General → Workflow permissions: read and write, so the workflow can push tags and create Releases. The workflow itself grants least privilege per job (read-only by default; `contents: write` only in `prepare`, `packages: write` + `id-token: write` only in `docker`, `id-token: write` only in `npm`).
+3. **GHCR visibility.** After the first release, set `openpress-api` and `openpress-web` to public if pulls should be anonymous.
+4. **Package link.** On each GHCR package, connect it to this repository so the token from Actions keeps working.
 
 No other secret is required for the git tag, the GitHub Release, or the images. `GITHUB_TOKEN` is provided by Actions.

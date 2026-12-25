@@ -17,6 +17,8 @@ import { DbService } from '../db/db.service';
 import { isSafeInternalPath } from '../feeds/wxr';
 import { currentSiteId } from '../sites/site-context';
 import { AuditService } from './audit.service';
+import { HooksService, NOOP_HOOKS } from '../hooks/hooks.service';
+import { filterRedirect, filterResponseStatus, REDIRECT_STATUSES } from '../rewrite/redirect-hooks';
 
 /** Exact phrase the caller must send to confirm a demo reset. */
 export const DEMO_RESET_CONFIRMATION = 'RESET DEMO';
@@ -42,10 +44,14 @@ class DemoResetDto {
 
 @Controller()
 export class PlatformController {
+  private readonly hooks: HooksService;
   constructor(
     private db: DbService,
     private audit: AuditService,
-  ) {}
+    hooks?: HooksService,
+  ) {
+    this.hooks = hooks ?? NOOP_HOOKS;
+  }
 
   @Get('health')
   async health() {
@@ -121,7 +127,14 @@ export class PlatformController {
     // Never hand back a stored protocol-relative or external target, even if
     // a legacy/imported row contains one.
     if (!row || !isSafeInternalPath(row.toPath)) return { to: null };
-    return { to: row.toPath, statusCode: row.statusCode };
+    // redirect filter (relative/same-origin validated; false cancels) and
+    // response.status (redirect codes only). No site URL is resolved on
+    // this surface, so core allowed hosts is empty and absolute targets
+    // are never accepted here — redirect.allowed_hosts can only narrow.
+    const outcome = await filterRedirect(this.hooks, row.toPath, row.statusCode, []);
+    if (outcome.action === 'cancelled') return { to: null };
+    const statusCode = await filterResponseStatus(this.hooks, row.statusCode, path, REDIRECT_STATUSES);
+    return { to: outcome.to, statusCode };
   }
 
   @Post('redirects')

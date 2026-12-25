@@ -36,7 +36,25 @@ jobs:
           set -euo pipefail
           pnpm --filter create-openpress build
           pnpm test:release
-          test "$(node -p "require('./packages/create-openpress/package.json').private")" = "true"
+          test "$(node -p "require('./packages/create-openpress/package.json').private")" != "true"
+
+      # The published tarball must scaffold standalone: pack it, unpack it
+      # outside the checkout, and create a project from the tarball alone.
+      - name: Packed tarball scaffolds standalone
+        shell: bash
+        run: |
+          set -euo pipefail
+          pack_dir="$(mktemp -d)"
+          pnpm --filter create-openpress pack --pack-destination "$pack_dir"
+          tar -xzf "$pack_dir"/create-openpress-*.tgz -C "$pack_dir"
+          test -f "$pack_dir/package/template/VERSION.md"
+          test -f "$pack_dir/package/template/apps/api/package.json"
+          dest="$(mktemp -d)/tarball-site"
+          node "$pack_dir/package/bin/create-openpress.mjs" "$dest" --yes --skip-install
+          test -f "$dest/apps/api/.env"
+          test -f "$dest/apps/web/.env"
+          test -f "$dest/SETUP.md"
+          grep -q "$(cat VERSION.md | tail -1)" "$dest/VERSION.md"
 
       - name: Scaffold, migrate, and build a generated project
         shell: bash

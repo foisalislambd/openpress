@@ -16,7 +16,7 @@ pnpm install
 
 ### Or scaffold a new directory with create-openpress
 
-Available from this checkout, or from a tarball packed in this checkout. **Not published.** `npx create-openpress` and `npm create openpress` do not work yet. The npm name is provisional.
+From npm: `npm create openpress@latest my-site` (or `npx create-openpress@latest my-site`). From this checkout, or a tarball packed in this checkout, the same CLI runs as below.
 
 ```bash
 node packages/create-openpress/bin/create-openpress.mjs --help

@@ -1,4 +1,4 @@
-import { Injectable } from '@nestjs/common';
+import { Injectable, Optional } from '@nestjs/common';
 import { JwtService } from '@nestjs/jwt';
 import { existsSync, readdirSync, readFileSync, statfsSync } from 'fs';
 import { join, resolve } from 'path';
@@ -7,6 +7,13 @@ import { extractSessionToken, validateSessionToken } from '../auth/session-token
 import { DbService } from '../db/db.service';
 import { compareVersions } from '../extensions/package-signature';
 import { OPENPRESS_VERSION } from '../extensions/plugin-manifest';
+import { HooksService, NOOP_HOOKS } from '../hooks/hooks.service';
+import {
+  autoUpdateVetoed,
+  suppressDroppedUpdates,
+  validateCoreUpdate,
+} from '../hooks/h4c-hooks';
+import { resolveMaintenanceFilter } from '../settings/settings-hooks';
 import { SettingsService } from '../settings/settings.service';
 import { currentSiteId } from '../sites/site-context';
 import { BACKUP_DIR } from './backup.service';
@@ -46,6 +53,9 @@ export class OpsService {
     private jwt: JwtService,
     private caps: CapabilitiesService,
     private settings: SettingsService,
+    // Optional so manual construction in tests/scripts still works;
+    // Nest injects the global HooksService in the real app.
+    @Optional() private hooks: HooksService = NOOP_HOOKS,
   ) {}
 
   async setMaintenance(
@@ -127,12 +137,25 @@ export class OpsService {
        WHERE key IN ('maintenanceMode', 'maintenanceMessage', 'maintenanceRetryAfter')`,
     );
     const map = Object.fromEntries(rows.map((row) => [row.key, row.value]));
+    const coreEnabled = map.maintenanceMode === true;
+    const coreMessage =
+      typeof map.maintenanceMessage === 'string' && map.maintenanceMessage.trim()
+        ? map.maintenanceMessage.slice(0, 500)
+        : 'We are doing a little maintenance. Please check back soon.';
+    // maintenance.active filter, deny-safe: a plugin may turn
+    // maintenance on or change the message, but can never turn off
+    // maintenance an admin enabled (see resolveMaintenanceFilter).
+    const filtered = resolveMaintenanceFilter(
+      coreEnabled,
+      coreMessage,
+      await this.hooks.applyFilters('maintenance.active', {
+        active: coreEnabled,
+        message: coreMessage,
+      }),
+    );
     return {
-      enabled: map.maintenanceMode === true,
-      message:
-        typeof map.maintenanceMessage === 'string' && map.maintenanceMessage.trim()
-          ? map.maintenanceMessage.slice(0, 500)
-          : 'We are doing a little maintenance. Please check back soon.',
+      enabled: filtered.active,
+      message: filtered.message,
       retryAfterSeconds: Math.min(86400, Math.max(60, Number(map.maintenanceRetryAfter) || 3600)),
     };
   }
@@ -265,23 +288,99 @@ export class OpsService {
       autoUpdatePlugins: (await this.setting<boolean>('autoUpdatePlugins')) === true,
       autoUpdateThemes: (await this.setting<boolean>('autoUpdateThemes')) === true,
     };
+    const coreNotice = {
+      currentVersion: OPENPRESS_VERSION,
+      latestVersion: core?.latestVersion ?? null,
+      updateAvailable: Boolean(
+        core?.latestVersion && compareVersions(OPENPRESS_VERSION, core.latestVersion) < 0,
+      ),
+      releaseUrl: core?.releaseUrl ?? null,
+      checkedAt: core?.checkedAt ?? null,
+      error: core?.error ?? null,
+      applyMode: 'notify-only' as const,
+      note: 'Core updates are applied by deploying the new release (pull + migrate); OpenPress never overwrites its own code in place.',
+    };
+    // updates.core may only suppress or downgrade the notice; it can
+    // never invent a newer version than the feed reported.
+    const filteredCore = validateCoreUpdate(
+      await this.hooks.applyFilters('updates.core', structuredClone(coreNotice), {
+        update: structuredClone(coreNotice),
+      }),
+      coreNotice,
+    );
+    // updates.plugins / updates.themes are subset-only notice filters:
+    // dropped entries keep their row, lose their `available` notice.
+    const filterNotices = async (
+      hook: 'updates.plugins' | 'updates.themes',
+      entries: ReturnType<OpsService['extensionUpdates']>,
+    ) => {
+      const notices = entries.filter((entry) => entry.available);
+      const filtered = await this.hooks.applyFilters(hook, structuredClone(notices), {
+        updates: structuredClone(notices),
+      });
+      return suppressDroppedUpdates(filtered, entries);
+    };
+    const plugins = await filterNotices(
+      'updates.plugins',
+      this.extensionUpdates(this.installedExtensions(PLUGINS_DIR, 'plugin.json'), catalog, 'plugin'),
+    );
+    const themes = await filterNotices(
+      'updates.themes',
+      this.extensionUpdates(this.installedExtensions(THEMES_DIR, 'theme.json'), catalog, 'theme'),
+    );
+    // Auto-update evaluation. OpenPress never silently installs code
+    // (core is deploy-applied, extensions go through stage/review), so
+    // an enabled toggle produces notify-only results; the
+    // updates.before_auto filter may veto an item outright, and
+    // updates.auto_complete reports the outcome of the evaluation.
+    const candidates: { kind: string; id: string; fromVersion: string; toVersion: string }[] = [];
+    if (toggles.autoUpdateCore && filteredCore.updateAvailable && filteredCore.latestVersion) {
+      candidates.push({
+        kind: 'core',
+        id: 'openpress',
+        fromVersion: OPENPRESS_VERSION,
+        toVersion: filteredCore.latestVersion,
+      });
+    }
+    if (toggles.autoUpdatePlugins) {
+      for (const entry of plugins) {
+        if (entry.available) {
+          candidates.push({
+            kind: 'plugin',
+            id: entry.id,
+            fromVersion: entry.version,
+            toVersion: entry.available.version,
+          });
+        }
+      }
+    }
+    if (toggles.autoUpdateThemes) {
+      for (const entry of themes) {
+        if (entry.available) {
+          candidates.push({
+            kind: 'theme',
+            id: entry.id,
+            fromVersion: entry.version,
+            toVersion: entry.available.version,
+          });
+        }
+      }
+    }
+    const results: ((typeof candidates)[number] & { status: 'vetoed' | 'notify-only' })[] = [];
+    for (const item of candidates) {
+      const verdict = await this.hooks.applyFilters('updates.before_auto', true, { item });
+      results.push({ ...item, status: autoUpdateVetoed(verdict) ? 'vetoed' : 'notify-only' });
+    }
+    if (toggles.autoUpdateCore || toggles.autoUpdatePlugins || toggles.autoUpdateThemes) {
+      await this.hooks.doAction('updates.auto_complete', { results });
+    }
     return {
-      core: {
-        currentVersion: OPENPRESS_VERSION,
-        latestVersion: core?.latestVersion ?? null,
-        updateAvailable: Boolean(
-          core?.latestVersion && compareVersions(OPENPRESS_VERSION, core.latestVersion) < 0,
-        ),
-        releaseUrl: core?.releaseUrl ?? null,
-        checkedAt: core?.checkedAt ?? null,
-        error: core?.error ?? null,
-        applyMode: 'notify-only' as const,
-        note: 'Core updates are applied by deploying the new release (pull + migrate); OpenPress never overwrites its own code in place.',
-      },
-      plugins: this.extensionUpdates(this.installedExtensions(PLUGINS_DIR, 'plugin.json'), catalog, 'plugin'),
-      themes: this.extensionUpdates(this.installedExtensions(THEMES_DIR, 'theme.json'), catalog, 'theme'),
+      core: filteredCore,
+      plugins,
+      themes,
       catalogConfigured: catalog.length > 0,
       toggles,
+      autoUpdate: { results },
     };
   }
 

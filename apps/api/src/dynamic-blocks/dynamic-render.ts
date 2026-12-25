@@ -178,10 +178,22 @@ export function navigationHtml(items: MenuNode[], props: DynamicProps | undefine
   const list = items
     .slice(0, 100)
     .map((item) => {
-      const href = safeUrl(item.url ?? '');
-      const target = item.target === '_blank' ? ' target="_blank" rel="noopener noreferrer"' : '';
+      const attrs = item.linkAttrs ?? {};
+      const href = safeUrl(attrs.href ?? item.url ?? '');
+      const targetValue = attrs.target ?? item.target;
+      const rel = [attrs.rel, targetValue === '_blank' ? 'noopener noreferrer' : '']
+        .filter(Boolean)
+        .join(' ');
+      const extra = [
+        attrs.class ? ` class="${esc(attrs.class)}"` : '',
+        attrs.id ? ` id="${esc(attrs.id)}"` : '',
+        attrs.title ? ` title="${esc(attrs.title)}"` : '',
+        attrs['aria-label'] ? ` aria-label="${esc(attrs['aria-label'])}"` : '',
+        targetValue === '_blank' || targetValue === '_self' ? ` target="${targetValue}"` : '',
+        rel ? ` rel="${esc(rel)}"` : '',
+      ].join('');
       const link = href
-        ? `<a href="${esc(href)}"${target}>${esc(item.title)}</a>`
+        ? `<a href="${esc(href)}"${extra}>${esc(item.title)}</a>`
         : `<span>${esc(item.title)}</span>`;
       const children = item.children?.length ? navigationHtml(item.children, props, depth + 1) : '';
       return `<li class="op-dynamic-nav-item">${link}${children}</li>`;
@@ -362,6 +374,12 @@ export function monthArchiveHref(year: number, month: number): string {
 }
 
 /**
+ * Resolves a date-archive href (the async caller applies the date_link
+ * filter and validates the result; sync rendering only looks it up).
+ */
+export type DateLinkResolver = (year: number, month: number) => string;
+
+/**
  * Month grid; days with posts are emphasised and the caption links to
  * the month archive (/date/YYYY/MM).
  */
@@ -371,6 +389,7 @@ export function calendarHtml(
   postDays: ReadonlySet<number>,
   props: DynamicProps | undefined,
   today: Date = new Date(),
+  dateLink: DateLinkResolver = monthArchiveHref,
 ): string {
   const first = new Date(Date.UTC(year, month - 1, 1));
   const daysInMonth = new Date(Date.UTC(year, month, 0)).getUTCDate();
@@ -393,7 +412,7 @@ export function calendarHtml(
   for (let i = 0; i < cells.length; i += 7) rows.push(`<tr>${cells.slice(i, i + 7).join('')}</tr>`);
   return (
     `<div class="op-dynamic op-calendar"><table>` +
-    `<caption><a href="${monthArchiveHref(year, month)}">${MONTH_NAMES[month - 1]} ${year}</a></caption>` +
+    `<caption><a href="${esc(dateLink(year, month))}">${MONTH_NAMES[month - 1]} ${year}</a></caption>` +
     `<thead><tr>${head}</tr></thead><tbody>${rows.join('')}</tbody></table></div>`
   );
 }
@@ -401,6 +420,7 @@ export function calendarHtml(
 export function archivesHtml(
   rows: { month: string | Date; count: number }[],
   props: DynamicProps | undefined,
+  dateLink: DateLinkResolver = monthArchiveHref,
 ): string {
   const showCount = propBool(props, true, 'showCount', 'showPostCounts');
   const items = rows
@@ -408,8 +428,8 @@ export function archivesHtml(
       const date = row.month instanceof Date ? row.month : new Date(row.month);
       if (Number.isNaN(date.getTime())) return '';
       const label = `${MONTH_NAMES[date.getUTCMonth()]} ${date.getUTCFullYear()}`;
-      const href = monthArchiveHref(date.getUTCFullYear(), date.getUTCMonth() + 1);
-      return `<li><a href="${href}">${esc(label)}</a>${showCount ? ` <span class="op-dynamic-count">(${row.count})</span>` : ''}</li>`;
+      const href = dateLink(date.getUTCFullYear(), date.getUTCMonth() + 1);
+      return `<li><a href="${esc(href)}">${esc(label)}</a>${showCount ? ` <span class="op-dynamic-count">(${row.count})</span>` : ''}</li>`;
     })
     .join('');
   return `<div class="op-dynamic op-archives">${heading(props, '')}<ul class="op-dynamic-archives">${items}</ul></div>`;

@@ -62,7 +62,7 @@ is a pixel copy of wp-admin.
 | Capability | Status |
 | --- | --- |
 | Sandboxed plugins: manifest permissions enforced parent-side, stage → review → commit install, signing, rollback, bulk actions, must-use tier | Have |
-| Hooks (actions/filters), shortcodes (incl. enclosing), block registration with variations, REST routes, GraphQL queries + mutations, cron, transients, collections, metaboxes with typed fields, asset enqueue with dependencies | Have |
+| Hooks (283 actions/filters; full WordPress hook list audited — meaningful set implemented, WP-internal surfaces documented as not applicable), shortcodes (incl. enclosing), block registration with variations, REST routes, GraphQL queries + mutations, cron, transients, collections, metaboxes with typed fields, asset enqueue with dependencies | Have |
 | Directory: registry feed, browse/search/install plugins and themes in admin, update checks and auto-update settings | Have |
 | CLI site operations (`openpress` commands for plugin/theme/user/cron/option/content/backup) and `create-openpress` scaffolding | Have |
 | Multisite: sites, domain mapping, per-site roles/options, network admin, per-site plugin activation matrix, network settings, site signup/clone | Have |

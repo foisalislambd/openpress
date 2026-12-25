@@ -6,6 +6,7 @@ import { FlatMenuItem, menuParentError, nestMenuItems, safeMenuUrl } from './men
 import { currentSiteId } from '../sites/site-context';
 import { findUniqueSlug, slugBase } from '../db/slug';
 import { HooksService, NOOP_HOOKS } from '../hooks/hooks.service';
+import { filterMenuItems } from './menu-hooks';
 
 @Injectable()
 export class MenusService {
@@ -95,6 +96,7 @@ export class MenusService {
        VALUES ($1, $2, $3, $4, $5, $6, $7, $8)`,
       [id, menuId, parentId, (position?.max ?? -1) + 1, title, url, type, input.objectId || null],
     );
+    await this.hooks.doAction('menu.item_saved', { menuId, itemId: id });
     await this.syncSettings();
     return { id };
   }
@@ -124,6 +126,11 @@ export class MenusService {
         );
       }
     });
+    await this.hooks.doAction('menu.item_saved', {
+      menuId,
+      itemId: null,
+      itemIds: next.map((item) => item.id),
+    });
     await this.syncSettings();
     return this.one(menuId);
   }
@@ -151,6 +158,7 @@ export class MenusService {
       `UPDATE nav_menu_items SET title = $2, url = $3, "parentId" = $4, position = $5 WHERE id = $1`,
       [id, title, url, parentId, input.position ?? current.position],
     );
+    await this.hooks.doAction('menu.item_saved', { menuId: current.menuId, itemId: id });
     await this.syncSettings();
     return { id };
   }
@@ -239,12 +247,20 @@ export class MenusService {
     if (!count?.count) return current;
     const listed = await this.list();
     const byId = new Map(listed.menus.map((menu) => [menu.id, menu.name]));
+    const menus = await Promise.all(
+      listed.menus.map(async (menu) => {
+        const location =
+          Object.entries(listed.locations).find(([, menuId]) => menuId === menu.id)?.[0] ?? null;
+        const items = await filterMenuItems(this.hooks, menu.items, {
+          menu: { id: menu.id, name: menu.name, slug: menu.slug },
+          location,
+        });
+        return { name: menu.name, items: flatten(items) };
+      }),
+    );
     return {
       ...current,
-      menus: listed.menus.map((menu) => ({
-        name: menu.name,
-        items: flatten(menu.items),
-      })),
+      menus,
       menuLocations: locationNames(listed.locations, byId),
     };
   }
@@ -337,10 +353,21 @@ function stripMenu(item: FlatMenuItem & { menuId?: string }): FlatMenuItem {
   };
 }
 
-function flatten(items: { title: string; url: string; children?: { title: string; url: string }[] }[]): unknown[] {
-  return items.map((item) => ({
-    label: item.title,
-    url: item.url,
-    children: item.children?.length ? flatten(item.children) : undefined,
-  }));
+type Flattenable = {
+  title: string;
+  url: string;
+  linkAttrs?: Record<string, string>;
+  children?: Flattenable[];
+};
+
+function flatten(items: Flattenable[]): unknown[] {
+  return items.map((item) => {
+    const { href, ...linkAttrs } = item.linkAttrs ?? {};
+    return {
+      label: item.title,
+      url: href ?? item.url,
+      ...(Object.keys(linkAttrs).length ? { linkAttrs } : {}),
+      children: item.children?.length ? flatten(item.children) : undefined,
+    };
+  });
 }

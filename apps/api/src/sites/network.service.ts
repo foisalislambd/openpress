@@ -13,6 +13,8 @@ import { AuditService } from '../platform/audit.service';
 import { hashPassword, hashResetToken } from '../auth/password';
 import { MailService } from '../jobs/mail.service';
 import { SitesService } from './sites.service';
+import { HooksService, NOOP_HOOKS } from '../hooks/hooks.service';
+import { filterHookMail } from '../auth/user-hooks';
 
 export type SignupMode = 'none' | 'site' | 'user' | 'both';
 
@@ -50,13 +52,18 @@ const GENERIC_SIGNUP =
 
 @Injectable()
 export class NetworkService {
+  private readonly hooks: HooksService;
+
   constructor(
     private db: DbService,
     private caps: CapabilitiesService,
     private audit: AuditService,
     @Optional() private mail?: MailService,
     @Optional() private sites?: SitesService,
-  ) {}
+    @Optional() hooks?: HooksService,
+  ) {
+    this.hooks = hooks ?? NOOP_HOOKS;
+  }
 
   async settings(): Promise<NetworkSettings> {
     const rows = await this.db.query<{ key: string; value: unknown }>(
@@ -277,6 +284,10 @@ export class NetworkService {
       throw error;
     }
     await this.audit.record('network.site_signup', { siteId, slug: row.siteSlug }, userId);
+    await this.hooks.doAction('site.created', { siteId, slug: row.siteSlug, adminId: userId });
+    await this.hooks.doAction('site.signup_finished', { siteId, userId });
+    await this.hooks.doAction('user.activated', { userId, siteId });
+    await this.hooks.doAction('user.added_to_site', { userId, siteId, role: 'ADMIN' });
     const fill = (template: string) =>
       template
         .replaceAll('{{siteName}}', row.siteName)
@@ -284,7 +295,19 @@ export class NetworkService {
         .replaceAll('{{siteUrl}}', `${(process.env.WEB_ORIGIN || '').replace(/\/$/, '')}/?site=${row.siteSlug}`)
         .replaceAll('{{name}}', row.name)
         .replaceAll('{{email}}', row.email);
-    await this.sendMail(row.email, fill(settings.welcomeEmailSubject), fill(settings.welcomeEmailBody));
+    // user.welcome_email on the actual payload; recipient is pinned
+    // to the new account address (see filterHookMail).
+    const welcome = await filterHookMail(
+      this.hooks,
+      'user.welcome_email',
+      {
+        to: row.email,
+        subject: fill(settings.welcomeEmailSubject),
+        text: fill(settings.welcomeEmailBody),
+      },
+      { userId },
+    );
+    await this.sendMail(welcome.to, welcome.subject, welcome.text);
     if (settings.networkAdminEmail) {
       await this.sendMail(
         settings.networkAdminEmail,
@@ -494,6 +517,7 @@ export class NetworkService {
       throw error;
     }
     await this.audit.record('network.site_cloned', { sourceId, siteId, slug, counts }, actorId);
+    await this.hooks.doAction('site.created', { siteId, slug, adminId: actorId });
     return { id: siteId, name, slug, clonedFrom: sourceId, counts };
   }
 
@@ -545,9 +569,28 @@ export class NetworkService {
     if (input.networkAdmin !== undefined) {
       await this.db.query('UPDATE users SET "networkAdmin" = $2, "updatedAt" = now() WHERE id = $1', [id, input.networkAdmin]);
     }
+    const existingMemberships = new Map(
+      (
+        await this.db
+          .query<{ siteId: string; role: string }>(
+            'SELECT "siteId", role FROM site_users WHERE "userId" = $1',
+            [id],
+          )
+          .catch(() => [] as { siteId: string; role: string }[])
+      ).map((row) => [row.siteId, row.role]),
+    );
     for (const membership of input.memberships ?? []) {
+      const oldRole = existingMemberships.get(membership.siteId) ?? null;
       if (membership.role === null || membership.role === '') {
         await this.db.query('DELETE FROM site_users WHERE "siteId" = $1 AND "userId" = $2', [membership.siteId, id]);
+        if (oldRole) {
+          await this.hooks.doAction('user.role_changed', {
+            userId: id,
+            oldRole,
+            newRole: null,
+            siteId: membership.siteId,
+          });
+        }
         continue;
       }
       await this.caps.assertAssignable(actorId, membership.role);
@@ -556,6 +599,20 @@ export class NetworkService {
          ON CONFLICT ("siteId", "userId") DO UPDATE SET role = EXCLUDED.role`,
         [membership.siteId, id, membership.role],
       );
+      if (!oldRole) {
+        await this.hooks.doAction('user.added_to_site', {
+          userId: id,
+          siteId: membership.siteId,
+          role: membership.role,
+        });
+      } else if (oldRole !== membership.role) {
+        await this.hooks.doAction('user.role_changed', {
+          userId: id,
+          oldRole,
+          newRole: membership.role,
+          siteId: membership.siteId,
+        });
+      }
     }
     await this.audit.record(
       'network.user_updated',

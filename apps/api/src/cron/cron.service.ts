@@ -5,6 +5,84 @@ import { newId } from '../db/ids';
 import { HooksService } from '../hooks/hooks.service';
 import { CRON_HOOK, failureDelaySeconds, nextRun, skippedIntervals } from './cron-schedule';
 
+export interface CronScheduleEvent {
+  hook: string;
+  runAt: string;
+  intervalSeconds: number | null;
+  args: unknown[];
+}
+
+/**
+ * Resolve a cron.before_schedule filter result. `false` vetoes the
+ * schedule. Otherwise the plugin may adjust runAt/intervalSeconds/
+ * args within the same limits core enforces; the hook name is
+ * immutable (a plugin cannot retarget an event at another hook) and
+ * any invalid field falls back to the core value.
+ */
+export function resolveCronScheduleEvent(
+  core: CronScheduleEvent,
+  result: unknown,
+): { vetoed: boolean; event: CronScheduleEvent } {
+  if (result === false) return { vetoed: true, event: core };
+  const candidate =
+    result !== null &&
+    typeof result === 'object' &&
+    !Array.isArray(result) &&
+    'event' in (result as Record<string, unknown>) &&
+    typeof (result as { event: unknown }).event === 'object'
+      ? ((result as { event: Record<string, unknown> }).event)
+      : result;
+  if (candidate === null || typeof candidate !== 'object' || Array.isArray(candidate)) {
+    return { vetoed: false, event: core };
+  }
+  const record = candidate as Record<string, unknown>;
+  const event = { ...core };
+  if (typeof record.runAt === 'string') {
+    const when = new Date(record.runAt);
+    if (
+      !Number.isNaN(when.getTime()) &&
+      when.getTime() <= Date.now() + 10 * 366 * 24 * 3600 * 1000
+    ) {
+      event.runAt = when.toISOString();
+    }
+  }
+  if (record.intervalSeconds === null) {
+    event.intervalSeconds = null;
+  } else if (record.intervalSeconds !== undefined) {
+    const interval = Math.floor(Number(record.intervalSeconds));
+    if (Number.isFinite(interval) && interval >= 15 && interval <= 366 * 24 * 3600) {
+      event.intervalSeconds = interval;
+    }
+  }
+  if (Array.isArray(record.args)) {
+    const args = record.args.slice(0, 8);
+    try {
+      if (JSON.stringify(args).length <= 4000) event.args = args;
+    } catch {
+      // Unserializable args keep the core args.
+    }
+  }
+  return { vetoed: false, event };
+}
+
+/**
+ * cron.tick result clamp: a plugin may run fewer of the due events
+ * this tick (0..dueCount) but can never invent extra work beyond
+ * what is actually due. Invalid results run everything due.
+ */
+export function clampCronTickCount(dueCount: number, result: unknown): number {
+  const candidate =
+    result !== null &&
+    typeof result === 'object' &&
+    !Array.isArray(result) &&
+    'dueCount' in (result as Record<string, unknown>)
+      ? (result as { dueCount: unknown }).dueCount
+      : result;
+  const count = Number(candidate);
+  if (!Number.isFinite(count)) return dueCount;
+  return Math.max(0, Math.min(dueCount, Math.floor(count)));
+}
+
 const DEFAULTS: { hook: string; intervalSeconds: number }[] = [
   { hook: 'openpress.publish_due', intervalSeconds: 30 },
   { hook: 'openpress.purge_stale', intervalSeconds: 3600 },
@@ -45,17 +123,30 @@ export class CronService implements OnModuleInit, OnModuleDestroy {
   async schedule(input: { hook: string; args?: unknown[]; runAt?: string; intervalSeconds?: number | null }) {
     const hook = input.hook.trim();
     if (!CRON_HOOK.test(hook)) throw new BadRequestException('Invalid cron hook');
-    const interval = input.intervalSeconds == null ? null : Math.floor(input.intervalSeconds);
+    let interval = input.intervalSeconds == null ? null : Math.floor(input.intervalSeconds);
     if (interval !== null && (interval < 15 || interval > 366 * 24 * 3600)) {
       throw new BadRequestException('Recurring events need between 15 seconds and one year');
     }
-    const args = Array.isArray(input.args) ? input.args.slice(0, 8) : [];
+    let args = Array.isArray(input.args) ? input.args.slice(0, 8) : [];
     if (JSON.stringify(args).length > 4000) throw new BadRequestException('Cron args are too large');
-    const when = input.runAt ? new Date(input.runAt) : new Date();
+    let when = input.runAt ? new Date(input.runAt) : new Date();
     if (Number.isNaN(when.getTime())) throw new BadRequestException('Invalid runAt');
     if (when.getTime() > Date.now() + 10 * 366 * 24 * 3600 * 1000) {
       throw new BadRequestException('That run date is too far in the future');
     }
+    // cron.before_schedule: false vetoes (including core default
+    // events); a returned event may adjust runAt/interval/args within
+    // core limits, never the hook name.
+    const filtered = resolveCronScheduleEvent(
+      { hook, runAt: when.toISOString(), intervalSeconds: interval, args },
+      await this.hooks.applyFilters('cron.before_schedule', {
+        event: { hook, runAt: when.toISOString(), intervalSeconds: interval, args },
+      }),
+    );
+    if (filtered.vetoed) throw new BadRequestException('Scheduling vetoed by a plugin');
+    when = new Date(filtered.event.runAt);
+    interval = filtered.event.intervalSeconds;
+    args = filtered.event.args;
     if (interval) {
       const existing = await this.db.query<{ id: string; args: unknown; nextRunAt: Date }>(
         'SELECT id, args, "nextRunAt" FROM cron_events WHERE hook = $1 AND "intervalSeconds" = $2',
@@ -83,12 +174,35 @@ export class CronService implements OnModuleInit, OnModuleDestroy {
       }
       throw error;
     }
+    // cron.scheduled fires only on an actual insert, not when an
+    // identical recurring event already existed (duplicate return).
+    await this.hooks.doAction('cron.scheduled', {
+      hook,
+      runAt: when.toISOString(),
+      intervalSeconds: interval,
+    });
     return { id, hook, nextRunAt: when.toISOString(), intervalSeconds: interval };
   }
 
   async unschedule(id: string) {
+    const existing = await this.db.one<{ id: string; hook: string }>(
+      'SELECT id, hook FROM cron_events WHERE id = $1',
+      [id],
+    );
+    if (!existing) throw new NotFoundException('Scheduled event not found');
+    // cron.before_unschedule: returning false vetoes the removal.
+    const verdict = await this.hooks.applyFilters<unknown>('cron.before_unschedule', {
+      id,
+      hook: existing.hook,
+    });
+    const ok =
+      verdict !== null && typeof verdict === 'object' && 'ok' in (verdict as object)
+        ? (verdict as { ok: unknown }).ok
+        : verdict;
+    if (ok === false) throw new BadRequestException('Unscheduling vetoed by a plugin');
     const removed = await this.db.one('DELETE FROM cron_events WHERE id = $1 RETURNING id', [id]);
     if (!removed) throw new NotFoundException('Scheduled event not found');
+    await this.hooks.doAction('cron.unscheduled', { id, hook: existing.hook });
     return removed;
   }
 
@@ -120,6 +234,23 @@ export class CronService implements OnModuleInit, OnModuleDestroy {
     } catch (error) {
       if (isUndefinedTable(error)) return { ran: 0 };
       throw error;
+    }
+    // cron.tick filter: plugins may defer some due events this tick
+    // (clamped to 0..dueCount, never more than actually due). Deferred
+    // events are unlocked so the next tick can claim them again.
+    if (due.length > 0) {
+      const allowed = clampCronTickCount(
+        due.length,
+        await this.hooks.applyFilters('cron.tick', { dueCount: due.length }),
+      );
+      if (allowed < due.length) {
+        const deferred = due.splice(allowed);
+        await this.db
+          .query('UPDATE cron_events SET "lockedUntil" = NULL WHERE id = ANY($1::text[])', [
+            deferred.map((event) => event.id),
+          ])
+          .catch(() => undefined);
+      }
     }
     let ran = 0;
     const runOne = async (event: (typeof due)[number]) => {

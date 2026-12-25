@@ -5,6 +5,7 @@ import { newId } from '../db/ids';
 import { currentSiteId } from '../sites/site-context';
 import { validateBlocks } from '../blocks/block-document';
 import { DynamicBlocksService } from '../dynamic-blocks/dynamic-blocks.service';
+import { HooksService, NOOP_HOOKS } from '../hooks/hooks.service';
 import { sanitizeThemeHtml, themeTemplateHasActiveContent } from './theme-html-sanitize';
 import { InstalledThemesService } from './themes.service';
 
@@ -143,11 +144,16 @@ interface ThemeInfo {
 
 @Injectable()
 export class SiteEditorService {
+  private readonly hooks: HooksService;
+
   constructor(
     private db: DbService,
     private themes: InstalledThemesService,
     @Optional() private dynamicBlocks?: DynamicBlocksService,
-  ) {}
+    @Optional() hooks?: HooksService,
+  ) {
+    this.hooks = hooks ?? NOOP_HOOKS;
+  }
 
   /** Active theme id for the current site (settings + per-site overlay). */
   async activeThemeId(): Promise<string> {
@@ -262,6 +268,11 @@ export class SiteEditorService {
         html = this.themes.readThemeTemplateFile(theme.id, safeName);
         origin = 'theme';
       } catch {
+        await this.hooks.doAction('template.not_found', {
+          template: safeName,
+          themeId: theme.id,
+          path: safeKind === 'part' ? `parts/${safeName}.html` : `templates/${safeName}.html`,
+        });
         html = starterTemplateHtml(safeKind, safeName);
       }
     }
@@ -424,7 +435,48 @@ export class SiteEditorService {
       if (row.kind === 'part') parts[row.name] = entry;
       else templates[row.name] = entry;
     }
+    // get_header/get_footer/get_sidebar + get_template_part equivalents:
+    // this endpoint is part resolution for the public renderer. A part
+    // counts when the theme declares it, it is built in, or an override
+    // exists for it. (Template-v1 themes resolve parts through
+    // InstalledThemesService.readTemplate, which emits the same hooks.)
+    const partNames = [
+      ...new Set([...SITE_EDITOR_PARTS, ...theme.templateParts, ...Object.keys(parts)]),
+    ].filter(
+      (part) =>
+        theme.builtIn || theme.templateParts.includes(part) || part in parts,
+    );
+    for (const part of partNames) {
+      if ((SITE_EDITOR_PARTS as readonly string[]).includes(part)) {
+        await this.hooks.doAction(`theme.${part}`, { themeId: theme.id, template: part });
+      }
+      await this.hooks.doAction('theme.template_part', {
+        slug: part,
+        name: null,
+        themeId: theme.id,
+      });
+    }
     return { themeId: theme.id, engine: theme.engine, templates, parts };
+  }
+
+  /**
+   * Inactive-theme preview gate (capability enforced by the controller
+   * guard). Preview is stateless (?theme= per request, verified by web
+   * middleware), so start_previewing_theme fires per previewed request.
+   * The explicit preview-stop endpoint below is the exit surface for
+   * the stop_previewing_theme counterpart.
+   */
+  async previewCheck(requestedTheme: string | undefined, userId: string) {
+    const info = this.themeInfo(requestedTheme || 'default');
+    await this.hooks.doAction('theme.preview_started', { themeId: info.id, userId });
+    return { ok: true, theme: info.id, engine: info.engine };
+  }
+
+  /** End an inactive-theme preview session (stop_previewing_theme). */
+  async previewStop(requestedTheme: string | undefined, userId: string) {
+    const info = this.themeInfo(requestedTheme || 'default');
+    await this.hooks.doAction('theme.preview_stopped', { themeId: info.id, userId });
+    return { ok: true, theme: info.id };
   }
 
   /** Override HTML for readTemplate (template-v1), or null. */

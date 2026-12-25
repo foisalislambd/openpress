@@ -14,6 +14,8 @@ import { decryptTotpSecret, encryptTotpSecret } from '../auth/totp';
 import { DbService } from '../db/db.service';
 import { newId } from '../db/ids';
 import { HooksService } from '../hooks/hooks.service';
+import { denyOnlyBoolean } from '../hooks/h4c-hooks';
+import { currentSiteId } from '../sites/site-context';
 import { MailService } from '../jobs/mail.service';
 import { SettingsService } from '../settings/settings.service';
 import { ToolsService } from '../tools/tools.service';
@@ -91,8 +93,19 @@ export class P10Service implements OnModuleInit {
       smtpConfigured: Boolean(process.env.SMTP_HOST || settings.smtpHost),
       redisConfigured: Boolean(process.env.REDIS_URL),
     });
+    const coreInstalled = (admin?.count ?? 0) > 0;
+    // pre_wp_is_site_initialized equivalent, deny-only: a plugin may
+    // report not-initialized, but can never fake an installed site
+    // when no admin exists.
+    const initialized = denyOnlyBoolean(
+      await this.hooks.applyFilters('site.initialized', coreInstalled, {
+        initialized: coreInstalled,
+        siteId: currentSiteId(),
+      }),
+      coreInstalled,
+    );
     return {
-      installed: (admin?.count ?? 0) > 0,
+      installed: initialized,
       requirements,
       ready: requirements.filter((r) => r.required).every((r) => r.ok),
     };
@@ -298,6 +311,7 @@ export class P10Service implements OnModuleInit {
       [hashToken(String(token ?? ''))],
     );
     if (!row) throw new BadRequestException('Confirmation link is invalid or expired');
+    await this.hooks.doAction('privacy.request_confirmed', { requestId: row.id, kind: row.kind });
     return { confirmed: true, kind: row.kind };
   }
 
@@ -370,6 +384,10 @@ export class P10Service implements OnModuleInit {
     await this.db.query(
       `UPDATE privacy_requests SET status = 'COMPLETED', "completedAt" = now(), "resultSummary" = $2::jsonb WHERE id = $1`,
       [id, JSON.stringify(summary)],
+    );
+    await this.hooks.doAction(
+      request.kind === 'EXPORT' ? 'privacy.export_created' : 'privacy.erased',
+      { requestId: id },
     );
     return { id, status: 'COMPLETED', summary };
   }

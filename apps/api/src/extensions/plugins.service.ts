@@ -25,6 +25,7 @@ import { join, resolve, sep } from 'path';
 import { composeIsolatedDocument, isPluginFilePath, isPluginPath, resolvePluginFile } from './isolated-app';
 import { DbService } from '../db/db.service';
 import { HooksService } from '../hooks/hooks.service';
+import { suppressDroppedUpdates } from '../hooks/h4c-hooks';
 import { ExtensionRegistry, normalizeBlockVariations } from './extension-registry';
 import { hashPackageFiles, SIGNATURE_FILE, verifyPackageHash, compareVersions, PackageSignature } from './package-signature';
 import {
@@ -526,6 +527,12 @@ export class PluginsService implements OnModuleInit {
           this.logger.error(`Could not record plugin release: ${error}`),
         );
         this.errors.delete(manifest.id);
+        await this.hooks.doAction('extension.updated', {
+          kind: 'plugin',
+          id: manifest.id,
+          fromVersion: previousVersion,
+          toVersion: manifest.version,
+        });
         this.logger.log(`Installed plugin "${manifest.id}" v${manifest.version} (${staged.signatureStatus})`);
         return {
           ...manifest,
@@ -596,6 +603,12 @@ export class PluginsService implements OnModuleInit {
         this.logger.error(`Could not record plugin rollback: ${error}`),
       );
       this.errors.delete(id);
+      await this.hooks.doAction('extension.updated', {
+        kind: 'plugin',
+        id,
+        fromVersion: currentVersion,
+        toVersion: restoredManifest.version,
+      });
       return {
         id,
         restored: previous,
@@ -696,11 +709,18 @@ export class PluginsService implements OnModuleInit {
   async updates() {
     const catalog = await this.catalog();
     const installed = await this.list();
-    return installed.map((plugin) => {
+    const core = installed.map((plugin) => {
       const remote = catalog.find((item) => item.id === plugin.id);
       const available = remote && compareVersions(plugin.version, remote.version) < 0 ? remote : null;
       return { id: plugin.id, version: plugin.version, available };
     });
+    // update_plugins equivalent, subset-only: a dropped entry keeps its
+    // row but loses its update notice; plugins cannot invent updates.
+    const notices = core.filter((entry) => entry.available);
+    const filtered = await this.hooks.applyFilters('updates.plugins', structuredClone(notices), {
+      updates: structuredClone(notices),
+    });
+    return suppressDroppedUpdates(filtered, core);
   }
 
   async toggle(id: string) {

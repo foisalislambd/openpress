@@ -18,6 +18,8 @@ export interface WidgetView {
   id: string;
   type: string;
   title: string;
+  /** Wrapper params from the widget.params filter (sanitized HTML). */
+  params?: Record<string, string>;
   text?: string;
   items?: { label: string; href: string }[];
   form?: { action: string; name: string; placeholder: string };

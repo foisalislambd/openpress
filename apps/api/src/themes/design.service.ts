@@ -1,4 +1,5 @@
-import { Injectable } from '@nestjs/common';
+import { Injectable, Optional } from '@nestjs/common';
+import { HooksService, NOOP_HOOKS } from '../hooks/hooks.service';
 import { SettingsService } from '../settings/settings.service';
 import { InstalledThemesService } from '../extensions/themes.service';
 import {
@@ -7,6 +8,7 @@ import {
   mergeThemeDesign,
   resolveDesign,
   sanitizeGlobalStyles,
+  sanitizeThemeDesign,
   type GlobalStyles,
   type StyleVariation,
   type ThemeDesign,
@@ -34,11 +36,16 @@ export interface ResolvedDesign {
  */
 @Injectable()
 export class DesignService {
+  private readonly hooks: HooksService;
+
   constructor(
     private settings: SettingsService,
     private themes: InstalledThemesService,
     private fonts: FontsService,
-  ) {}
+    @Optional() hooks?: HooksService,
+  ) {
+    this.hooks = hooks ?? NOOP_HOOKS;
+  }
 
   async resolved(): Promise<ResolvedDesign> {
     const all = await this.settings.getAll();
@@ -56,11 +63,35 @@ export class DesignService {
         // Broken/missing theme: fall back to tokens-only design below.
       }
     }
-    const base = mergeThemeDesign(designFromTokens(tokens), themeDesign);
+    // after_setup_theme equivalent: the active theme is set up for this
+    // render. Emitted here (active-theme resolution), not from the sync
+    // manifest read, so admin/preview reads of inactive themes stay quiet.
+    await this.hooks.doAction('theme.setup', { themeId });
+    // wp_theme_json_data_theme / wp_theme_json_data_user equivalents.
+    // Filter results are re-sanitized with the design allowlists before
+    // they can reach CSS; a non-object result falls back to core data.
+    const rawBase = sanitizeThemeDesign(mergeThemeDesign(designFromTokens(tokens), themeDesign));
+    const filteredBase = await this.hooks.applyFilters('design.theme_data', rawBase, { themeId });
+    const base =
+      filteredBase && typeof filteredBase === 'object' && !Array.isArray(filteredBase)
+        ? sanitizeThemeDesign(filteredBase)
+        : rawBase;
+    const rawGlobalStyles = sanitizeGlobalStyles(all.globalStyles);
+    const filteredGlobalStyles = await this.hooks.applyFilters(
+      'design.user_data',
+      rawGlobalStyles,
+      { themeId },
+    );
+    const globalStyles =
+      filteredGlobalStyles &&
+      typeof filteredGlobalStyles === 'object' &&
+      !Array.isArray(filteredGlobalStyles)
+        ? sanitizeGlobalStyles(filteredGlobalStyles)
+        : rawGlobalStyles;
     const { design, variation, variations: cleanVariations } = resolveDesign(
       base,
       variations,
-      all.globalStyles,
+      globalStyles,
     );
     const fonts = await this.fonts.list();
     if (fonts.length) {
@@ -102,7 +133,7 @@ export class DesignService {
       design,
       variation,
       variations: cleanVariations,
-      globalStyles: sanitizeGlobalStyles(all.globalStyles),
+      globalStyles,
       themeDesign: base,
       fonts,
       css,

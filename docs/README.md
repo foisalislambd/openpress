@@ -4,7 +4,7 @@ Welcome to the OpenPress docs. Pick a guide below.
 
 ## Getting started
 
-- [Installation](installation.md) — checkout or `create-openpress` from git, database, first run
+- [Installation](installation.md) — npm create openpress or checkout, database, first run
 - [Running dev (Turbo)](running-dev.md) — backend + frontend together
 - [Admin guide](admin-guide.md) — posts, pages, media, settings, themes, plugins
 
@@ -16,6 +16,7 @@ Welcome to the OpenPress docs. Pick a guide below.
 - [Themes](themes.md) — token, template, and code themes
 - [Plugins](plugins.md) — server plugins, collections, and admin screens
 - [Hooks](hooks.md) — actions and filters core fires
+- [For agents](for-agents.md) — machine-oriented summary for AI agents building with OpenPress
 - [Roles & permissions](roles-and-permissions.md) — who can do what
 - [WordPress parity](wordpress-parity.md) — feature matrix and deliberate non-goals
 

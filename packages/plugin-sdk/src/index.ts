@@ -7,9 +7,18 @@
  * guarantee that a plugin can only use its declared permissions.
  */
 
+/**
+ * Every permission plugin.json may declare. Mirrors the API list in
+ * apps/api/src/extensions/plugin-manifest.ts — keep the two in sync
+ * (apps/api/test/sdk-sync.spec.ts asserts they match).
+ */
 export const PLUGIN_PERMISSIONS = [
   'content:read',
+  /** Drafts, private/password content, and non-public metadata. Without it content:read is published+public only. */
+  'content:read_private',
   'content:write',
+  /** Update/meta/terms on content the plugin did not create. Without it writes are own-content only. */
+  'content:write_others',
   'storage',
   'network:request',
   'email:send',
@@ -20,16 +29,37 @@ export const PLUGIN_PERMISSIONS = [
   'widgets',
   'shortcodes',
   'blocks',
+  /** Plugin-scoped collections. Not raw SQL. */
   'data',
   'cron',
   'users:read',
   'users:write',
   'comments',
+  /** Guest email addresses in comments.list. Without it they are redacted. */
+  'comments:read_private',
+  /** Filter the wp_mail payload (recipients/subject/body) before sending. */
+  'hooks:mail',
+  /** Filter assistant.complete input (prompt + context). */
+  'hooks:assistant',
   'media',
   'modeling',
   'i18n',
+  /** Add fields to the public GraphQL schema. Resolvers run in the sandbox. */
   'graphql',
+  /** Accepted so older manifests still parse. The sandbox does not expose raw SQL. */
   'database',
+  /** Theme/design/template hooks. */
+  'themes',
+  /** Plugin/theme lifecycle and update hooks. */
+  'extensions',
+  /** Multisite site lifecycle hooks. */
+  'sites',
+  /** Privacy exporter/eraser registries and privacy hooks. */
+  'privacy',
+  /** Import lifecycle hooks. */
+  'import',
+  /** Export lifecycle hooks. */
+  'export',
 ] as const;
 
 export type PluginPermission = (typeof PLUGIN_PERMISSIONS)[number];
@@ -48,19 +78,32 @@ export interface PluginManifest {
   dependencies?: string[];
   /** Hosts `ctx.http.fetch` may call when `network:request` is declared. */
   allowedHosts?: string[];
+  /**
+   * Ports `ctx.http.fetch` may use. Default is 80 for http and 443 for
+   * https; when declared, only these ports are allowed (shown at install
+   * review).
+   */
+  allowedPorts?: number[];
   /** Delete this plugin's collections and storage when the plugin is deleted. */
   removeData?: boolean;
-  /** Must-use plugin: always active, cannot be deactivated or deleted in the admin. */
-  mustUse?: boolean;
+  // No `mustUse` field: must-use is an operator decision, not something a
+  // plugin can declare. The operator places the plugin in the must-use
+  // directory (OPENPRESS_MUST_USE_DIR); it then always loads and cannot be
+  // deactivated or deleted in the admin.
 }
 
-export type FieldType = 'string' | 'text' | 'number' | 'boolean';
+export type FieldType = 'string' | 'text' | 'number' | 'boolean' | 'date' | 'json' | 'relation';
 
 export interface CollectionField {
   type: FieldType;
   required?: boolean;
   max?: number;
+  /** Allowed string values. Compared as exact matches. */
   values?: string[];
+  /** No two records in the collection may share this field's value. */
+  unique?: boolean;
+  /** Relation fields only: the collection (same plugin) the id points at. */
+  collection?: string;
 }
 
 export interface CollectionSchema {
@@ -108,6 +151,191 @@ export interface PluginHooks {
   doAction: (event: string, ...args: unknown[]) => Promise<unknown>;
   applyFilters: <T>(hook: string, value: T, ...args: unknown[]) => Promise<T>;
 }
+
+/** Core action hooks a plugin may listen to (docs/hooks.md). */
+export type CoreActionHook =
+  | 'user.role_changed'
+  | 'user.password_reset'
+  | 'user.password_reset_requested'
+  | 'user.meta_added'
+  | 'user.meta_updated'
+  | 'user.meta_deleted'
+  | 'user.activated'
+  | 'user.added_to_site'
+  | 'user.invited'
+  | 'media.metadata_generated'
+  | 'media.transformed'
+  | 'term.meta_added'
+  | 'term.meta_updated'
+  | 'term.meta_deleted'
+  | 'menu.item_saved'
+  | 'widget_area.registered'
+  | 'assets.enqueue'
+  | 'assets.enqueue_admin'
+  | 'assets.enqueue_editor'
+  | 'theme.setup'
+  | 'customizer.saved'
+  | 'customizer.register'
+  | 'theme.header'
+  | 'theme.footer'
+  | 'theme.sidebar'
+  | 'theme.template_part'
+  | 'template.not_found'
+  | 'theme.switched'
+  | 'theme.preview_started'
+  | 'post_type.registered'
+  | 'post_type.deleted'
+  | 'taxonomy.registered'
+  | 'taxonomy.deleted'
+  | 'content.terms_set'
+  | 'rewrite.rules_generated'
+  | 'request.resolved'
+  | 'request.not_found'
+  | 'mail.failed'
+  | 'mail.sent'
+  | 'cron.scheduled'
+  | 'cron.unscheduled'
+  | 'shutdown'
+  | 'wp_loaded'
+  | 'admin_init'
+  | 'rest.routes_register'
+  | 'rest.comment_inserted'
+  | 'feed.rendered'
+  | 'sitemap.init'
+  | 'theme.preview_stopped'
+  | 'extension.updated'
+  | 'updates.auto_complete'
+  | 'import.started'
+  | 'import.finished'
+  | 'export.generated'
+  | 'site.created'
+  | 'site.deleted'
+  | 'site.archived'
+  | 'site.spam_flagged'
+  | 'site.signup_finished'
+  | 'privacy.export_created'
+  | 'privacy.erased'
+  | 'privacy.request_confirmed'
+  | 'locale.switched'
+  | 'i18n.textdomain_loaded'
+  | 'media.trashed'
+  | 'media.restored'
+  | 'media.original_restored'
+  | 'customizer.changeset_applied';
+
+/** Core filter hooks a plugin may listen to (docs/hooks.md). */
+export type CoreFilterHook =
+  | 'avatar.url'
+  | 'avatar.defaults'
+  | 'allow_password_reset'
+  | 'registration.errors'
+  | 'user.before_register'
+  | 'user.profile_errors'
+  | 'user.email_change_notice'
+  | 'user.welcome_email'
+  | 'login_redirect'
+  | 'logout_redirect'
+  | 'login_message'
+  | 'editable_roles'
+  | 'the_author'
+  | 'author_description'
+  | 'author_link'
+  | 'media.before_upload'
+  | 'upload_mimes'
+  | 'upload_size_limit'
+  | 'media.image_sizes'
+  | 'media.image_size_names'
+  | 'media.url'
+  | 'media.image_src'
+  | 'media.srcset'
+  | 'content.img_tag'
+  | 'media.insert_html'
+  | 'media.fields_save'
+  | 'media.exif_read'
+  | 'media.big_image_threshold'
+  | 'media.before_transform'
+  | 'term.before_create'
+  | 'term_link'
+  | 'category_link'
+  | 'tag_link'
+  | 'archive_title'
+  | 'archive_description'
+  | 'term_description'
+  | 'content.terms'
+  | 'terms.list'
+  | 'menu.items'
+  | 'menu.item_title'
+  | 'menu.item_link_attrs'
+  | 'widget.params'
+  | 'widget_title'
+  | 'widget.content'
+  | 'widget_areas'
+  | 'render_block'
+  | 'render_block_data'
+  | 'pre_render_block'
+  | 'allowed_block_types'
+  | 'block_type.args'
+  | 'block_categories'
+  | 'body_class'
+  | 'post_class'
+  | 'language_attributes'
+  | 'wp_body_open'
+  | 'shortcode.render'
+  | 'embed.html'
+  | 'oembed.data'
+  | 'oembed.providers'
+  | 'block.binding_value'
+  | 'design.theme_data'
+  | 'design.user_data'
+  | 'template.404'
+  | 'template.hierarchy'
+  | 'themes.allowed'
+  | 'request.query_vars'
+  | 'query_vars'
+  | 'rewrite_rules'
+  | 'redirect.canonical'
+  | 'redirect.allowed_hosts'
+  | 'redirect'
+  | 'request.parse'
+  | 'response.status'
+  | 'response.headers'
+  | 'date_link'
+  | 'settings.before_update'
+  | 'settings.value'
+  | 'settings.default'
+  | 'siteinfo'
+  | 'siteinfo_url'
+  | 'home_url'
+  | 'site_url'
+  | 'admin_url'
+  | 'mail.from'
+  | 'mail.from_name'
+  | 'mail.content_type'
+  | 'mail.transport'
+  | 'cron.before_schedule'
+  | 'cron.before_unschedule'
+  | 'cron.tick'
+  | 'maintenance.active'
+  | 'rest.before_dispatch'
+  | 'rest.prepare_comment'
+  | 'rest.prepare_user'
+  | 'rest.prepare_media'
+  | 'rest.prepare_taxonomy'
+  | 'feed.head'
+  | 'feed.content_type'
+  | 'sitemap.query'
+  | 'robots_txt'
+  | 'updates.before_auto'
+  | 'updates.plugins'
+  | 'updates.themes'
+  | 'updates.core'
+  | 'site.initialized'
+  | 'locale'
+  | 'locale.determine'
+  | 'i18n.string'
+  | 'i18n.plural'
+  | 'privacy.exporters'
+  | 'privacy.erasers';
 
 export type AdminFieldType =
   | 'text'
@@ -220,6 +448,76 @@ export const CORE_HOOKS = {
     'menu.saved',
     'menu.deleted',
     'template_redirect',
+    'transition_post_status',
+    'content.status_transition',
+    'content.untrashed',
+    'content.autosave_created',
+    'content.revision_restored',
+    'content.revision_deleted',
+    'content.meta_added',
+    'content.meta_updated',
+    'content.meta_deleted',
+    'content.stuck',
+    'content.unstuck',
+    'content.loop_start',
+    'content.loop_end',
+    'comment.duplicate_blocked',
+    'comment.flood_blocked',
+    'comment.meta_added',
+    'comment.meta_updated',
+    'comment.meta_deleted',
+    'assets.enqueue',
+    'assets.enqueue_admin',
+    'assets.enqueue_editor',
+    'theme.setup',
+    'customizer.saved',
+    'customizer.register',
+    'theme.header',
+    'theme.footer',
+    'theme.sidebar',
+    'theme.template_part',
+    'template.not_found',
+    'theme.switched',
+    'theme.preview_started',
+    'post_type.registered',
+    'post_type.deleted',
+    'taxonomy.registered',
+    'taxonomy.deleted',
+    'content.terms_set',
+    'rewrite.rules_generated',
+    'request.resolved',
+    'request.not_found',
+    'mail.failed',
+    'mail.sent',
+    'cron.scheduled',
+    'cron.unscheduled',
+    'shutdown',
+    'wp_loaded',
+    'admin_init',
+    'rest.routes_register',
+    'rest.comment_inserted',
+    'feed.rendered',
+    'sitemap.init',
+    'theme.preview_stopped',
+    'extension.updated',
+    'updates.auto_complete',
+    'import.started',
+    'import.finished',
+    'export.generated',
+    'site.created',
+    'site.deleted',
+    'site.archived',
+    'site.spam_flagged',
+    'site.signup_finished',
+    'privacy.export_created',
+    'privacy.erased',
+    'privacy.request_confirmed',
+    'locale.switched',
+    'i18n.textdomain_loaded',
+    'media.trashed',
+    'media.restored',
+    'media.original_restored',
+    'customizer.changeset_applied',
   ],
   filters: [
     'content.blocks',
@@ -243,6 +541,101 @@ export const CORE_HOOKS = {
     'assistant.complete',
     'term.name',
     'media.filename',
+    'content.before_create',
+    'content.before_update',
+    'content.empty_check',
+    'post_type_link',
+    'post_link',
+    'page_link',
+    'default_content',
+    'default_title',
+    'default_excerpt',
+    'excerpt.generated',
+    'protected_title_format',
+    'private_title_format',
+    'is_sticky',
+    'the_author',
+    'search.query',
+    'content.found_count',
+    'content.results',
+    'comment.before_create',
+    'comment.redirect',
+    'comments_open',
+    'comments_count',
+    'comment.notification_recipients',
+    'comment.notification_text',
+    'comment.moderation_recipients',
+    'comment.moderation_text',
+    'comment_author',
+    'comment_author_url',
+    'comment.allow_empty',
+    'comments.query',
+    'render_block',
+    'render_block_data',
+    'pre_render_block',
+    'allowed_block_types',
+    'block_type.args',
+    'block_categories',
+    'body_class',
+    'post_class',
+    'language_attributes',
+    'wp_body_open',
+    'shortcode.render',
+    'embed.html',
+    'oembed.data',
+    'oembed.providers',
+    'block.binding_value',
+    'design.theme_data',
+    'design.user_data',
+    'template.404',
+    'template.hierarchy',
+    'themes.allowed',
+    'request.query_vars',
+    'query_vars',
+    'rewrite_rules',
+    'redirect.canonical',
+    'redirect.allowed_hosts',
+    'redirect',
+    'request.parse',
+    'response.status',
+    'response.headers',
+    'date_link',
+    'settings.before_update',
+    'settings.value',
+    'settings.default',
+    'siteinfo',
+    'siteinfo_url',
+    'home_url',
+    'site_url',
+    'admin_url',
+    'mail.from',
+    'mail.from_name',
+    'mail.content_type',
+    'mail.transport',
+    'cron.before_schedule',
+    'cron.before_unschedule',
+    'cron.tick',
+    'maintenance.active',
+    'rest.before_dispatch',
+    'rest.prepare_comment',
+    'rest.prepare_user',
+    'rest.prepare_media',
+    'rest.prepare_taxonomy',
+    'feed.head',
+    'feed.content_type',
+    'sitemap.query',
+    'robots_txt',
+    'updates.before_auto',
+    'updates.plugins',
+    'updates.themes',
+    'updates.core',
+    'site.initialized',
+    'locale',
+    'locale.determine',
+    'i18n.string',
+    'i18n.plural',
+    'privacy.exporters',
+    'privacy.erasers',
   ],
 } as const;
 

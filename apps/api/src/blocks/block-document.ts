@@ -8,6 +8,11 @@
 import './render-widgets';
 import { BLOCK_STYLE_KEYS, blockStyleCss, sanitizeBlockStyles } from './block-styles';
 import { renderServerBlock, serverBlockNames } from './render-types';
+import {
+  sanitizeFilteredHtml,
+  sanitizePluginHtml,
+  type RenderHooks,
+} from './render-hooks';
 
 const MAX_NODES = 2000;
 const MAX_DEPTH = 12;
@@ -42,9 +47,90 @@ export function serializeBlocks(blocks: BlockNode[]): string {
   return blocks.slice(0, MAX_NODES).map((block) => serializeBlock(block)).join('');
 }
 
+/** Content summary handed to render filters: identity only, no body/PII. */
+export interface RenderContentSummary {
+  id?: string;
+  slug?: string;
+  type?: string;
+  postType?: string;
+}
+
+/**
+ * Hook-aware rendering (render_block_data / pre_render_block /
+ * render_block). The sync serializeBlocks stays for internal callers
+ * without a HooksService; public render paths use this so plugin filters
+ * run before the sanitizer, never after it:
+ * - render_block_data may reshape a block, but the result must keep the
+ *   same type and pass validateBlocks again (props/content/children are
+ *   re-sanitized exactly as on save); anything else keeps the core block.
+ * - pre_render_block returning a string short-circuits core rendering;
+ *   that HTML is plugin-produced, so it is allowlist-sanitized.
+ * - render_block filters the final HTML; a changed result is sanitized
+ *   (see sanitizeFilteredHtml for why unchanged core HTML passes through).
+ */
+export async function serializeBlocksWithHooks(
+  blocks: BlockNode[],
+  hooks: RenderHooks,
+  content?: RenderContentSummary,
+): Promise<string> {
+  const parts: string[] = [];
+  for (const block of blocks.slice(0, MAX_NODES)) {
+    parts.push(await serializeBlockWithHooks(block, hooks, content, undefined, 0));
+  }
+  return parts.join('');
+}
+
+async function serializeBlockWithHooks(
+  block: BlockNode,
+  hooks: RenderHooks,
+  content: RenderContentSummary | undefined,
+  parent: string | undefined,
+  depth: number,
+): Promise<string> {
+  if (depth > MAX_DEPTH) return '';
+  const summary = content ?? null;
+  const filteredData = await hooks.applyFilters('render_block_data', block, summary);
+  const current = revalidateFilteredBlock(block, filteredData);
+  const preRender = (await hooks.applyFilters('pre_render_block', null as string | null, current, summary)) as string | null;
+  let html: string;
+  if (typeof preRender === 'string') {
+    html = sanitizePluginHtml(preRender);
+  } else {
+    const childParts: string[] = [];
+    for (const child of (current.children ?? []).slice(0, 500)) {
+      childParts.push(
+        await serializeBlockWithHooks(child, hooks, content, current.type, depth + 1),
+      );
+    }
+    const childrenHtml = childParts.join('');
+    html = wrapBlockHtml(
+      current,
+      renderServerBlock(current, {
+        parent,
+        inline: inlineHtml,
+        children: () => childrenHtml,
+        escape: escapeHtml,
+        url: safeUrl,
+        align: aligned,
+      }),
+    );
+  }
+  const filteredHtml = await hooks.applyFilters('render_block', html, current, summary);
+  return sanitizeFilteredHtml(html, filteredHtml);
+}
+
+function revalidateFilteredBlock(original: BlockNode, filtered: unknown): BlockNode {
+  if (filtered === original) return original;
+  if (!filtered || typeof filtered !== 'object' || Array.isArray(filtered)) return original;
+  if ((filtered as BlockNode).type !== original.type) return original;
+  const validated = validateBlocks([filtered], [original.type, 'pattern']);
+  if (!validated.ok || validated.blocks.length !== 1) return original;
+  return validated.blocks[0];
+}
+
 function serializeBlock(block: BlockNode, parent?: string, depth = 0): string {
   if (depth > MAX_DEPTH) return '';
-  let html = renderServerBlock(block, {
+  const html = renderServerBlock(block, {
     parent,
     inline: inlineHtml,
     children: (current) => (current.children ?? []).slice(0, 500).map((child) => serializeBlock(child, current.type, depth + 1)).join(''),
@@ -52,6 +138,12 @@ function serializeBlock(block: BlockNode, parent?: string, depth = 0): string {
     url: safeUrl,
     align: aligned,
   });
+  return wrapBlockHtml(block, html);
+}
+
+/** Style/anchor/class wrapper shared by sync and hook-aware rendering. */
+function wrapBlockHtml(block: BlockNode, rendered: string): string {
+  let html = rendered;
   const css = blockStyleCss(block.props);
   if (css) html = `<div class="op-block-style" style="${escapeHtml(css)}">${html}</div>`;
   const anchor = typeof block.props?.anchor === 'string' ? block.props.anchor : '';

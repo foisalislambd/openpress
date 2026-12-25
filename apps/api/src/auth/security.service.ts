@@ -323,7 +323,13 @@ export class SecurityService {
       verification.authenticationInfo.newCounter,
     ]);
     await this.audit.record('auth.login', { email: credential.email, passkey: true, ip: meta?.ip }, credential.userId);
-    return this.auth.issueTokens(credential.userId, credential.email, credential.role, meta);
+    const tokens = await this.auth.issueTokens(credential.userId, credential.email, credential.role, meta);
+    const redirectUrl = await this.auth.loginRedirectUrl({
+      id: credential.userId,
+      email: credential.email,
+      role: credential.role,
+    });
+    return { ...tokens, redirectUrl };
   }
 
   providers() {
@@ -409,7 +415,9 @@ export class SecurityService {
     );
     if (!user) throw new UnauthorizedException();
     await this.audit.record('auth.login', { email: user.email, oauth: true, ip: meta?.ip }, user.id);
-    return this.auth.issueTokens(user.id, user.email, user.role, meta);
+    const tokens = await this.auth.issueTokens(user.id, user.email, user.role, meta);
+    const redirectUrl = await this.auth.loginRedirectUrl(user);
+    return { ...tokens, redirectUrl };
   }
 
   private async googleProfile(code: string) {

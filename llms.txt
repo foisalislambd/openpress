@@ -1,0 +1,22 @@
+# OpenPress
+
+> WordPress-style CMS in its own architecture: NestJS + Next.js + PostgreSQL,
+> sandboxed native plugins, three theme engines, no PHP.
+
+## Docs
+- [Documentation index](docs/README.md)
+- [Installation](docs/installation.md)
+- [Admin guide](docs/admin-guide.md)
+- [Themes developer guide](docs/themes.md)
+- [Plugins developer guide](docs/plugins.md)
+- [Hooks reference](docs/hooks.md)
+- [API reference](docs/api.md)
+- [Architecture](docs/architecture.md)
+- [For agents](docs/for-agents.md)
+- [WordPress parity matrix](docs/wordpress-parity.md)
+- [Deployment](docs/deployment.md)
+- [Releasing](docs/releasing.md)
+
+## For agents
+- [AGENTS.md](AGENTS.md) — working on this codebase
+- [docs/for-agents.md](docs/for-agents.md) — building plugins/themes/sites with OpenPress

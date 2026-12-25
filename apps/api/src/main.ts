@@ -4,6 +4,7 @@ import { ExpressAdapter, NestExpressApplication } from '@nestjs/platform-express
 import express from 'express';
 import { join } from 'path';
 import { AppModule } from './app.module';
+import { HooksService } from './hooks/hooks.service';
 import { assertRuntimeConfig, corsOrigin, trustProxy } from './security/runtime-config';
 
 async function bootstrap() {
@@ -77,5 +78,30 @@ async function bootstrap() {
   const port = Number(process.env.PORT ?? 4000);
   await app.listen(port);
   console.log(`OpenPress API running on http://localhost:${port}/api`);
+  const hooks = app.get(HooksService);
+  // Graceful shutdown: fire the shutdown action, then close the app
+  // (which runs module destroy hooks). A second signal, or a handler
+  // that hangs past the grace window, forces exit.
+  let shuttingDown = false;
+  const shutdown = (signal: string) => {
+    if (shuttingDown) process.exit(1);
+    shuttingDown = true;
+    console.log(`Received ${signal}, shutting down`);
+    const force = setTimeout(() => process.exit(1), 10_000);
+    force.unref?.();
+    void (async () => {
+      try {
+        await hooks.doAction('shutdown', {});
+      } finally {
+        await app.close().catch(() => undefined);
+        process.exit(0);
+      }
+    })();
+  };
+  process.once('SIGTERM', () => shutdown('SIGTERM'));
+  process.once('SIGINT', () => shutdown('SIGINT'));
+  // wp_loaded: Nest is up, plugins_loaded/init already fired during
+  // module init, and the server is accepting requests.
+  await hooks.doAction('wp_loaded', {});
 }
 bootstrap();

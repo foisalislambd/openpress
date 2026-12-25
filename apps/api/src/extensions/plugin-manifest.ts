@@ -2,7 +2,7 @@ import { existsSync, readFileSync } from 'fs';
 import { join } from 'path';
 
 /** Fallback kept in sync by `pnpm release:bump`. VERSION.md wins when it is on disk. */
-const FALLBACK_OPENPRESS_VERSION = '1.2.0';
+const FALLBACK_OPENPRESS_VERSION = '1.3.0';
 
 function readDeclaredVersion() {
   const candidates = [
@@ -70,6 +70,12 @@ export const PLUGIN_PERMISSIONS = [
   'graphql',
   /** Accepted so older manifests still parse. The sandbox does not expose raw SQL. */
   'database',
+  'themes',
+  'extensions',
+  'sites',
+  'privacy',
+  'import',
+  'export',
 ] as const;
 
 export type PluginPermission = (typeof PLUGIN_PERMISSIONS)[number];

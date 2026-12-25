@@ -39,7 +39,7 @@ function date(value: Date | string | null | undefined): Date {
   return Number.isNaN(parsed.getTime()) ? new Date() : parsed;
 }
 
-export function buildRssFeed(channel: FeedChannel, items: FeedItem[]): string {
+export function buildRssFeed(channel: FeedChannel, items: FeedItem[], headLines: string[] = []): string {
   const body = items
     .map((item) => {
       const link = xmlEscape(item.link);
@@ -69,12 +69,12 @@ export function buildRssFeed(channel: FeedChannel, items: FeedItem[]): string {
 <link>${xmlEscape(channel.siteUrl)}</link>
 <description>${xmlEscape(channel.description)}</description>
 ${channel.language ? `<language>${xmlEscape(channel.language)}</language>\n` : ''}<atom:link href="${xmlEscape(channel.selfUrl)}" rel="self" type="application/rss+xml" />
-${body}
+${headLines.length ? `${headLines.join('\n')}\n` : ''}${body}
 </channel>
 </rss>`;
 }
 
-export function buildAtomFeed(channel: FeedChannel, items: FeedItem[]): string {
+export function buildAtomFeed(channel: FeedChannel, items: FeedItem[], headLines: string[] = []): string {
   const updated = items.reduce<Date>(
     (latest, item) => {
       const when = date(item.updatedAt ?? item.publishedAt);
@@ -114,7 +114,7 @@ export function buildAtomFeed(channel: FeedChannel, items: FeedItem[]): string {
 <link href="${xmlEscape(channel.selfUrl)}" rel="self" type="application/atom+xml" />
 <id>${xmlEscape(channel.selfUrl)}</id>
 <updated>${(items.length ? updated : new Date()).toISOString()}</updated>
-${entries}
+${headLines.length ? `${headLines.join('\n')}\n` : ''}${entries}
 </feed>`;
 }
 

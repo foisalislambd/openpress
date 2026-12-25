@@ -1,4 +1,4 @@
-import { Injectable, NotFoundException } from '@nestjs/common';
+import { Injectable, NotFoundException, OnModuleInit } from '@nestjs/common';
 import { blocksToHtml } from '../cms/publishing';
 import { ContentService } from '../content/content.service';
 import { DbService } from '../db/db.service';
@@ -8,16 +8,34 @@ import { HooksService } from '../hooks/hooks.service';
 import { ContentViewer } from '../content/content-access';
 import { escapeHtml } from '../blocks/block-document';
 import { kses } from '../html/kses';
+import { repickPrepared } from '../hooks/http-hooks';
 
 type WpStatus = 'publish' | 'draft' | 'pending' | 'future' | 'trash';
 
 @Injectable()
-export class WpService {
+export class WpService implements OnModuleInit {
+  private routesRegistered = false;
+
   constructor(
     private content: ContentService,
     private db: DbService,
     private hooks: HooksService,
-  ) {}
+  ) {
+    // Plugins load before this module in app.module order, but register
+    // on 'init' too and fire once, whichever path reaches us first.
+    this.hooks.addAction('init', () => this.registerRoutes());
+  }
+
+  onModuleInit() {
+    void this.registerRoutes();
+  }
+
+  /** rest.routes_register: fired once at REST module init. */
+  private async registerRoutes() {
+    if (this.routesRegistered) return;
+    this.routesRegistered = true;
+    await this.hooks.doAction('rest.routes_register', {});
+  }
 
   async posts(query: { page?: string; per_page?: string; search?: string; status?: string }, embed: boolean, publicOnly: boolean, viewer?: ContentViewer) {
     const status = fromWpStatus(query.status);
@@ -69,41 +87,98 @@ export class WpService {
        LIMIT $1 OFFSET $2`,
       [limit, offset, currentSiteId()],
     ).then((rows) =>
-      rows.map((row) => ({
-        id: row.id,
-        date: row.createdAt,
-        slug: row.filename,
-        type: 'attachment',
-        link: row.url,
-        title: { rendered: escapeHtml(row.filename) },
-        alt_text: row.alt ?? '',
-        caption: { rendered: kses(row.caption ?? '') },
-        mime_type: row.mimeType,
-        media_details: { width: row.width, height: row.height },
-        source_url: row.url,
-      })),
+      Promise.all(
+        rows.map(async (row) => {
+          const media = {
+            id: row.id,
+            date: row.createdAt,
+            slug: row.filename,
+            type: 'attachment',
+            link: row.url,
+            title: { rendered: escapeHtml(row.filename) },
+            alt_text: row.alt ?? '',
+            caption: { rendered: kses(row.caption ?? '') },
+            mime_type: row.mimeType,
+            media_details: { width: row.width, height: row.height },
+            source_url: row.url,
+          };
+          // rest.prepare_media: allowlist re-pick after the filter, so
+          // keys a plugin adds never reach the public response.
+          const filtered = await this.hooks.applyFilters('rest.prepare_media', { media });
+          const candidate =
+            filtered && typeof filtered === 'object'
+              ? (filtered as { media?: unknown }).media ?? filtered
+              : null;
+          return repickPrepared(media, candidate, {
+            rendered: 'html',
+            alt_text: 'text',
+            source_url: 'url',
+            link: 'url',
+          });
+        }),
+      ),
     );
   }
 
-  categories() {
-    return this.db.query<{ id: string; name: string; slug: string; description: string | null; parentId: string | null }>(
+  async categories() {
+    const rows = await this.db.query<{ id: string; name: string; slug: string; description: string | null; parentId: string | null }>(
       'SELECT id, name, slug, description, "parentId" FROM categories WHERE "siteId" = $1 ORDER BY name LIMIT 200',
       [currentSiteId()],
-    ).then((rows) =>
-      rows.map((row) => ({
-        id: row.id,
-        name: row.name,
-        slug: row.slug,
-        description: row.description ?? '',
-        parent: row.parentId,
-      })),
+    );
+    return Promise.all(
+      rows.map((row) =>
+        this.prepareTaxonomy({
+          id: row.id,
+          name: row.name,
+          slug: row.slug,
+          description: row.description ?? '',
+          parent: row.parentId,
+          taxonomy: 'category',
+        }),
+      ),
     );
   }
 
-  tags() {
-    return this.db.query<{ id: string; name: string; slug: string }>('SELECT id, name, slug FROM tags WHERE "siteId" = $1 ORDER BY name LIMIT 200', [currentSiteId()]).then(
-      (rows) => rows.map((row) => ({ id: row.id, name: row.name, slug: row.slug })),
+  async tags() {
+    const rows = await this.db.query<{ id: string; name: string; slug: string }>(
+      'SELECT id, name, slug FROM tags WHERE "siteId" = $1 ORDER BY name LIMIT 200',
+      [currentSiteId()],
     );
+    return Promise.all(
+      rows.map((row) =>
+        this.prepareTaxonomy({
+          id: row.id,
+          name: row.name,
+          slug: row.slug,
+          description: '',
+          parent: null as string | null,
+          taxonomy: 'tag',
+        }),
+      ),
+    );
+  }
+
+  /** rest.prepare_taxonomy: public fields only, re-picked after filter. */
+  private async prepareTaxonomy<T extends Record<string, unknown>>(taxonomy: T) {
+    const filtered = await this.hooks.applyFilters('rest.prepare_taxonomy', { taxonomy });
+    const candidate =
+      filtered && typeof filtered === 'object'
+        ? (filtered as { taxonomy?: unknown }).taxonomy ?? filtered
+        : null;
+    return repickPrepared(taxonomy, candidate, { name: 'text', description: 'text' });
+  }
+
+  /** rest.prepare_comment for a single public comment shape. */
+  async prepareComment<T extends Record<string, unknown>>(comment: T) {
+    const filtered = await this.hooks.applyFilters('rest.prepare_comment', { comment });
+    const candidate =
+      filtered && typeof filtered === 'object'
+        ? (filtered as { comment?: unknown }).comment ?? filtered
+        : null;
+    return repickPrepared(comment, candidate, {
+      rendered: 'html',
+      author_name: 'text',
+    });
   }
 
   private async toPost(item: Record<string, unknown>, embed: boolean) {
@@ -180,26 +255,51 @@ export class WpService {
        LIMIT 100`,
       [currentSiteId(), contentId ?? null],
     );
-    return rows.map((row) => ({
-      id: row.id,
-      post: row.contentId,
-      parent: row.parentId ?? 0,
-      content: { rendered: kses(row.body) },
-      author_name: escapeHtml(row.author ?? ''),
-      date: row.createdAt,
-    }));
+    return Promise.all(
+      rows.map((row) =>
+        this.prepareComment({
+          id: row.id,
+          post: row.contentId,
+          parent: row.parentId ?? 0,
+          content: { rendered: kses(row.body) },
+          author_name: escapeHtml(row.author ?? ''),
+          date: row.createdAt,
+        }),
+      ),
+    );
   }
 
   async users() {
     // Only authors with published public content on this site (WP behaviour);
     // never enumerate subscribers/admins.
-    return this.db.query(
+    const rows = await this.db.query<{
+      id: string;
+      name: string;
+      slug: string | null;
+      avatar_urls: string | null;
+    }>(
       `SELECT DISTINCT u.id, u.name, u.slug, u."avatarUrl" AS avatar_urls
        FROM users u
        JOIN contents c ON c."authorId" = u.id
        WHERE c."siteId" = $1 AND c.status = 'PUBLISHED' AND c.visibility = 'PUBLIC'
        ORDER BY u.name ASC LIMIT 100`,
       [currentSiteId()],
+    );
+    // rest.prepare_user: public fields only; the re-pick strips any
+    // email/passwordHash/etc. a plugin tries to add.
+    return Promise.all(
+      rows.map(async (row) => {
+        const user = { ...row };
+        const filtered = await this.hooks.applyFilters('rest.prepare_user', { user });
+        const candidate =
+          filtered && typeof filtered === 'object'
+            ? (filtered as { user?: unknown }).user ?? filtered
+            : null;
+        return repickPrepared(user, candidate, {
+          name: 'text',
+          avatar_urls: 'url',
+        });
+      }),
     );
   }
 }
