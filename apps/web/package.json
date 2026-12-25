@@ -11,10 +11,10 @@
   "dependencies": {
     "@openpress/shared": "workspace:*",
     "@openpress/theme-default": "workspace:*",
-    "@simplewebauthn/browser": "^14.0.0",
-    "next": "16.4.6",
-    "react": "19.2.4",
-    "react-dom": "19.2.4"
+    "@simplewebauthn/browser": "^14.2.0",
+    "next": "16.5.3",
+    "react": "19.3.1",
+    "react-dom": "19.3.1"
   },
   "devDependencies": {
     "@tailwindcss/postcss": "^4",
