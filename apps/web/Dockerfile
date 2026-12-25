@@ -10,7 +10,7 @@
 # (docker-compose.prod.yml passes this build arg from the environment.)
 FROM node:26-alpine AS base
 WORKDIR /app
-RUN corepack enable
+RUN npm install -g pnpm@10.34.1
 COPY package.json pnpm-lock.yaml pnpm-workspace.yaml ./
 COPY apps/api/package.json apps/api/
 COPY apps/web/package.json apps/web/
