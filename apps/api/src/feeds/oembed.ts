@@ -54,7 +54,10 @@ export const OEMBED_PROVIDERS: OembedProvider[] = [
   },
 ];
 
-export function providerForUrl(raw: string): { provider: OembedProvider; url: URL } | null {
+export function providerForUrl(
+  raw: string,
+  providers: readonly OembedProvider[] = OEMBED_PROVIDERS,
+): { provider: OembedProvider; url: URL } | null {
   let url: URL;
   try {
     url = new URL(raw);
@@ -64,7 +67,7 @@ export function providerForUrl(raw: string): { provider: OembedProvider; url: UR
   if (url.protocol !== 'https:' && url.protocol !== 'http:') return null;
   if (url.username || url.password) return null;
   const host = url.hostname.toLowerCase();
-  const provider = OEMBED_PROVIDERS.find((entry) => entry.hosts.includes(host));
+  const provider = providers.find((entry) => entry.hosts.includes(host));
   return provider ? { provider, url } : null;
 }
 
@@ -103,8 +106,12 @@ export function knownEmbedIframeSrc(raw: string): string | undefined {
 }
 
 /** oEmbed discovery endpoint for a known provider URL. */
-export function providerEndpoint(raw: string, maxWidth?: number): string | null {
-  const found = providerForUrl(raw);
+export function providerEndpoint(
+  raw: string,
+  maxWidth?: number,
+  providers: readonly OembedProvider[] = OEMBED_PROVIDERS,
+): string | null {
+  const found = providerForUrl(raw, providers);
   if (!found) return null;
   const endpoint = new URL(found.provider.endpoint);
   endpoint.searchParams.set('url', found.url.toString());
@@ -282,4 +289,22 @@ export function buildOwnOembed(input: OwnOembedInput) {
     height,
     cache_age: 3600,
   };
+}
+
+/**
+ * Core embed HTML for a validated descriptor (embed.html filter input).
+ * Iframe/photo URLs were already validated by validateOembedResponse /
+ * knownEmbedIframeSrc; everything interpolated here is escaped.
+ */
+export function embedHtmlForDescriptor(descriptor: OembedDescriptor): string {
+  if (descriptor.iframeSrc) {
+    const width = descriptor.width > 0 ? ` width="${descriptor.width}"` : '';
+    const height = descriptor.height > 0 ? ` height="${descriptor.height}"` : '';
+    const title = descriptor.title ? ` title="${escapeHtml(descriptor.title)}"` : '';
+    return `<iframe src="${escapeHtml(descriptor.iframeSrc)}"${width}${height}${title} loading="lazy" allowfullscreen></iframe>`;
+  }
+  if (descriptor.photoUrl) {
+    return `<figure><img src="${escapeHtml(descriptor.photoUrl)}" alt="${escapeHtml(descriptor.title)}" loading="lazy" /></figure>`;
+  }
+  return `<p><a href="${escapeHtml(descriptor.sourceUrl)}">${escapeHtml(descriptor.title || descriptor.sourceUrl)}</a></p>`;
 }

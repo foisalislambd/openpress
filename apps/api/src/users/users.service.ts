@@ -27,6 +27,8 @@ import {
 } from './user-prefs';
 import { randomBytes } from 'node:crypto';
 import { HooksService, NOOP_HOOKS } from '../hooks/hooks.service';
+import { filterAvatarUrl, hookText, mergeHookErrors } from '../auth/user-hooks';
+import { validLocaleTag } from '../hooks/h4c-hooks';
 
 const ROLE_CAP_SQL = ROLE_CAPABILITIES.ADMIN.map((cap) => `'${cap}'`).join(', ');
 
@@ -173,7 +175,12 @@ export class UsersService {
        ORDER BY ${sort.sql}, u.id ASC LIMIT $${params.length + 1} OFFSET $${params.length + 2}`,
       [...params, perPage, (page - 1) * perPage],
     );
-    const items = rows.map(presentUser);
+    const items = await Promise.all(
+      rows.map(async (row) => ({
+        ...presentUser(row),
+        avatarUrl: await filterAvatarUrl(this.hooks, row.id, row.avatarUrl),
+      })),
+    );
     if (!paginated) return items;
     const row = await this.db.one<{ count: number }>(
       `SELECT count(*)::int AS count FROM users u ${where}`,
@@ -204,7 +211,11 @@ export class UsersService {
       [id],
     );
     if (!user) throw new NotFoundException('User not found');
-    return { ...presentUser(user), access: await this.caps.userAccess(id) };
+    return {
+      ...presentUser(user),
+      avatarUrl: await filterAvatarUrl(this.hooks, user.id, user.avatarUrl),
+      access: await this.caps.userAccess(id),
+    };
   }
 
   async create(dto: CreateUserDto, actorId: string) {
@@ -257,7 +268,12 @@ export class UsersService {
       );
       await this.hooks.doAction('user_register', { id: user.id, email, role });
       await this.hooks.doAction('user.registered', { id: user.id, email, role });
-      if (invite) await this.auth.sendSetPasswordLink(user.id, email, actorId);
+      await this.hooks.doAction('user.added_to_site', {
+        userId: user.id,
+        siteId: currentSiteId(),
+        role,
+      });
+      if (invite) await this.auth.sendSetPasswordLink(user.id, email, actorId, role);
       return { ...presentUser(user), invited: invite };
     } catch (error) {
       if (isUniqueViolation(error)) throw new ConflictException('Email already registered');
@@ -266,13 +282,34 @@ export class UsersService {
   }
 
   async update(id: string, dto: UpdateUserDto, actorId: string) {
-    if (dto.avatarUrl !== undefined && dto.avatarUrl !== null && !isSafeAvatarUrl(dto.avatarUrl)) {
-      throw new BadRequestException('avatarUrl must be an http(s) URL or a site-relative path');
-    }
     // A password change is a global credential change and is gated
     // more strictly than a profile edit; see canManageUser.
     await this.caps.assertCanManageUser(actorId, id, dto.password ? 'password' : 'edit');
     if (dto.role) await this.caps.assertAssignable(actorId, dto.role);
+    // user.profile_errors: core errors are a floor; the input in the
+    // payload never carries the password.
+    const coreErrors: string[] = [];
+    if (dto.avatarUrl !== undefined && dto.avatarUrl !== null && !isSafeAvatarUrl(dto.avatarUrl)) {
+      coreErrors.push('avatarUrl must be an http(s) URL or a site-relative path');
+    }
+    if (dto.website?.trim() && !normalizeWebsite(dto.website)) {
+      coreErrors.push('Website must be an http(s) URL');
+    }
+    const { password: _password, ...safeInput } = dto;
+    const profileErrors = mergeHookErrors(
+      coreErrors,
+      await this.hooks.applyFilters('user.profile_errors', {
+        errors: [...coreErrors],
+        userId: id,
+        input: safeInput,
+      }),
+    );
+    if (profileErrors.length) throw new BadRequestException(profileErrors.join('; '));
+    // Effective role on this site before the change, for
+    // user.role_changed (bulk role changes route through update()).
+    const oldRole = dto.role
+      ? ((await this.caps.membership(id))?.siteRole ?? null)
+      : null;
     const passwordHash = dto.password ? await hashPassword(dto.password) : undefined;
 
     await this.db.tx(async (sql) => {
@@ -334,6 +371,14 @@ export class UsersService {
     );
     await this.audit.record('user.updated', { userId: id, changed, siteId: currentSiteId() }, actorId);
     await this.hooks.doAction('user.updated', { id, changed });
+    if (dto.role && dto.role !== oldRole) {
+      await this.hooks.doAction('user.role_changed', {
+        userId: id,
+        oldRole,
+        newRole: dto.role,
+        siteId: currentSiteId(),
+      });
+    }
     if (dto.password) {
       // Whoever held the old password loses sessions and delegated
       // credentials immediately.
@@ -523,14 +568,56 @@ export class UsersService {
       [author.id, currentSiteId()],
     );
     const total = counted?.count ?? 0;
+    // Public byline filters. The user payload is the public identity
+    // only (no email). Name/bio are bounded strings; the author link
+    // must stay http(s) or site-relative, like an avatar URL.
+    const publicUser = { id: author.id, slug: author.slug, name: author.name };
+    const displayName =
+      author.displayName?.trim() || author.nickname?.trim() || author.name;
+    const name = hookText(
+      await this.hooks.applyFilters('the_author', { name: displayName, user: publicUser }),
+      'name',
+      displayName,
+      80,
+    );
+    const bioResult = await this.hooks.applyFilters('author_description', {
+      bio: author.bio ?? '',
+      user: publicUser,
+    });
+    const bioRaw =
+      typeof bioResult === 'string'
+        ? bioResult
+        : bioResult && typeof bioResult === 'object'
+          ? (bioResult as { bio?: unknown }).bio
+          : undefined;
+    const bio =
+      typeof bioRaw === 'string' ? bioRaw.slice(0, 1000) || null : author.bio;
+    const defaultLink = `/author/${author.slug}`;
+    const linkResult = await this.hooks.applyFilters('author_link', {
+      url: defaultLink,
+      user: publicUser,
+    });
+    const linkCandidate =
+      typeof linkResult === 'string'
+        ? linkResult
+        : linkResult && typeof linkResult === 'object'
+          ? (linkResult as { url?: unknown }).url
+          : undefined;
+    const link =
+      typeof linkCandidate === 'string' &&
+      linkCandidate.trim() &&
+      isSafeAvatarUrl(linkCandidate.trim())
+        ? linkCandidate.trim()
+        : defaultLink;
     return {
       author: {
         id: author.id,
-        name: author.displayName?.trim() || author.nickname?.trim() || author.name,
+        name,
         slug: author.slug,
-        bio: author.bio,
+        bio,
         website: author.website,
-        avatarUrl: author.avatarUrl,
+        avatarUrl: await filterAvatarUrl(this.hooks, author.id, author.avatarUrl),
+        link,
         joinedAt: author.createdAt,
       },
       posts: {
@@ -541,6 +628,35 @@ export class UsersService {
         totalPages: Math.max(1, Math.ceil(total / size)),
       },
     };
+  }
+
+  /**
+   * avatar.defaults {styles[]} -> styles[]: the fallback avatar
+   * styles the discussion settings can pick from (the stored
+   * commentAvatarStyle value is one of these). A plugin may remove
+   * or add style names; names are bounded slugs, list capped.
+   */
+  async avatarDefaults() {
+    const styles = ['initials', 'blank', 'pattern'];
+    const result = await this.hooks.applyFilters('avatar.defaults', {
+      styles: [...styles],
+    });
+    const raw = Array.isArray(result)
+      ? result
+      : result && typeof result === 'object'
+        ? (result as { styles?: unknown }).styles
+        : undefined;
+    if (!Array.isArray(raw)) return { styles };
+    const next: string[] = [];
+    for (const item of raw) {
+      if (typeof item !== 'string') continue;
+      const style = item.trim().toLowerCase();
+      if (/^[a-z][a-z0-9_-]{0,31}$/.test(style) && !next.includes(style)) {
+        next.push(style);
+      }
+      if (next.length >= 10) break;
+    }
+    return { styles: next.length ? next : styles };
   }
 
   /** Own UI preferences (`ui_prefs` user_meta row); {} when unset. */
@@ -558,19 +674,34 @@ export class UsersService {
    * There is deliberately no way to address another user's prefs here.
    */
   async updatePrefs(userId: string, patch: unknown) {
+    const previousPrefs = await this.getPrefs(userId);
     let merged: Record<string, unknown>;
     try {
-      merged = mergeUserPrefs(await this.getPrefs(userId), patch);
+      merged = mergeUserPrefs(previousPrefs, patch);
     } catch (error) {
       if (error instanceof UserPrefsError) throw new BadRequestException(error.message);
       throw error;
     }
+    const existing = await this.db.one<{ id: string }>(
+      'SELECT id FROM user_meta WHERE "userId" = $1 AND "metaKey" = $2',
+      [userId, USER_PREFS_META_KEY],
+    );
     await this.db.query(
       `INSERT INTO user_meta (id, "userId", "metaKey", "metaValue")
        VALUES ($1, $2, $3, $4::jsonb)
        ON CONFLICT ("userId", "metaKey") DO UPDATE SET "metaValue" = EXCLUDED."metaValue"`,
       [newId(), userId, USER_PREFS_META_KEY, JSON.stringify(merged)],
     );
+    await this.hooks.doAction(
+      existing ? 'user.meta_updated' : 'user.meta_added',
+      { userId, key: USER_PREFS_META_KEY },
+    );
+    if (typeof merged.locale === 'string') {
+      const locale = validLocaleTag(merged.locale);
+      if (locale && locale !== validLocaleTag(previousPrefs.locale)) {
+        await this.hooks.doAction('locale.switched', { locale, userId });
+      }
+    }
     return merged;
   }
 
@@ -591,18 +722,33 @@ export class UsersService {
     }
     const encoded = JSON.stringify(value ?? null);
     if (encoded.length > 20_000) throw new BadRequestException('Meta value is too large');
+    const existing = await this.db.one<{ id: string }>(
+      'SELECT id FROM user_meta WHERE "userId" = $1 AND "metaKey" = $2',
+      [userId, key],
+    );
     await this.db.query(
       `INSERT INTO user_meta (id, "userId", "metaKey", "metaValue")
        VALUES ($1, $2, $3, $4::jsonb)
        ON CONFLICT ("userId", "metaKey") DO UPDATE SET "metaValue" = EXCLUDED."metaValue"`,
       [newId(), userId, key, encoded],
     );
+    // Payload carries the key only, never the value.
+    await this.hooks.doAction(existing ? 'user.meta_updated' : 'user.meta_added', {
+      userId,
+      key,
+    });
     return { key, value };
   }
 
   async deleteMeta(userId: string, actorId: string, key: string) {
     await this.assertMetaWrite(userId, actorId, key);
-    await this.db.query('DELETE FROM user_meta WHERE "userId" = $1 AND "metaKey" = $2', [userId, key]);
+    const removed = await this.db.query<{ id: string }>(
+      'DELETE FROM user_meta WHERE "userId" = $1 AND "metaKey" = $2 RETURNING id',
+      [userId, key],
+    );
+    if (removed.length) {
+      await this.hooks.doAction('user.meta_deleted', { userId, key });
+    }
     return { key };
   }
 

@@ -34,5 +34,9 @@ export function uploadLimitBytes(limitMb: number): number {
 /** Clear, user-facing rejection naming the limit that was exceeded. */
 export function uploadTooLargeMessage(sizeBytes: number, limitMb: number): string {
   const sizeMb = (sizeBytes / (1024 * 1024)).toFixed(1);
-  return `File is ${sizeMb} MB, which exceeds the ${limitMb} MB upload limit for this site`;
+  // A plugin may lower the limit below 1 MB (upload_size_limit filter),
+  // so the effective limit can be fractional.
+  const limit =
+    limitMb < 1 ? `${Math.max(1, Math.round(limitMb * 1024))} KB` : `${Number(limitMb.toFixed(2))} MB`;
+  return `File is ${sizeMb} MB, which exceeds the ${limit} upload limit for this site`;
 }

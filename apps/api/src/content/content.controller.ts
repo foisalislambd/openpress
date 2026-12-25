@@ -19,7 +19,8 @@ import { Throttle } from '@nestjs/throttler';
 import { JwtAuthGuard } from '../auth/jwt-auth.guard';
 import { CurrentUser } from '../auth/current-user.decorator';
 import { CapabilitiesService } from '../auth/capabilities.service';
-import { serializeBlocks, validateBlocks } from '../blocks/block-document';
+import { serializeBlocksWithHooks, validateBlocks } from '../blocks/block-document';
+import { HooksService } from '../hooks/hooks.service';
 import { JwtPayload } from '../auth/jwt.strategy';
 import { ContentService } from './content.service';
 import { sendPublicJson } from '../core/public-cache';
@@ -54,6 +55,7 @@ export class ContentController {
   constructor(
     private content: ContentService,
     private caps: CapabilitiesService,
+    private hooks: HooksService,
   ) {}
 
   // Public GETs answer through sendPublicJson: anonymous responses are
@@ -108,7 +110,10 @@ export class ContentController {
     await this.assertLibrary(user);
     const validated = validateBlocks(dto.blocks);
     if (!validated.ok) throw new BadRequestException(validated.errors[0] ?? 'Invalid blocks');
-    return { blocks: validated.blocks, html: serializeBlocks(validated.blocks) };
+    return {
+      blocks: validated.blocks,
+      html: await serializeBlocksWithHooks(validated.blocks, this.hooks),
+    };
   }
 
   @Get()

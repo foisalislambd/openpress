@@ -1,4 +1,4 @@
-import { BadRequestException, Injectable, Logger, NotFoundException, OnModuleInit } from '@nestjs/common';
+import { BadRequestException, Injectable, Logger, NotFoundException, OnModuleInit, Optional } from '@nestjs/common';
 import AdmZip from 'adm-zip';
 import { randomUUID } from 'crypto';
 import { existsSync, mkdirSync, readdirSync, readFileSync, rmSync, statSync, writeFileSync } from 'fs';
@@ -6,6 +6,8 @@ import { basename, join, resolve } from 'path';
 import { DbService } from '../db/db.service';
 import { OPENPRESS_VERSION } from '../extensions/plugin-manifest';
 import { AuditService } from '../platform/audit.service';
+import { HooksService, NOOP_HOOKS } from '../hooks/hooks.service';
+import { sanitizeCounts } from '../hooks/h4c-hooks';
 import {
   BACKUP_TABLES,
   BackupDocument,
@@ -35,10 +37,15 @@ export class BackupService implements OnModuleInit {
   private readonly logger = new Logger(BackupService.name);
   private timer: NodeJS.Timeout | null = null;
 
+  private readonly hooks: HooksService;
+
   constructor(
     private db: DbService,
     private audit: AuditService,
-  ) {}
+    @Optional() hooks?: HooksService,
+  ) {
+    this.hooks = hooks ?? NOOP_HOOKS;
+  }
 
   onModuleInit() {
     // Scheduled backups: hourly tick, due-check against the settings.
@@ -67,7 +74,18 @@ export class BackupService implements OnModuleInit {
     for (const table of await this.existingTables()) {
       tables[table] = await this.db.query(`SELECT * FROM "${table}"`);
     }
-    return buildBackup({ openpressVersion: OPENPRESS_VERSION, tables });
+    const doc = buildBackup({ openpressVersion: OPENPRESS_VERSION, tables });
+    // Counts only: the backup payload itself never reaches a hook.
+    const summary = summarizeBackup(doc);
+    await this.hooks.doAction('export.generated', {
+      kind: 'backup',
+      counts: sanitizeCounts({
+        tables: summary.tables.length,
+        rows: summary.totalRows,
+        mediaFiles: summary.mediaFiles,
+      }),
+    });
+    return doc;
   }
 
   /**

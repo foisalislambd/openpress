@@ -223,18 +223,24 @@ export class AuthController {
     return { csrfToken: ensureCsrfCookie(req, res) };
   }
 
+  /** Public login-screen message (login_message filter). */
+  @Get('login-message')
+  loginMessage() {
+    return this.auth.loginMessage();
+  }
+
   @Post('logout')
   async logout(@Req() req: Request, @Res({ passthrough: true }) res: Response) {
     const bearer = req.headers.authorization?.startsWith('Bearer ')
       ? req.headers.authorization.slice('Bearer '.length).trim()
       : undefined;
-    await this.auth.revokePresented([
+    const userId = await this.auth.revokePresented([
       readCookie(req, ACCESS_COOKIE),
       readCookie(req, REFRESH_COOKIE),
       bearer,
     ]);
     clearSessionCookies(res);
-    return { ok: true };
+    return { ok: true, redirectUrl: await this.auth.logoutRedirectUrl(userId) };
   }
 
   @Post('register')

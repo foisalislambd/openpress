@@ -37,6 +37,18 @@ import { DirectoryService } from './directory.service';
 import { HooksService } from '../hooks/hooks.service';
 import { CORE_HOOKS } from '../hooks/hook-catalog';
 import { sanitizeFooterHtml, sanitizeHeadHtml } from './head-html';
+import '../blocks/block-document';
+import { serverBlockNames } from '../blocks/render-types';
+import { isRtlLocale } from '../cms/publishing';
+import {
+  CORE_BLOCK_CATEGORIES,
+  intersectAllowedBlockTypes,
+  validateBlockCategories,
+  validateBlockTypeArgs,
+  validateClassList,
+  validateLanguageAttributes,
+  validatePlainLines,
+} from '../blocks/render-hooks';
 import { isolatedAppCsp } from './isolated-app';
 import { ACCESS_COOKIE, readCookie } from '../auth/session-cookie';
 import { CurrentUser } from '../auth/current-user.decorator';
@@ -162,10 +174,21 @@ export class PluginsController {
   @Get('registry')
   @UseGuards(JwtAuthGuard, CapabilitiesGuard)
   @RequireCaps('activate_plugins')
-  registryView() {
+  async registryView() {
+    // assets.enqueue_admin fires before the admin asset list is read, so
+    // a handler that enqueues during the action is reflected below.
+    await this.hooks.doAction('assets.enqueue_admin', { screen: 'registry' });
+    const editor = await this.editorBlockData('admin');
+    const assets = this.registry.assetsForSite();
+    const assetTags = this.registry.assetTagsForSite();
     return {
       menus: this.registry.adminPages(),
-      blocks: this.registry.blocksForEditor(),
+      blocks: editor.blocks,
+      allowedBlockTypes: editor.allowedBlockTypes,
+      blockCategories: editor.blockCategories,
+      assets,
+      assetHeadHtml: assetTags.head,
+      assetFooterHtml: assetTags.footer,
       widgets: this.registry.widgetTypes(),
       metaBoxes: this.registry.listMetaBoxes(),
       notices: this.registry.listNotices(),
@@ -173,11 +196,108 @@ export class PluginsController {
     };
   }
 
+  /**
+   * Editor block data with allowed_block_types / block_categories /
+   * block_type.args applied. Allowed types are intersected with what
+   * core + installed plugins provide (restrict-only); in the public/
+   * editor chrome the plugin block list is pruned to the allowed set,
+   * while the admin registry keeps showing every registered block.
+   */
+  private async editorBlockData(context: 'public' | 'editor' | 'admin') {
+    const pluginBlocks = this.registry.blocksForEditor();
+    const known = [
+      ...serverBlockNames(),
+      ...pluginBlocks.map((block) => block.name),
+      'pattern',
+    ];
+    const allowedRaw = await this.hooks.applyFilters('allowed_block_types', known, {
+      context,
+    });
+    const allowedBlockTypes = intersectAllowedBlockTypes(allowedRaw, known);
+    const categoriesRaw = await this.hooks.applyFilters('block_categories', CORE_BLOCK_CATEGORIES.map((row) => ({ ...row })), { context });
+    const blockCategories = validateBlockCategories(categoriesRaw);
+    const allowed = new Set(allowedBlockTypes);
+    const visible =
+      context === 'admin'
+        ? pluginBlocks
+        : pluginBlocks.filter((block) => allowed.has(block.name));
+    const blocks: typeof pluginBlocks = [];
+    for (const block of visible) {
+      const args = validateBlockTypeArgs(
+        await this.hooks.applyFilters('block_type.args', {
+            title: block.title,
+            description: block.description,
+            attributes: block.attributes,
+          },
+          { name: block.name, pluginId: block.pluginId, context },
+        ),
+        {
+          title: block.title,
+          description: block.description,
+          attributes: block.attributes,
+        },
+      );
+      blocks.push({ ...block, ...args });
+    }
+    return { blocks, allowedBlockTypes, blockCategories };
+  }
+
+  /** Site language for language_attributes (site option overlay wins). */
+  private async siteLanguage(): Promise<string> {
+    try {
+      const rows = await this.db.query<{ value: unknown }>(
+        `SELECT value FROM site_options WHERE key = 'siteLanguage' AND "siteId" = $1
+         UNION ALL
+         SELECT value FROM settings WHERE key = 'siteLanguage'
+           AND NOT EXISTS (
+             SELECT 1 FROM site_options so
+             WHERE so.key = 'siteLanguage' AND so."siteId" = $1
+           )
+         LIMIT 1`,
+        [currentSiteId()],
+      );
+      const value = rows[0]?.value;
+      if (typeof value === 'string' && /^[a-z]{2,3}(?:-[A-Za-z0-9]{2,8})*$/.test(value)) {
+        return value;
+      }
+    } catch {
+      // Settings tables unavailable (fresh install): fall through to 'en'.
+    }
+    return 'en';
+  }
+
   @Get('chrome')
-  async chrome() {
+  async chrome(@Query('context') contextParam?: string) {
+    // The block editor fetches this same endpoint; ?context=editor is
+    // its enqueue surface (assets.enqueue_editor), the public site gets
+    // assets.enqueue. Both fire before the asset list is read.
+    const context = contextParam === 'editor' ? 'editor' : 'public';
+    if (context === 'editor') {
+      await this.hooks.doAction('assets.enqueue_editor', { context });
+    } else {
+      await this.hooks.doAction('assets.enqueue', { context });
+    }
     const rendered = await this.widgets.renderPublic();
     const head = await this.hooks.applyFilters('wp_head', [] as string[]);
     const footer = await this.hooks.applyFilters('wp_footer', [] as string[]);
+    const bodyOpen = await this.hooks.applyFilters('wp_body_open', [] as string[], {
+      context,
+    });
+    const defaultBodyClasses = ['openpress', context === 'editor' ? 'block-editor' : 'public'];
+    const bodyClasses = validateClassList(
+      await this.hooks.applyFilters('body_class', defaultBodyClasses, { context }),
+      defaultBodyClasses,
+    );
+    const locale = await this.siteLanguage();
+    const defaultLanguage = {
+      lang: locale,
+      dir: (isRtlLocale(locale) ? 'rtl' : 'ltr') as 'ltr' | 'rtl',
+    };
+    const languageAttributes = validateLanguageAttributes(
+      await this.hooks.applyFilters('language_attributes', defaultLanguage, { locale }),
+      defaultLanguage,
+    );
+    const editor = await this.editorBlockData(context);
     const assets = this.registry.assetsForSite();
     const assetTags = this.registry.assetTagsForSite();
     return {
@@ -186,7 +306,12 @@ export class PluginsController {
       footerAssets: assets.filter((asset) => asset.placement === 'footer'),
       assetHeadHtml: assetTags.head,
       assetFooterHtml: assetTags.footer,
-      blocks: this.registry.blocksForEditor(),
+      blocks: editor.blocks,
+      allowedBlockTypes: editor.allowedBlockTypes,
+      blockCategories: editor.blockCategories,
+      bodyClasses,
+      bodyOpen: validatePlainLines(bodyOpen),
+      languageAttributes,
       widgets: rendered.widgets,
       areas: rendered.areas,
       metaBoxes: this.registry.listMetaBoxes(),

@@ -12,7 +12,7 @@ import { isUndefinedColumn, isUndefinedTable, isUniqueViolation } from '../db/er
 import { AuditService } from '../platform/audit.service';
 import { PRIMARY_SITE_ID, currentSiteId } from '../sites/site-context';
 import { ROLE_CAPABILITIES, RoleName, capabilitiesFor, type Capability } from './capabilities';
-import { NETWORK_CAPABILITIES, hasAll, hasAny, resolveCapabilities, withNetworkAdmin } from './capability-resolve';
+import { NETWORK_CAPABILITIES, hasAll, resolveCapabilities, withNetworkAdmin } from './capability-resolve';
 import {
   type ManageAction,
   type UserStanding,
@@ -34,6 +34,8 @@ export class CapabilitiesService {
    * concurrent requests skip the filter while one is inside it.
    */
   private readonly capping = new AsyncLocalStorage<true>();
+  /** Same re-entrancy guard for editable_roles. */
+  private readonly editingRoles = new AsyncLocalStorage<true>();
 
   constructor(
     private db: DbService,
@@ -74,6 +76,23 @@ export class CapabilitiesService {
     return this.capping.run(true, async () => {
       const kept: string[] = [];
       for (const capability of raw) {
+        // role_has_cap (deny-only, core pipeline; excluded for plugins
+        // like user_has_cap): the filter sees the single grant and may
+        // only remove it — a result whose grants no longer contain the
+        // capability drops it, anything malformed keeps the grant, and
+        // no result can add a capability the role does not carry.
+        const roleGrants = await this.hooks.applyFilters('role_has_cap', {
+          grants: [capability],
+          role: resolved?.role ?? null,
+          cap: capability,
+          userId,
+        });
+        const grants = Array.isArray(roleGrants)
+          ? roleGrants
+          : roleGrants && typeof roleGrants === 'object'
+            ? (roleGrants as { grants?: unknown }).grants
+            : undefined;
+        if (Array.isArray(grants) && !grants.includes(capability)) continue;
         const next = await this.hooks.applyFilters('user_has_cap', {
           userId,
           capability,
@@ -88,16 +107,62 @@ export class CapabilitiesService {
     });
   }
 
+  /**
+   * map_meta_cap (deny-only, core pipeline; excluded for plugins like
+   * user_has_cap): maps one required capability to the primitive caps
+   * that must all be held. The result is unioned with the original
+   * cap, so a filter can only add requirements, never waive the cap
+   * itself or grant anything.
+   */
+  async requiredCaps(userId: string, capability: string, objectId?: string) {
+    if (this.capping.getStore()) return [capability];
+    return this.capping.run(true, async () => {
+      const result = await this.hooks.applyFilters('map_meta_cap', {
+        caps: [capability],
+        cap: capability,
+        userId,
+        objectId: objectId ?? null,
+      });
+      const raw = Array.isArray(result)
+        ? result
+        : result && typeof result === 'object'
+          ? (result as { caps?: unknown }).caps
+          : undefined;
+      const required = new Set<string>([capability]);
+      if (Array.isArray(raw)) {
+        for (const cap of raw) {
+          if (typeof cap === 'string' && /^[a-z][a-z0-9_]{0,63}$/.test(cap)) {
+            required.add(cap);
+          }
+          if (required.size >= 20) break;
+        }
+      }
+      return [...required];
+    });
+  }
+
   async allows(userId: string, capability: string) {
-    return (await this.list(userId)).includes(capability);
+    const [held, required] = await Promise.all([
+      this.list(userId),
+      this.requiredCaps(userId, capability),
+    ]);
+    return hasAll(held, required);
   }
 
   async allowsAll(userId: string, capabilities: string[]) {
-    return hasAll(await this.list(userId), capabilities);
+    const held = await this.list(userId);
+    for (const capability of capabilities) {
+      if (!hasAll(held, await this.requiredCaps(userId, capability))) return false;
+    }
+    return true;
   }
 
   async allowsAny(userId: string, capabilities: string[]) {
-    return hasAny(await this.list(userId), capabilities);
+    const held = await this.list(userId);
+    for (const capability of capabilities) {
+      if (hasAll(held, await this.requiredCaps(userId, capability))) return true;
+    }
+    return false;
   }
 
   async assert(userId: string, capability: string) {
@@ -106,7 +171,42 @@ export class CapabilitiesService {
     }
   }
 
+  /**
+   * Roles listed for editing/assignment (roles endpoint, assignable
+   * check), through the editable_roles filter {roles[]} -> roles[].
+   * The result is intersected with the stored roles: a plugin may
+   * hide/reorder roles but cannot invent one or alter a role's
+   * capabilities (the stored row is what comes back).
+   */
   async roles() {
+    const stored = await this.allRoles();
+    if (this.editingRoles.getStore()) return stored;
+    const result = await this.editingRoles.run(true, () =>
+      this.hooks.applyFilters('editable_roles', { roles: stored }),
+    );
+    const raw = Array.isArray(result)
+      ? result
+      : result && typeof result === 'object'
+        ? (result as { roles?: unknown }).roles
+        : undefined;
+    if (!Array.isArray(raw)) return stored;
+    const bySlug = new Map(stored.map((role) => [role.slug, role]));
+    const editable: typeof stored = [];
+    for (const item of raw) {
+      const slug =
+        typeof item === 'string'
+          ? item
+          : item && typeof item === 'object'
+            ? (item as { slug?: unknown }).slug
+            : undefined;
+      if (typeof slug !== 'string') continue;
+      const role = bySlug.get(slug);
+      if (role && !editable.includes(role)) editable.push(role);
+    }
+    return editable;
+  }
+
+  private async allRoles() {
     try {
       const rows = await this.db.query<{
         slug: string;

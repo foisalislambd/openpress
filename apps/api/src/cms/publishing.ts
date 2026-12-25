@@ -1,5 +1,11 @@
 import { createHmac } from 'crypto';
-import { serializeBlocks, validateBlocks } from '../blocks/block-document';
+import {
+  serializeBlocks,
+  serializeBlocksWithHooks,
+  validateBlocks,
+  type RenderContentSummary,
+} from '../blocks/block-document';
+import type { RenderHooks } from '../blocks/render-hooks';
 import { apiKeyScopeAllows } from '../auth/auth-policy';
 
 /** Pure publishing helpers: permalinks, SEO, templates, srcset, diffs, API scopes. */
@@ -360,6 +366,19 @@ export function blocksToHtml(blocks: unknown) {
   // document validates; plain paragraphs only as a fallback.
   const validated = validateBlocks(blocks, ['pattern']);
   if (validated.ok) return serializeBlocks(validated.blocks);
+  return blocksToLines(blocks)
+    .map((line) => `<p>${escapeHtml(line)}</p>`)
+    .join('');
+}
+
+/** blocksToHtml through the render_block hook pipeline (feeds). */
+export async function blocksToHtmlWithHooks(
+  blocks: unknown,
+  hooks: RenderHooks,
+  content?: RenderContentSummary,
+) {
+  const validated = validateBlocks(blocks, ['pattern']);
+  if (validated.ok) return serializeBlocksWithHooks(validated.blocks, hooks, content);
   return blocksToLines(blocks)
     .map((line) => `<p>${escapeHtml(line)}</p>`)
     .join('');

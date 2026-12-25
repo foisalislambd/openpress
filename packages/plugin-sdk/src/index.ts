@@ -30,6 +30,7 @@ export const PLUGIN_PERMISSIONS = [
   'i18n',
   'graphql',
   'database',
+  'content:read_private',
 ] as const;
 
 export type PluginPermission = (typeof PLUGIN_PERMISSIONS)[number];
@@ -108,6 +109,191 @@ export interface PluginHooks {
   doAction: (event: string, ...args: unknown[]) => Promise<unknown>;
   applyFilters: <T>(hook: string, value: T, ...args: unknown[]) => Promise<T>;
 }
+
+/** Core action hooks a plugin may listen to (docs/hooks.md). */
+export type CoreActionHook =
+  | 'user.role_changed'
+  | 'user.password_reset'
+  | 'user.password_reset_requested'
+  | 'user.meta_added'
+  | 'user.meta_updated'
+  | 'user.meta_deleted'
+  | 'user.activated'
+  | 'user.added_to_site'
+  | 'user.invited'
+  | 'media.metadata_generated'
+  | 'media.transformed'
+  | 'term.meta_added'
+  | 'term.meta_updated'
+  | 'term.meta_deleted'
+  | 'menu.item_saved'
+  | 'widget_area.registered'
+  | 'assets.enqueue'
+  | 'assets.enqueue_admin'
+  | 'assets.enqueue_editor'
+  | 'theme.setup'
+  | 'customizer.saved'
+  | 'customizer.register'
+  | 'theme.header'
+  | 'theme.footer'
+  | 'theme.sidebar'
+  | 'theme.template_part'
+  | 'template.not_found'
+  | 'theme.switched'
+  | 'theme.preview_started'
+  | 'post_type.registered'
+  | 'post_type.deleted'
+  | 'taxonomy.registered'
+  | 'taxonomy.deleted'
+  | 'content.terms_set'
+  | 'rewrite.rules_generated'
+  | 'request.resolved'
+  | 'request.not_found'
+  | 'mail.failed'
+  | 'mail.sent'
+  | 'cron.scheduled'
+  | 'cron.unscheduled'
+  | 'shutdown'
+  | 'wp_loaded'
+  | 'admin_init'
+  | 'rest.routes_register'
+  | 'rest.comment_inserted'
+  | 'feed.rendered'
+  | 'sitemap.init'
+  | 'theme.preview_stopped'
+  | 'extension.updated'
+  | 'updates.auto_complete'
+  | 'import.started'
+  | 'import.finished'
+  | 'export.generated'
+  | 'site.created'
+  | 'site.deleted'
+  | 'site.archived'
+  | 'site.spam_flagged'
+  | 'site.signup_finished'
+  | 'privacy.export_created'
+  | 'privacy.erased'
+  | 'privacy.request_confirmed'
+  | 'locale.switched'
+  | 'i18n.textdomain_loaded'
+  | 'media.trashed'
+  | 'media.restored'
+  | 'media.original_restored'
+  | 'customizer.changeset_applied';
+
+/** Core filter hooks a plugin may listen to (docs/hooks.md). */
+export type CoreFilterHook =
+  | 'avatar.url'
+  | 'avatar.defaults'
+  | 'allow_password_reset'
+  | 'registration.errors'
+  | 'user.before_register'
+  | 'user.profile_errors'
+  | 'user.email_change_notice'
+  | 'user.welcome_email'
+  | 'login_redirect'
+  | 'logout_redirect'
+  | 'login_message'
+  | 'editable_roles'
+  | 'the_author'
+  | 'author_description'
+  | 'author_link'
+  | 'media.before_upload'
+  | 'upload_mimes'
+  | 'upload_size_limit'
+  | 'media.image_sizes'
+  | 'media.image_size_names'
+  | 'media.url'
+  | 'media.image_src'
+  | 'media.srcset'
+  | 'content.img_tag'
+  | 'media.insert_html'
+  | 'media.fields_save'
+  | 'media.exif_read'
+  | 'media.big_image_threshold'
+  | 'media.before_transform'
+  | 'term.before_create'
+  | 'term_link'
+  | 'category_link'
+  | 'tag_link'
+  | 'archive_title'
+  | 'archive_description'
+  | 'term_description'
+  | 'content.terms'
+  | 'terms.list'
+  | 'menu.items'
+  | 'menu.item_title'
+  | 'menu.item_link_attrs'
+  | 'widget.params'
+  | 'widget_title'
+  | 'widget.content'
+  | 'widget_areas'
+  | 'render_block'
+  | 'render_block_data'
+  | 'pre_render_block'
+  | 'allowed_block_types'
+  | 'block_type.args'
+  | 'block_categories'
+  | 'body_class'
+  | 'post_class'
+  | 'language_attributes'
+  | 'wp_body_open'
+  | 'shortcode.render'
+  | 'embed.html'
+  | 'oembed.data'
+  | 'oembed.providers'
+  | 'block.binding_value'
+  | 'design.theme_data'
+  | 'design.user_data'
+  | 'template.404'
+  | 'template.hierarchy'
+  | 'themes.allowed'
+  | 'request.query_vars'
+  | 'query_vars'
+  | 'rewrite_rules'
+  | 'redirect.canonical'
+  | 'redirect.allowed_hosts'
+  | 'redirect'
+  | 'request.parse'
+  | 'response.status'
+  | 'response.headers'
+  | 'date_link'
+  | 'settings.before_update'
+  | 'settings.value'
+  | 'settings.default'
+  | 'siteinfo'
+  | 'siteinfo_url'
+  | 'home_url'
+  | 'site_url'
+  | 'admin_url'
+  | 'mail.from'
+  | 'mail.from_name'
+  | 'mail.content_type'
+  | 'mail.transport'
+  | 'cron.before_schedule'
+  | 'cron.before_unschedule'
+  | 'cron.tick'
+  | 'maintenance.active'
+  | 'rest.before_dispatch'
+  | 'rest.prepare_comment'
+  | 'rest.prepare_user'
+  | 'rest.prepare_media'
+  | 'rest.prepare_taxonomy'
+  | 'feed.head'
+  | 'feed.content_type'
+  | 'sitemap.query'
+  | 'robots_txt'
+  | 'updates.before_auto'
+  | 'updates.plugins'
+  | 'updates.themes'
+  | 'updates.core'
+  | 'site.initialized'
+  | 'locale'
+  | 'locale.determine'
+  | 'i18n.string'
+  | 'i18n.plural'
+  | 'privacy.exporters'
+  | 'privacy.erasers';
 
 export type AdminFieldType =
   | 'text'
@@ -220,6 +406,76 @@ export const CORE_HOOKS = {
     'menu.saved',
     'menu.deleted',
     'template_redirect',
+    'transition_post_status',
+    'content.status_transition',
+    'content.untrashed',
+    'content.autosave_created',
+    'content.revision_restored',
+    'content.revision_deleted',
+    'content.meta_added',
+    'content.meta_updated',
+    'content.meta_deleted',
+    'content.stuck',
+    'content.unstuck',
+    'content.loop_start',
+    'content.loop_end',
+    'comment.duplicate_blocked',
+    'comment.flood_blocked',
+    'comment.meta_added',
+    'comment.meta_updated',
+    'comment.meta_deleted',
+    'assets.enqueue',
+    'assets.enqueue_admin',
+    'assets.enqueue_editor',
+    'theme.setup',
+    'customizer.saved',
+    'customizer.register',
+    'theme.header',
+    'theme.footer',
+    'theme.sidebar',
+    'theme.template_part',
+    'template.not_found',
+    'theme.switched',
+    'theme.preview_started',
+    'post_type.registered',
+    'post_type.deleted',
+    'taxonomy.registered',
+    'taxonomy.deleted',
+    'content.terms_set',
+    'rewrite.rules_generated',
+    'request.resolved',
+    'request.not_found',
+    'mail.failed',
+    'mail.sent',
+    'cron.scheduled',
+    'cron.unscheduled',
+    'shutdown',
+    'wp_loaded',
+    'admin_init',
+    'rest.routes_register',
+    'rest.comment_inserted',
+    'feed.rendered',
+    'sitemap.init',
+    'theme.preview_stopped',
+    'extension.updated',
+    'updates.auto_complete',
+    'import.started',
+    'import.finished',
+    'export.generated',
+    'site.created',
+    'site.deleted',
+    'site.archived',
+    'site.spam_flagged',
+    'site.signup_finished',
+    'privacy.export_created',
+    'privacy.erased',
+    'privacy.request_confirmed',
+    'locale.switched',
+    'i18n.textdomain_loaded',
+    'media.trashed',
+    'media.restored',
+    'media.original_restored',
+    'customizer.changeset_applied',
   ],
   filters: [
     'content.blocks',
@@ -243,6 +499,101 @@ export const CORE_HOOKS = {
     'assistant.complete',
     'term.name',
     'media.filename',
+    'content.before_create',
+    'content.before_update',
+    'content.empty_check',
+    'post_type_link',
+    'post_link',
+    'page_link',
+    'default_content',
+    'default_title',
+    'default_excerpt',
+    'excerpt.generated',
+    'protected_title_format',
+    'private_title_format',
+    'is_sticky',
+    'the_author',
+    'search.query',
+    'content.found_count',
+    'content.results',
+    'comment.before_create',
+    'comment.redirect',
+    'comments_open',
+    'comments_count',
+    'comment.notification_recipients',
+    'comment.notification_text',
+    'comment.moderation_recipients',
+    'comment.moderation_text',
+    'comment_author',
+    'comment_author_url',
+    'comment.allow_empty',
+    'comments.query',
+    'render_block',
+    'render_block_data',
+    'pre_render_block',
+    'allowed_block_types',
+    'block_type.args',
+    'block_categories',
+    'body_class',
+    'post_class',
+    'language_attributes',
+    'wp_body_open',
+    'shortcode.render',
+    'embed.html',
+    'oembed.data',
+    'oembed.providers',
+    'block.binding_value',
+    'design.theme_data',
+    'design.user_data',
+    'template.404',
+    'template.hierarchy',
+    'themes.allowed',
+    'request.query_vars',
+    'query_vars',
+    'rewrite_rules',
+    'redirect.canonical',
+    'redirect.allowed_hosts',
+    'redirect',
+    'request.parse',
+    'response.status',
+    'response.headers',
+    'date_link',
+    'settings.before_update',
+    'settings.value',
+    'settings.default',
+    'siteinfo',
+    'siteinfo_url',
+    'home_url',
+    'site_url',
+    'admin_url',
+    'mail.from',
+    'mail.from_name',
+    'mail.content_type',
+    'mail.transport',
+    'cron.before_schedule',
+    'cron.before_unschedule',
+    'cron.tick',
+    'maintenance.active',
+    'rest.before_dispatch',
+    'rest.prepare_comment',
+    'rest.prepare_user',
+    'rest.prepare_media',
+    'rest.prepare_taxonomy',
+    'feed.head',
+    'feed.content_type',
+    'sitemap.query',
+    'robots_txt',
+    'updates.before_auto',
+    'updates.plugins',
+    'updates.themes',
+    'updates.core',
+    'site.initialized',
+    'locale',
+    'locale.determine',
+    'i18n.string',
+    'i18n.plural',
+    'privacy.exporters',
+    'privacy.erasers',
   ],
 } as const;
 

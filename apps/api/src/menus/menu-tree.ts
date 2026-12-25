@@ -11,6 +11,8 @@ export interface FlatMenuItem {
 
 export interface MenuNode extends FlatMenuItem {
   children: MenuNode[];
+  /** Allowlisted anchor attributes from the menu.item_link_attrs filter. */
+  linkAttrs?: Record<string, string>;
 }
 
 export function nestMenuItems(items: FlatMenuItem[]): MenuNode[] {

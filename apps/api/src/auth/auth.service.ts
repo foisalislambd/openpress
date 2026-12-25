@@ -21,6 +21,15 @@ import { hashRefreshToken } from './refresh-token';
 import { hashPassword, hashResetToken, verifyPasswordUpgradable } from './password';
 import { ensureAuthSchema } from './auth-schema';
 import { isSafeAvatarUrl } from './auth-policy';
+import { currentSiteId } from '../sites/site-context';
+import {
+  filterAvatarUrl,
+  filterHookMail,
+  hookDenied,
+  hookText,
+  mergeHookErrors,
+  safeRedirectPath,
+} from './user-hooks';
 import { normalizeAvatarRating } from '../comments/comment-policy';
 import { authorSlugBase, normalizeWebsite } from '../users/profile-policy';
 import {
@@ -92,7 +101,49 @@ export class AuthService {
   }
 
   async register(dto: RegisterDto, meta?: SessionMeta) {
-    const email = normalizeEmail(dto.email);
+    // registration.errors: core errors are a floor (a plugin may add
+    // errors, never waive core validation). The dto in the payload
+    // never carries the password.
+    const coreErrors: string[] = [];
+    if (!/^[^@\s]+@[^@\s]+\.[^@\s]+$/.test(normalizeEmail(dto.email))) {
+      coreErrors.push('Enter a valid email address');
+    }
+    if (!dto.name?.trim() || dto.name.trim().length < 2) {
+      coreErrors.push('Enter your name');
+    }
+    if (!dto.password || dto.password.length < 8) {
+      coreErrors.push('Password must be at least 8 characters');
+    }
+    const safeDto = { email: normalizeEmail(dto.email), name: dto.name?.trim() ?? '' };
+    const errors = mergeHookErrors(
+      coreErrors,
+      await this.hooks.applyFilters('registration.errors', {
+        errors: [...coreErrors],
+        dto: { ...safeDto },
+      }),
+    );
+    if (errors.length) throw new BadRequestException(errors.join('; '));
+    // user.before_register: dto (no password) -> dto | false veto.
+    // A returned dto may adjust email/name; both are re-validated and
+    // anything malformed keeps the original value.
+    const before: unknown = await this.hooks.applyFilters('user.before_register', {
+      ...safeDto,
+    });
+    if (before === false) {
+      throw new ForbiddenException('Registration was blocked');
+    }
+    if (before && typeof before === 'object') {
+      const record = before as Record<string, unknown>;
+      if (typeof record.email === 'string') {
+        const nextEmail = normalizeEmail(record.email);
+        if (/^[^@\s]+@[^@\s]+\.[^@\s]+$/.test(nextEmail)) safeDto.email = nextEmail;
+      }
+      if (typeof record.name === 'string' && record.name.trim().length >= 2) {
+        safeDto.name = record.name.trim().slice(0, 80);
+      }
+    }
+    const email = safeDto.email;
+    const name = safeDto.name;
     const passwordHash = await hashPassword(dto.password);
     await ensureAuthSchema(this.db);
     let user: AuthUser | null;
@@ -132,7 +183,7 @@ export class AuthService {
           ['registrationEmailVerification'],
         );
         const needsVerification = userCount > 0 && verifySetting?.value === true;
-        const slug = await this.allocateAuthorSlug(sql, dto.name);
+        const slug = await this.allocateAuthorSlug(sql, name);
         const created = await sql.one<AuthUser & { needsVerification: boolean }>(
           `INSERT INTO users (id, email, name, slug, "passwordHash", role, "networkAdmin", "emailVerifiedAt", "updatedAt")
            VALUES ($1, $2, $3, $4, $5, $6, $7, $8, now())
@@ -140,7 +191,7 @@ export class AuthService {
           [
             newId(),
             email,
-            dto.name.trim().slice(0, 80),
+            name.trim().slice(0, 80),
             slug,
             passwordHash,
             role,
@@ -237,7 +288,42 @@ export class AuthService {
     // Enforced-2FA policy: login is never refused (the user must sign
     // in to enroll); the decision drives warn/grace/setup-redirect.
     const twoFactor = await this.twoFactorStatus(user.id, user.role);
-    return { ...tokens, twoFactor };
+    const redirectUrl = await this.loginRedirectUrl({
+      id: user.id,
+      email: user.email,
+      role: user.role,
+    });
+    return { ...tokens, twoFactor, redirectUrl };
+  }
+
+  /**
+   * login_redirect {url, user} -> url. Only a site-relative path (or
+   * a same-origin URL reduced to its path) is accepted, so a plugin
+   * cannot turn sign-in into an open redirect.
+   */
+  async loginRedirectUrl(user: { id: string; email: string; role: string }) {
+    const fallback = '/admin';
+    const result = await this.hooks.applyFilters('login_redirect', {
+      url: fallback,
+      user,
+    });
+    return safeRedirectPath(result, fallback);
+  }
+
+  /** logout_redirect {url, userId} -> url, same open-redirect guard. */
+  async logoutRedirectUrl(userId: string | null) {
+    const fallback = '/admin/login';
+    const result = await this.hooks.applyFilters('logout_redirect', {
+      url: fallback,
+      userId,
+    });
+    return safeRedirectPath(result, fallback);
+  }
+
+  /** login_message {message} -> message, for the public login screen. */
+  async loginMessage() {
+    const result = await this.hooks.applyFilters('login_message', { message: '' });
+    return { message: hookText(result, 'message', '', 1000) };
   }
 
   /**
@@ -367,7 +453,13 @@ export class AuthService {
     if (!consumed) throw new UnauthorizedException('Sign-in expired. Enter your password again.');
     await this.audit.record('auth.login', { email: payload.email, mfa: true, ip: meta?.ip }, payload.sub);
     await this.hooks.doAction('wp_login', { id: payload.sub, email: payload.email, role: payload.role });
-    return this.issueTokens(payload.sub, payload.email, payload.role, meta);
+    const tokens = await this.issueTokens(payload.sub, payload.email, payload.role, meta);
+    const redirectUrl = await this.loginRedirectUrl({
+      id: payload.sub,
+      email: payload.email,
+      role: payload.role,
+    });
+    return { ...tokens, redirectUrl };
   }
 
   async refresh(refreshToken: string, meta?: SessionMeta) {
@@ -466,15 +558,19 @@ export class AuthService {
     return tokens;
   }
 
-  async revokePresented(tokens: Array<string | undefined>) {
+  /** Returns the signed-out user id (for logout_redirect), or null. */
+  async revokePresented(tokens: Array<string | undefined>): Promise<string | null> {
     await ensureAuthSchema(this.db).catch(() => undefined);
+    let signedOutUserId: string | null = null;
     for (const token of tokens) {
       if (!token) continue;
       // Only a still-valid token may end its session; an expired one
       // proves nothing and must not force-logout anyone.
       const access = this.readValidToken(token);
       if (access?.purpose === 'access' && access.sid && access.sub) {
-        await this.revokeSessionRow(access.sid, access.sub);
+        if (await this.revokeSessionRow(access.sid, access.sub)) {
+          signedOutUserId = access.sub;
+        }
         continue;
       }
       const refresh = this.readValidToken(token, this.refreshSecret);
@@ -486,12 +582,15 @@ export class AuthService {
              AND ("refreshHash" = $3 OR "prevRefreshHash" = $3)`,
           [refresh.sid, refresh.sub, presented],
         ).catch(() => null);
-        if (session) await this.revokeSessionRow(refresh.sid, refresh.sub);
+        if (session && (await this.revokeSessionRow(refresh.sid, refresh.sub))) {
+          signedOutUserId = refresh.sub;
+        }
       }
     }
+    return signedOutUserId;
   }
 
-  private async revokeSessionRow(sid: string, userId: string) {
+  private async revokeSessionRow(sid: string, userId: string): Promise<boolean> {
     const revoked = await this.db.one<{ id: string }>(
       `UPDATE user_sessions SET "revokedAt" = now()
        WHERE id = $1 AND "userId" = $2 AND "revokedAt" IS NULL
@@ -501,7 +600,9 @@ export class AuthService {
     if (revoked) {
       await this.audit.record('auth.logout', { sessionId: sid }, userId);
       await this.hooks.doAction('wp_logout', { userId });
+      return true;
     }
+    return false;
   }
 
   /**
@@ -632,11 +733,24 @@ export class AuthService {
       ok: true,
       message: 'If an account uses that email, a password reset link is on its way.',
     };
+    // Fired unconditionally, before the account lookup result is
+    // known to the caller, so listeners cannot be used to enumerate
+    // registered emails from the response.
+    await this.hooks.doAction('user.password_reset_requested', { email });
     const user = await this.db.one<{ id: string; email: string }>(
       'SELECT id, email FROM users WHERE lower(email) = $1',
       [email],
     );
     if (!user) return generic;
+    // allow_password_reset is deny-only: an explicit false blocks
+    // token creation, but the response stays the generic one, and a
+    // true can never create a reset for an account that does not
+    // exist (the filter is not consulted for unknown emails).
+    const allow = await this.hooks.applyFilters('allow_password_reset', {
+      allow: true,
+      userId: user.id,
+    });
+    if (hookDenied(allow)) return generic;
     try {
       await ensureAuthSchema(this.db);
       const token = randomBytes(32).toString('base64url');
@@ -691,6 +805,7 @@ export class AuthService {
       return updated;
     });
     await this.audit.record('auth.password_reset', { email: user.email }, user.id);
+    await this.hooks.doAction('user.password_reset', { userId: user.id });
     await this.notify(
       user.email,
       'Your OpenPress password was changed',
@@ -715,6 +830,25 @@ export class AuthService {
     },
     options: { currentSessionId?: string } = {},
   ) {
+    // user.profile_errors: core errors are a floor; the input in the
+    // payload never carries the password.
+    const coreErrors: string[] = [];
+    if (input.website?.trim() && !normalizeWebsite(input.website)) {
+      coreErrors.push('Website must be an http(s) URL');
+    }
+    if (input.avatarUrl && !isSafeAvatarUrl(input.avatarUrl)) {
+      coreErrors.push('avatarUrl must be an http(s) URL or a site-relative path');
+    }
+    const { password: _password, ...safeInput } = input;
+    const profileErrors = mergeHookErrors(
+      coreErrors,
+      await this.hooks.applyFilters('user.profile_errors', {
+        errors: [...coreErrors],
+        userId,
+        input: safeInput,
+      }),
+    );
+    if (profileErrors.length) throw new BadRequestException(profileErrors.join('; '));
     const sets: string[] = [];
     const params: unknown[] = [];
     const add = (column: string, value: unknown) => {
@@ -766,7 +900,10 @@ export class AuthService {
     } else {
       await this.audit.record('auth.profile_updated', { email: user.email }, userId);
     }
-    return user;
+    return {
+      ...user,
+      avatarUrl: await filterAvatarUrl(this.hooks, user.id, user.avatarUrl),
+    };
   }
 
 
@@ -808,10 +945,15 @@ export class AuthService {
   async sendEmailVerification(userId: string, email: string) {
     const token = await this.createEmailToken(userId, 'verify', null, 24 * 60 * 60 * 1000);
     const link = `${firstWebOrigin(process.env.WEB_ORIGIN)}/admin/verify-email?token=${encodeURIComponent(token)}`;
-    const sent = await this.mail.send(
-      email,
-      'Verify your OpenPress account',
-      `Confirm this email address to finish creating your account:\n${link}\n\nThe link works for 24 hours. If you did not sign up, ignore this email.`,
+    const sent = await this.sendFilteredMail(
+      'user.welcome_email',
+      {
+        to: email,
+        subject: 'Verify your OpenPress account',
+        text: `Confirm this email address to finish creating your account:\n${link}\n\nThe link works for 24 hours. If you did not sign up, ignore this email.`,
+      },
+      { userId },
+      link,
     );
     if (sent.status === 'SENT') {
       await this.db.query('DELETE FROM mail_queue WHERE id = $1', [sent.id]).catch(() => undefined);
@@ -901,10 +1043,17 @@ export class AuthService {
     if (sent.status === 'SENT') {
       await this.db.query('DELETE FROM mail_queue WHERE id = $1', [sent.id]).catch(() => undefined);
     }
-    await this.notify(
-      me.email,
-      'Email change requested for your OpenPress account',
-      `A change of your account email to ${email} was requested. It only takes effect when the confirmation link sent to the new address is opened. If this was not you, change your password now.`,
+    // The notice to the OLD address is filterable; the confirmation
+    // mail to the new address is not routed through the filter, so
+    // its token link never reaches plugin code.
+    await this.notifyFiltered(
+      'user.email_change_notice',
+      {
+        to: me.email,
+        subject: 'Email change requested for your OpenPress account',
+        text: `A change of your account email to ${email} was requested. It only takes effect when the confirmation link sent to the new address is opened. If this was not you, change your password now.`,
+      },
+      { userId },
     );
     await this.audit.record('auth.email_change_requested', { email: me.email, pendingEmail: email }, userId);
     return generic;
@@ -946,10 +1095,14 @@ export class AuthService {
       result.id,
     );
     if (result.previousEmail && result.previousEmail !== result.email) {
-      await this.notify(
-        result.previousEmail,
-        'Your OpenPress email address was changed',
-        `Your account email is now ${result.email}. If this was not you, contact an administrator immediately.`,
+      await this.notifyFiltered(
+        'user.email_change_notice',
+        {
+          to: result.previousEmail,
+          subject: 'Your OpenPress email address was changed',
+          text: `Your account email is now ${result.email}. If this was not you, contact an administrator immediately.`,
+        },
+        { userId: result.id },
       );
     }
     return { ok: true, email: result.email };
@@ -959,7 +1112,7 @@ export class AuthService {
    * Admin invite: a set-password link (reset-token machinery, longer TTL).
    * Opening it proves the mailbox, so redeeming also verifies the email.
    */
-  async sendSetPasswordLink(userId: string, email: string, invitedBy?: string) {
+  async sendSetPasswordLink(userId: string, email: string, invitedBy?: string, invitedRole?: string) {
     await ensureAuthSchema(this.db);
     const token = randomBytes(32).toString('base64url');
     await this.db.query('DELETE FROM password_reset_tokens WHERE "userId" = $1', [userId]);
@@ -969,15 +1122,28 @@ export class AuthService {
       [newId(), userId, hashResetToken(token), new Date(Date.now() + 7 * 24 * 60 * 60 * 1000)],
     );
     const link = `${firstWebOrigin(process.env.WEB_ORIGIN)}/admin/reset-password?token=${encodeURIComponent(token)}`;
-    const sent = await this.mail.send(
-      email,
-      'You have been invited to OpenPress',
-      `An administrator created an account for you. Choose your password here:\n${link}\n\nThe link works for 7 days.`,
+    const sent = await this.sendFilteredMail(
+      'user.welcome_email',
+      {
+        to: email,
+        subject: 'You have been invited to OpenPress',
+        text: `An administrator created an account for you. Choose your password here:\n${link}\n\nThe link works for 7 days.`,
+      },
+      { userId },
+      link,
     );
     if (sent.status === 'SENT') {
       await this.db.query('DELETE FROM mail_queue WHERE id = $1', [sent.id]).catch(() => undefined);
     }
     await this.audit.record('user.invited', { userId, email }, invitedBy);
+    const invited = await this.db
+      .one<{ role: string }>('SELECT role FROM users WHERE id = $1', [userId])
+      .catch(() => null);
+    await this.hooks.doAction('user.invited', {
+      email,
+      siteId: currentSiteId(),
+      role: invitedRole ?? invited?.role ?? null,
+    });
     return sent;
   }
 
@@ -1020,6 +1186,34 @@ export class AuthService {
     }
   }
 
+  /**
+   * Send account mail through a content filter (user.welcome_email /
+   * user.email_change_notice). The recipient always stays the
+   * original address and a secret link reaches the filter only as a
+   * {{link}} placeholder — see filterHookMail.
+   */
+  private async sendFilteredMail(
+    hook: string,
+    mail: { to: string; subject: string; text: string },
+    extra: Record<string, unknown> = {},
+    secretLink?: string,
+  ) {
+    const filtered = await filterHookMail(this.hooks, hook, mail, extra, secretLink);
+    return this.mail.send(filtered.to, filtered.subject, filtered.text);
+  }
+
+  private async notifyFiltered(
+    hook: string,
+    mail: { to: string; subject: string; text: string },
+    extra: Record<string, unknown> = {},
+  ) {
+    try {
+      await this.sendFilteredMail(hook, mail, extra);
+    } catch {
+      // Notification is best-effort; the security action already happened.
+    }
+  }
+
   async me(userId: string) {
     const user = await this.db.one<PublicUser>(
       `SELECT ${PUBLIC_USER} FROM users WHERE id = $1`,
@@ -1031,6 +1225,7 @@ export class AuthService {
     const twoFactor = await this.twoFactorStatus(userId, role);
     return {
       ...user,
+      avatarUrl: await filterAvatarUrl(this.hooks, user.id, user.avatarUrl),
       role,
       networkAdmin: membership?.networkAdmin ?? false,
       capabilities: await this.caps.list(userId),

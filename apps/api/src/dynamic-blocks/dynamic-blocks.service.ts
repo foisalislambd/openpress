@@ -2,7 +2,13 @@ import { Injectable, Logger } from '@nestjs/common';
 import { DbService } from '../db/db.service';
 import { currentSiteId } from '../sites/site-context';
 import { nestMenuItems, type FlatMenuItem } from '../menus/menu-tree';
-import { serializeBlocks, type BlockNode } from '../blocks/block-document';
+import { filterMenuItems } from '../menus/menu-hooks';
+import { HooksService, NOOP_HOOKS } from '../hooks/hooks.service';
+import {
+  safeUrl,
+  serializeBlocksWithHooks,
+  type BlockNode,
+} from '../blocks/block-document';
 import {
   DYNAMIC_BLOCK_LABELS,
   DYNAMIC_BLOCK_NAMES,
@@ -12,10 +18,12 @@ import {
 } from './dynamic-names';
 import {
   archivesHtml,
+  authorNameOf,
   calendarHtml,
   categoriesHtml,
   latestCommentsHtml,
   loginOutHtml,
+  monthArchiveHref,
   navigationHtml,
   pageListHtml,
   postAuthorHtml,
@@ -75,8 +83,14 @@ interface ExpandState {
 @Injectable()
 export class DynamicBlocksService {
   private readonly logger = new Logger('DynamicBlocks');
+  private readonly hooks: HooksService;
 
-  constructor(private db: DbService) {}
+  constructor(
+    private db: DbService,
+    hooks?: HooksService,
+  ) {
+    this.hooks = hooks ?? NOOP_HOOKS;
+  }
 
   types() {
     return DYNAMIC_BLOCK_NAMES.map((name) => ({ name, label: DYNAMIC_BLOCK_LABELS[name] }));
@@ -183,7 +197,10 @@ export class DynamicBlocksService {
     state.dynamicHtmlTokens = tokens;
     try {
       const expanded = await this.expandList(context.blocks, context, state, depth + 1);
-      let html = serializeBlocks(expanded as BlockNode[]);
+      let html = await serializeBlocksWithHooks(expanded as BlockNode[], this.hooks, {
+        id: context.id,
+        slug: context.slug,
+      });
       for (const [token, raw] of tokens) html = html.split(token).join(raw);
       return postContentHtml(context, html);
     } finally {
@@ -232,15 +249,15 @@ export class DynamicBlocksService {
         return siteLogoHtml(settings.siteLogo, settings.siteIcon, settings.siteTitle, props);
       }
       case 'postTitle':
-        return postTitleHtml(context, props);
+        return postTitleHtml(await this.boundContext(name, context), props);
       case 'postDate':
-        return postDateHtml(context, props);
+        return postDateHtml(await this.boundContext(name, context), props);
       case 'postAuthor':
-        return postAuthorHtml(context, props);
+        return postAuthorHtml(await this.boundContext(name, context), props);
       case 'postFeaturedImage':
-        return postFeaturedImageHtml(context, props);
+        return postFeaturedImageHtml(await this.boundContext(name, context), props);
       case 'postExcerpt':
-        return postExcerptHtml(context);
+        return postExcerptHtml(await this.boundContext(name, context));
       case 'postContent':
         return postContentHtml(context);
       case 'socialLinks':
@@ -249,8 +266,16 @@ export class DynamicBlocksService {
         return searchHtml(props);
       case 'calendar':
         return this.calendar(props);
-      case 'archives':
-        return archivesHtml(await this.archives(props), props);
+      case 'archives': {
+        const rows = await this.archives(props);
+        const links = await this.dateLinks(
+          rows.map((row) => {
+            const date = row.month instanceof Date ? row.month : new Date(row.month);
+            return { year: date.getUTCFullYear(), month: date.getUTCMonth() + 1 };
+          }),
+        );
+        return archivesHtml(rows, props, (year, month) => links.get(`${year}-${month}`) ?? monthArchiveHref(year, month));
+      }
       case 'tagCloud':
         return tagCloudHtml(await this.terms('tag', props), props);
       case 'categories':
@@ -259,6 +284,57 @@ export class DynamicBlocksService {
         return loginOutHtml(props);
       case 'pageList':
         return pageListHtml(await this.pages(props), props);
+    }
+  }
+
+  /**
+   * block.binding_value: post-context dynamic blocks bind one value from
+   * the current post (title/date/author/featured image/excerpt). There is
+   * no generic block-bindings registry in core, so this filters exactly
+   * those bound values; builders escape/validate after the filter.
+   */
+  private async boundContext(
+    name: DynamicBlockName,
+    context: DynamicContext,
+  ): Promise<DynamicContext> {
+    const binding: Record<string, { source: string; value: string }> = {
+      postTitle: { source: 'post/title', value: context.title ?? '' },
+      postExcerpt: { source: 'post/excerpt', value: context.excerpt ?? '' },
+      postAuthor: { source: 'post/author', value: authorNameOf(context) },
+      postFeaturedImage: { source: 'post/featured-image', value: context.coverImage ?? '' },
+      postDate: {
+        source: 'post/date',
+        value:
+          context.publishedAt instanceof Date
+            ? context.publishedAt.toISOString()
+            : String(context.publishedAt ?? ''),
+      },
+    };
+    const bound = binding[name];
+    if (!bound) return context;
+    const filtered = await this.hooks.applyFilters('block.binding_value', bound.value, {
+      source: bound.source,
+      block: name,
+      content: { id: context.id ?? null, slug: context.slug ?? null },
+    });
+    if (typeof filtered !== 'string' || filtered === bound.value) return context;
+    const value = filtered.slice(0, 2000);
+    switch (name) {
+      case 'postTitle':
+        return { ...context, title: value };
+      case 'postExcerpt':
+        return { ...context, excerpt: value };
+      case 'postAuthor':
+        return { ...context, author: value };
+      case 'postFeaturedImage':
+        // Only a URL the renderer's own safeUrl accepts may replace it.
+        return safeUrl(value) ? { ...context, coverImage: value } : context;
+      case 'postDate':
+        return Number.isNaN(new Date(value).getTime())
+          ? context
+          : { ...context, publishedAt: value };
+      default:
+        return context;
     }
   }
 
@@ -359,23 +435,23 @@ export class DynamicBlocksService {
   private async navigation(props: DynamicProps | undefined) {
     const slug = propStr(props, 'menuSlug', 'slug', 'menu').toLowerCase();
     const location = propStr(props, 'location', 'menuLocation').toLowerCase() || 'primary';
-    let menu: { id: string } | null = null;
+    let menu: { id: string; name: string; slug: string } | null = null;
     if (/^[a-z0-9][a-z0-9-]{0,100}$/.test(slug)) {
-      menu = await this.db.one<{ id: string }>(
-        'SELECT id FROM nav_menus WHERE "siteId" = $1 AND slug = $2',
+      menu = await this.db.one<{ id: string; name: string; slug: string }>(
+        'SELECT id, name, slug FROM nav_menus WHERE "siteId" = $1 AND slug = $2',
         [currentSiteId(), slug],
       );
     } else if (/^[a-z][a-z0-9-]{0,40}$/.test(location)) {
-      menu = await this.db.one<{ id: string }>(
-        `SELECT m.id FROM menu_locations ml
+      menu = await this.db.one<{ id: string; name: string; slug: string }>(
+        `SELECT m.id, m.name, m.slug FROM menu_locations ml
            JOIN nav_menus m ON m.id = ml."menuId" AND m."siteId" = ml."siteId"
           WHERE ml."siteId" = $1 AND ml.location = $2`,
         [currentSiteId(), location],
       );
       if (!menu) {
         // No menu assigned to the location: fall back to the first menu.
-        menu = await this.db.one<{ id: string }>(
-          'SELECT id FROM nav_menus WHERE "siteId" = $1 ORDER BY name ASC LIMIT 1',
+        menu = await this.db.one<{ id: string; name: string; slug: string }>(
+          'SELECT id, name, slug FROM nav_menus WHERE "siteId" = $1 ORDER BY name ASC LIMIT 1',
           [currentSiteId()],
         );
       }
@@ -390,7 +466,12 @@ export class DynamicBlocksService {
         LIMIT 500`,
       [menu.id, currentSiteId()],
     );
-    return nestMenuItems(items);
+    // Public navigation rendering: menu.items / menu.item_title /
+    // menu.item_link_attrs (see menus/menu-hooks.ts for semantics).
+    return filterMenuItems(this.hooks, nestMenuItems(items), {
+      menu,
+      location: slug ? null : location,
+    });
   }
 
   /** Site identity settings with the per-site option overlay. */
@@ -482,6 +563,40 @@ export class DynamicBlocksService {
           AND c."publishedAt" <= now()`,
       [currentSiteId(), year, month],
     );
-    return calendarHtml(year, month, new Set(rows.map((row) => row.day)), props, now);
+    const links = await this.dateLinks([{ year, month }]);
+    return calendarHtml(year, month, new Set(rows.map((row) => row.day)), props, now, (y, m) =>
+      links.get(`${y}-${m}`) ?? monthArchiveHref(y, m),
+    );
   }
+
+  /**
+   * date_link filter (WP day/month/year_link) over date-archive hrefs.
+   * Only relative internal paths survive; anything else (external,
+   * protocol-relative, traversal, control chars) keeps the core href.
+   */
+  private async dateLinks(dates: { year: number; month: number }[]): Promise<Map<string, string>> {
+    const links = new Map<string, string>();
+    const unique = [...new Map(dates.filter((d) => Number.isFinite(d.year) && d.month >= 1 && d.month <= 12).map((d) => [`${d.year}-${d.month}`, d])).values()];
+    await Promise.all(
+      unique.map(async ({ year, month }) => {
+        const core = monthArchiveHref(year, month);
+        const filtered: unknown = await this.hooks.applyFilters('date_link', core, {
+          url: core,
+          year,
+          month,
+        });
+        links.set(`${year}-${month}`, safeDateLink(filtered, core));
+      }),
+    );
+    return links;
+  }
+}
+
+function safeDateLink(value: unknown, fallback: string): string {
+  if (typeof value !== 'string') return fallback;
+  const trimmed = value.trim();
+  if (!trimmed || trimmed.length > 500 || trimmed.includes('\\')) return fallback;
+  if (/[\u0000-\u0020\u007f]/.test(trimmed)) return fallback;
+  if (!trimmed.startsWith('/') || trimmed.startsWith('//') || trimmed.includes('..')) return fallback;
+  return trimmed;
 }

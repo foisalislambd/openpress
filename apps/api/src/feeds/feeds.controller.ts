@@ -19,7 +19,16 @@ import {
   requestIsCredentialed,
 } from '../core/public-cache';
 import { JwtAuthGuard } from '../auth/jwt-auth.guard';
-import { blocksToHtml, buildPermalink } from '../cms/publishing';
+import { blocksToHtmlWithHooks, buildPermalink } from '../cms/publishing';
+import { HooksService } from '../hooks/hooks.service';
+import {
+  coreRobotsTxt,
+  narrowSitemapQuery,
+  sanitizeFeedHeadLines,
+  validateFeedContentType,
+  validateRobotsTxt,
+} from '../hooks/http-hooks';
+import { sanitizeFilteredHtml } from '../blocks/render-hooks';
 import { DbService } from '../db/db.service';
 import { requestPublic } from '../security/outbound-url';
 import { SettingsService } from '../settings/settings.service';
@@ -37,10 +46,15 @@ import {
 import {
   buildOwnOembed,
   discoverOembedEndpoint,
+  embedHtmlForDescriptor,
   knownEmbedIframeSrc,
+  OEMBED_PROVIDERS,
   ownPostSlug,
   providerEndpoint,
+  providerForUrl,
   validateOembedResponse,
+  type OembedDescriptor,
+  type OembedProvider,
 } from './oembed';
 
 /**
@@ -71,6 +85,7 @@ export class FeedsController {
   constructor(
     private db: DbService,
     private settings: SettingsService,
+    private hooks: HooksService,
   ) {}
 
   // --- Feeds -----------------------------------------------------------
@@ -191,6 +206,7 @@ export class FeedsController {
 
   @Get('sitemap.xml')
   async sitemapIndex(@Req() req: Request, @Res() res: Response) {
+    await this.hooks.doAction('sitemap.init', {});
     const settings = await this.settings.getAll();
     const siteUrl = resolveSiteOrigin(settings, process.env.WEB_ORIGIN);
     if (settings.blogPublic === false) {
@@ -239,14 +255,31 @@ export class FeedsController {
     const offset = (page - 1) * SITEMAP_PAGE_SIZE;
 
     if (name === 'posts' || name === 'pages') {
+      // sitemap.query: narrow limit / allowlisted order only; the
+      // published+public+site visibility clause below is core-built
+      // after the filter and cannot be widened.
+      const query = narrowSitemapQuery(
+        { limit: SITEMAP_PAGE_SIZE, order: 'updatedAt:desc' },
+        await this.hooks.applyFilters('sitemap.query', {
+          query: { limit: SITEMAP_PAGE_SIZE, order: 'updatedAt:desc', page },
+          kind: name,
+        }),
+        ['updatedAt:desc', 'updatedAt:asc', 'slug:asc', 'slug:desc'],
+      );
+      const orderSql = {
+        'updatedAt:desc': '"updatedAt" DESC',
+        'updatedAt:asc': '"updatedAt" ASC',
+        'slug:asc': 'slug ASC',
+        'slug:desc': 'slug DESC',
+      }[query.order];
       const rows = await this.db.query<{ slug: string; updatedAt: Date; publishedAt: Date | null }>(
         `SELECT slug, "updatedAt", "publishedAt" FROM contents
          WHERE type = $2::"ContentType" AND status = 'PUBLISHED' AND visibility = 'PUBLIC'
            AND "siteId" = $1
            AND ("postType" IN ('post', 'page')
              OR EXISTS (SELECT 1 FROM post_types pt WHERE pt.slug = contents."postType" AND pt.public = true))
-         ORDER BY "updatedAt" DESC
-         LIMIT ${SITEMAP_PAGE_SIZE} OFFSET $3`,
+         ORDER BY ${orderSql}
+         LIMIT ${query.limit} OFFSET $3`,
         [currentSiteId(), name === 'posts' ? 'POST' : 'PAGE', offset],
       );
       const urls = rows.map((row) => ({
@@ -264,14 +297,22 @@ export class FeedsController {
              JOIN contents c ON c.id = cc."B"`
           : `JOIN "_ContentTags" ct ON ct."B" = t.id
              JOIN contents c ON c.id = ct."A"`;
+      const query = narrowSitemapQuery(
+        { limit: 50000, order: 'slug:asc' },
+        await this.hooks.applyFilters('sitemap.query', {
+          query: { limit: 50000, order: 'slug:asc' },
+          kind: name,
+        }),
+        ['slug:asc', 'slug:desc'],
+      );
       const rows = await this.db.query<{ slug: string; lastmod: Date | null }>(
         `SELECT t.slug, max(c."updatedAt") AS lastmod
          FROM ${table} t ${join}
          WHERE t."siteId" = $1 AND c."siteId" = $1
            AND c.status = 'PUBLISHED' AND c.visibility = 'PUBLIC'
          GROUP BY t.slug
-         ORDER BY t.slug
-         LIMIT 50000`,
+         ORDER BY t.slug ${query.order === 'slug:desc' ? 'DESC' : 'ASC'}
+         LIMIT ${query.limit}`,
         [currentSiteId()],
       );
       const base = name === 'categories' ? 'category' : 'tag';
@@ -287,14 +328,22 @@ export class FeedsController {
       );
     }
     if (name === 'authors') {
+      const query = narrowSitemapQuery(
+        { limit: 50000, order: 'authorId:asc' },
+        await this.hooks.applyFilters('sitemap.query', {
+          query: { limit: 50000, order: 'authorId:asc' },
+          kind: 'authors',
+        }),
+        ['authorId:asc', 'authorId:desc'],
+      );
       const rows = await this.db.query<{ id: string; slug: string | null; lastmod: Date | null }>(
         `SELECT c."authorId" AS id, u.slug AS slug, max(c."updatedAt") AS lastmod
          FROM contents c
          JOIN users u ON u.id = c."authorId"
          WHERE c."siteId" = $1 AND c.status = 'PUBLISHED' AND c.visibility = 'PUBLIC'
          GROUP BY c."authorId", u.slug
-         ORDER BY c."authorId"
-         LIMIT 50000`,
+         ORDER BY c."authorId" ${query.order === 'authorId:desc' ? 'DESC' : 'ASC'}
+         LIMIT ${query.limit}`,
         [currentSiteId()],
       );
       return this.sendXml(
@@ -309,6 +358,27 @@ export class FeedsController {
       );
     }
     throw new NotFoundException('Sitemap not found');
+  }
+
+  // --- Robots ----------------------------------------------------------
+
+  /**
+   * robots.txt with the robots_txt filter. A private blog
+   * (blogPublic=false) always serves `Disallow: /`; the filter result
+   * is directive-allowlisted and can never remove that disallow.
+   */
+  @Get('robots.txt')
+  async robots(@Res() res: Response) {
+    const settings = await this.settings.getAll();
+    const isPublic = settings.blogPublic !== false;
+    const siteUrl = resolveSiteOrigin(settings, process.env.WEB_ORIGIN);
+    const core = coreRobotsTxt(isPublic, siteUrl);
+    const filtered = await this.hooks.applyFilters('robots_txt', {
+      text: core,
+      public: isPublic,
+    });
+    const text = validateRobotsTxt(core, filtered, isPublic);
+    res.type('text/plain; charset=utf-8').send(text);
   }
 
   // --- oEmbed ----------------------------------------------------------
@@ -344,7 +414,7 @@ export class FeedsController {
     );
     if (!row) throw new NotFoundException('Not embeddable');
     const structure = String(settings.permalinkStructure ?? '/%postname%/');
-    return buildOwnOembed({
+    const data = buildOwnOembed({
       title: row.title,
       excerpt: row.excerpt,
       link: `${siteUrl}${buildPermalink(structure, row)}`,
@@ -353,6 +423,31 @@ export class FeedsController {
       maxWidth: Number(maxWidth) || undefined,
       maxHeight: Number(maxHeight) || undefined,
     });
+    // oembed.data: title/author/html/size may change; version, type and
+    // provider_url stay pinned to core, changed HTML is sanitized.
+    const filtered = await this.hooks.applyFilters('oembed.data', data, {
+      content: { slug, title: row.title },
+    });
+    if (!filtered || typeof filtered !== 'object' || Array.isArray(filtered)) return data;
+    const record = filtered as Record<string, unknown>;
+    const text = (key: string, fallback: string, max: number) =>
+      typeof record[key] === 'string' ? (record[key] as string).slice(0, max) : fallback;
+    const dimension = (key: string, fallback: number, max: number) => {
+      const value = Number(record[key]);
+      return Number.isFinite(value) && value > 0
+        ? Math.min(max, Math.floor(value))
+        : fallback;
+    };
+    return {
+      ...data,
+      title: text('title', data.title, 500),
+      author_name: text('author_name', data.author_name, 200),
+      provider_name: text('provider_name', data.provider_name, 120),
+      html: sanitizeFilteredHtml(data.html, record.html),
+      width: dimension('width', data.width, 2000),
+      height: dimension('height', data.height, 2000),
+      cache_age: dimension('cache_age', data.cache_age, 86_400),
+    };
   }
 
   /**
@@ -378,22 +473,34 @@ export class FeedsController {
     }
     const width = Number(maxWidth) || undefined;
 
+    // oembed.providers: a filter may only disable core providers. The
+    // result is intersected with the hard allowlist (exact name+endpoint),
+    // never widened, and a disabled provider must not sneak back in
+    // through generic discovery below.
+    const providers = await this.allowedOembedProviders();
+    const coreProvider = providerForUrl(url);
+    if (coreProvider && !providers.some((row) => row.name === coreProvider.provider.name)) {
+      throw new BadRequestException('Embed provider is disabled');
+    }
     const known = knownEmbedIframeSrc(url);
-    const endpoint = providerEndpoint(url, width);
+    const endpoint = providerEndpoint(url, width, providers);
     if (endpoint) {
       const descriptor = await this.fetchOembed(endpoint, url);
-      if (descriptor) return descriptor;
+      if (descriptor) return this.withEmbedHtml(descriptor, url);
       if (known) {
-        return {
-          type: 'video' as const,
-          title: '',
-          authorName: '',
-          providerName: '',
-          sourceUrl: url,
-          iframeSrc: known,
-          width: 0,
-          height: 0,
-        };
+        return this.withEmbedHtml(
+          {
+            type: 'video' as const,
+            title: '',
+            authorName: '',
+            providerName: '',
+            sourceUrl: url,
+            iframeSrc: known,
+            width: 0,
+            height: 0,
+          },
+          url,
+        );
       }
       throw new BadRequestException('Provider did not return embed data');
     }
@@ -418,7 +525,37 @@ export class FeedsController {
     if (!discovered) throw new BadRequestException('No oEmbed data found for that URL');
     const descriptor = await this.fetchOembed(discovered, url);
     if (!descriptor) throw new BadRequestException('Provider did not return embed data');
-    return descriptor;
+    return this.withEmbedHtml(descriptor, url);
+  }
+
+  /** oembed.providers, intersected with the core allowlist. */
+  private async allowedOembedProviders(): Promise<OembedProvider[]> {
+    const summaries = OEMBED_PROVIDERS.map(({ name, hosts, endpoint }) => ({
+      name,
+      hosts: [...hosts],
+      endpoint,
+    }));
+    const filtered = await this.hooks.applyFilters('oembed.providers', summaries);
+    if (!Array.isArray(filtered)) return OEMBED_PROVIDERS;
+    const kept = new Set(
+      (filtered as unknown[])
+        .filter(
+          (row): row is { name: string; endpoint: string } =>
+            Boolean(row) &&
+            typeof row === 'object' &&
+            typeof (row as { name?: unknown }).name === 'string' &&
+            typeof (row as { endpoint?: unknown }).endpoint === 'string',
+        )
+        .map((row) => `${row.name}\n${row.endpoint}`),
+    );
+    return OEMBED_PROVIDERS.filter((row) => kept.has(`${row.name}\n${row.endpoint}`));
+  }
+
+  /** embed.html: core embed markup, filterable, sanitized after. */
+  private async withEmbedHtml(descriptor: OembedDescriptor, url: string) {
+    const html = embedHtmlForDescriptor(descriptor);
+    const filtered = await this.hooks.applyFilters('embed.html', html, { url });
+    return { ...descriptor, html: sanitizeFilteredHtml(html, filtered) };
   }
 
   private async fetchOembed(endpoint: string, sourceUrl: string) {
@@ -478,16 +615,20 @@ export class FeedsController {
        LIMIT ${limit}`,
       [currentSiteId(), ...extraParams],
     );
-    return rows.map((row) => ({
-      title: row.title,
-      link: `${siteUrl}${buildPermalink(structure, row)}`,
-      publishedAt: row.publishedAt,
-      updatedAt: row.updatedAt,
-      excerpt: row.excerpt,
-      html: fullText ? blocksToHtml(row.blocks) : null,
-      authorName: row.authorName,
-      categories: row.categories ?? [],
-    }));
+    return Promise.all(
+      rows.map(async (row) => ({
+        title: row.title,
+        link: `${siteUrl}${buildPermalink(structure, row)}`,
+        publishedAt: row.publishedAt,
+        updatedAt: row.updatedAt,
+        excerpt: row.excerpt,
+        html: fullText
+          ? await blocksToHtmlWithHooks(row.blocks, this.hooks, { slug: row.slug })
+          : null,
+        authorName: row.authorName,
+        categories: row.categories ?? [],
+      })),
+    );
   }
 
   private async commentItems(postId: string | null): Promise<FeedItem[]> {
@@ -545,7 +686,7 @@ export class FeedsController {
     return row;
   }
 
-  private sendFeed(
+  private async sendFeed(
     req: Request,
     res: Response,
     format: string | undefined,
@@ -554,13 +695,29 @@ export class FeedsController {
     items: FeedItem[],
   ) {
     const atom = format === 'atom';
+    const kind = feedKindForPath(path);
     const self = { ...channel, selfUrl: `${channel.siteUrl}${path}${atom && path !== '/feed/atom' ? '?format=atom' : ''}` };
-    sendPublicXml(
-      req,
-      res,
-      atom ? buildAtomFeed(self, items) : buildRssFeed(self, items),
+    // feed.head: allowlisted, rebuilt lines only (no script/handlers).
+    const headLines = sanitizeFeedHeadLines(
+      await this.hooks.applyFilters('feed.head', { lines: [] as string[], kind }),
+    );
+    const xml = atom
+      ? buildAtomFeed(self, items, headLines)
+      : buildRssFeed(self, items, headLines);
+    // feed.content_type: XML types only.
+    const contentType = validateFeedContentType(
+      await this.hooks.applyFilters('feed.content_type', {
+        type: atom ? 'application/atom+xml' : 'application/rss+xml',
+        format: atom ? 'atom' : 'rss',
+      }),
       atom ? 'application/atom+xml; charset=utf-8' : 'application/rss+xml; charset=utf-8',
     );
+    await this.hooks.doAction('feed.rendered', {
+      kind,
+      format: atom ? 'atom' : 'rss',
+      count: items.length,
+    });
+    sendPublicXml(req, res, xml, contentType);
   }
 
   private sendXml(req: Request, res: Response, xml: string) {
@@ -600,4 +757,17 @@ export function sendPublicXml(
     return;
   }
   res.type(contentType).send(xml);
+}
+
+
+/** Feed kind discriminator for feed.head / feed.rendered payloads. */
+export function feedKindForPath(path: string): string {
+  if (path === '/feed' || path === '/feed/atom') return 'site';
+  if (path.startsWith('/feed/category/')) return 'category';
+  if (path.startsWith('/feed/tag/')) return 'tag';
+  if (path.startsWith('/feed/author/')) return 'author';
+  if (path.startsWith('/feed/type/')) return 'post-type';
+  if (path === '/feed/comments') return 'comments';
+  if (path.startsWith('/feed/post/')) return 'post-comments';
+  return 'site';
 }

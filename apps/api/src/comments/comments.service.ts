@@ -128,6 +128,12 @@ export class CommentsService {
     search?: string,
     sort: { orderby?: string; orderBy?: string; order?: string } = {},
   ) {
+    const queryFilter = await this.hooks.applyFilters('comments.query', { status, search, page, perPage });
+    if (queryFilter && typeof queryFilter === 'object') {
+      const record = queryFilter as Record<string, unknown>;
+      if (typeof record.search === 'string') search = record.search.slice(0, 200);
+      if (typeof record.status === 'string') status = record.status;
+    }
     const allowed = ['PENDING', 'APPROVED', 'SPAM', 'TRASHED'];
     if (status && !allowed.includes(status)) {
       throw new BadRequestException('Invalid comment status');
@@ -193,7 +199,9 @@ export class CommentsService {
        WHERE content."siteId" = $1 AND ($2::text IS NULL OR c.status = $2::"CommentStatus")`,
       [currentSiteId(), status ?? null],
     );
-    return { count: row?.count ?? 0, status: status ?? null };
+    const filtered = await this.hooks.applyFilters('comments_count', row?.count ?? 0, { status: status ?? null });
+    const count = typeof filtered === 'number' && Number.isFinite(filtered) ? Math.max(0, Math.trunc(filtered)) : (row?.count ?? 0);
+    return { count, status: status ?? null };
   }
 
   /**
@@ -208,6 +216,16 @@ export class CommentsService {
     contentId: string,
     options: { page?: number; perPage?: number; order?: string } = {},
   ) {
+    const queryFilter = await this.hooks.applyFilters('comments.query', { contentId, ...options });
+    if (queryFilter && typeof queryFilter === 'object') {
+      const record = queryFilter as Record<string, unknown>;
+      options = {
+        ...options,
+        ...(typeof record.page === 'number' ? { page: record.page } : {}),
+        ...(typeof record.perPage === 'number' ? { perPage: record.perPage } : {}),
+        ...(record.order === 'asc' || record.order === 'desc' ? { order: record.order } : {}),
+      };
+    }
     const settings = await this.discussionSettings();
     const rows = await this.db.query<CommentRow>(
       `SELECT ${PUBLIC_COMMENT_COLUMNS},
@@ -234,22 +252,35 @@ export class CommentsService {
       settings.commentAvatarStyle === 'blank' || settings.commentAvatarStyle === 'pattern'
         ? settings.commentAvatarStyle
         : 'initials';
-    const presented = rows.map((row) => {
-      const name = row.author?.name ?? row.guestName ?? 'Anonymous';
+    const presented = await Promise.all(rows.map(async (row) => {
+      let name = row.author?.name ?? row.guestName ?? 'Anonymous';
+      const filteredName = await this.hooks.applyFilters('comment_author', name, {
+        comment: { id: row.id, contentId: row.contentId, authorId: row.authorId },
+      });
+      if (typeof filteredName === 'string' && filteredName.trim()) name = filteredName.slice(0, 200);
+      const filteredUrl = await this.hooks.applyFilters('comment_author_url', '', {
+        comment: { id: row.id, contentId: row.contentId, authorId: row.authorId },
+      });
+      const authorUrl =
+        typeof filteredUrl === 'string' && /^https?:\/\//i.test(filteredUrl) && filteredUrl.length <= 500
+          ? filteredUrl
+          : null;
       const avatarUrl =
         avatarsOn && row.author?.avatarUrl && avatarAllowed(row.author.avatarRating, settings.commentAvatarMaxRating)
           ? row.author.avatarUrl
           : null;
       return {
         ...row,
+        guestName: row.author ? row.guestName : name,
+        authorUrl,
         author: row.author
-          ? { id: row.author.id, name: row.author.name, slug: row.author.slug ?? null, avatarUrl }
+          ? { id: row.author.id, name, slug: row.author.slug ?? null, avatarUrl }
           : null,
         avatar: avatarsOn
           ? { url: avatarUrl, initials: avatarInitials(name), style }
           : null,
       };
-    });
+    }));
     const maxDepth = commentMaxDepth(settings.commentMaxDepth);
     const threaded = threadComments(presented, maxDepth);
     const order = options.order === 'desc' || options.order === 'asc'
@@ -267,9 +298,10 @@ export class CommentsService {
     if (!perPage && options.page === undefined) return roots;
     const size = perPage || 50;
     const page = Math.min(1000, Math.max(1, Math.floor(options.page ?? 1) || 1));
+    const filteredTotal = await this.hooks.applyFilters('comments_count', roots.length, { contentId });
     return {
       items: roots.slice((page - 1) * size, page * size),
-      total: roots.length,
+      total: typeof filteredTotal === 'number' && Number.isFinite(filteredTotal) ? Math.max(0, Math.trunc(filteredTotal)) : roots.length,
       page,
       perPage: size,
       totalPages: Math.max(1, Math.ceil(roots.length / size)),
@@ -303,10 +335,11 @@ export class CommentsService {
       status: string;
       visibility: string;
       commentStatus: string;
+      slug: string;
       publishedAt: Date | string | null;
       createdAt: Date | string;
     }>(
-      'SELECT status, visibility, "commentStatus", "publishedAt", "createdAt" FROM contents WHERE id = $1 AND "siteId" = $2',
+      'SELECT status, visibility, "commentStatus", slug, "publishedAt", "createdAt" FROM contents WHERE id = $1 AND "siteId" = $2',
       [data.contentId, currentSiteId()],
     );
     if (!content || content.status !== 'PUBLISHED' || content.visibility === 'PRIVATE') {
@@ -315,12 +348,28 @@ export class CommentsService {
     if (content.visibility === 'PASSWORD' && !data.passwordUnlocked && !data.trusted) {
       throw new NotFoundException('Content not found or not published');
     }
-    if (content.commentStatus === 'closed') {
+    const flag = await this.discussionSettings();
+    // comments_open is deny-only: a plugin may close comments on a post,
+    // never open them where core/settings closed them.
+    const coreOpen = content.commentStatus !== 'closed' && flag.allowComments !== false;
+    const filteredOpen = await this.hooks.applyFilters('comments_open', coreOpen, {
+      contentId: data.contentId,
+    });
+    if (!coreOpen || filteredOpen === false) {
       throw new BadRequestException('Comments are closed');
     }
-    const flag = await this.discussionSettings();
-    if (flag.allowComments === false) {
-      throw new BadRequestException('Comments are closed');
+    const before = await this.hooks.applyFilters('comment.before_create', true, {
+      contentId: data.contentId,
+      authorId: data.authorId ?? null,
+      guestName: data.guestName?.trim().slice(0, 100) ?? null,
+      parentId: data.parentId ?? null,
+    });
+    if (before === false) throw new BadRequestException('Comment blocked by a plugin filter');
+    if (!data.body?.trim()) {
+      const allowEmpty = await this.hooks.applyFilters('comment.allow_empty', false, {
+        contentId: data.contentId,
+      });
+      if (allowEmpty !== true) throw new BadRequestException('Comment body is required');
     }
     if (flag.commentRegistration === true && !data.authorId) {
       throw new BadRequestException('Sign in to leave a comment');
@@ -398,8 +447,14 @@ export class CommentsService {
              OR ("authorIp" = $4 AND $4 <> ''))`,
         [data.authorId ?? '', data.guestEmail?.toLowerCase() ?? '', kses(body), data.authorIp ?? ''],
       );
-      if ((recent?.duplicates ?? 0) > 0) throw new BadRequestException('Duplicate comment');
-      if ((recent?.count ?? 0) >= 5) throw new BadRequestException('Slow down: too many comments');
+      if ((recent?.duplicates ?? 0) > 0) {
+        await this.hooks.doAction('comment.duplicate_blocked', { contentId: data.contentId });
+        throw new BadRequestException('Duplicate comment');
+      }
+      if ((recent?.count ?? 0) >= 5) {
+        await this.hooks.doAction('comment.flood_blocked', { contentId: data.contentId });
+        throw new BadRequestException('Slow down: too many comments');
+      }
     }
     if (data.parentId) {
       const parent = await this.db.one<{ contentId: string; status: string }>(
@@ -439,12 +494,24 @@ export class CommentsService {
       ],
     );
     await this.hooks.doAction('comment.created', comment);
+    const defaultRedirect = `/${content.slug}#comment-${String(comment?.id ?? '')}`;
+    const filteredRedirect = await this.hooks.applyFilters('comment.redirect', defaultRedirect, {
+      comment: comment ? { id: comment.id, contentId: data.contentId, status } : null,
+    });
+    const redirectUrl =
+      typeof filteredRedirect === 'string' &&
+      filteredRedirect.startsWith('/') &&
+      !filteredRedirect.startsWith('//') &&
+      !filteredRedirect.includes('\\') &&
+      filteredRedirect.length <= 500
+        ? filteredRedirect
+        : defaultRedirect;
     if (comment && status === 'APPROVED' && data.parentId) {
       void this.notifyParentOfReply(String(comment.id)).catch((error: unknown) => {
         this.logger.warn(`Reply notification failed: ${String(error)}`);
       });
     }
-    return comment;
+    return comment ? { ...comment, redirectUrl } : comment;
   }
 
   /** Admin edit of a comment body/identity (moderate_comments). */
@@ -592,11 +659,26 @@ export class CommentsService {
     );
     if (!claimed) return { sent: false };
     const link = `${firstWebOrigin(process.env.WEB_ORIGIN)}/${encodeURIComponent(row.slug)}`;
-    await this.mail.send(
-      row.parentEmail,
-      `New reply to your comment on ${row.title}`,
-      `Someone replied to your comment:\n\n${row.body}\n\nRead it here:\n${link}\n\nYou asked for reply notifications when you commented.`,
+    const defaultText = `Someone replied to your comment:\n\n${row.body}\n\nRead it here:\n${link}\n\nYou asked for reply notifications when you commented.`;
+    const filteredText = await this.hooks.applyFilters('comment.notification_text', defaultText, {
+      comment: { id: replyId },
+    });
+    const text = typeof filteredText === 'string' && filteredText ? filteredText.slice(0, 5000) : defaultText;
+    // Recipients filter may only narrow the list core computed (the opted-in
+    // parent); a plugin cannot redirect notifications to new addresses.
+    const filteredRecipients = await this.hooks.applyFilters(
+      'comment.notification_recipients',
+      [row.parentEmail],
+      { comment: { id: replyId } },
     );
+    const recipients = Array.isArray(filteredRecipients)
+      ? filteredRecipients.filter(
+          (email): email is string =>
+            typeof email === 'string' && email.toLowerCase() === row.parentEmail!.toLowerCase(),
+        )
+      : [row.parentEmail];
+    if (!recipients.length) return { sent: false };
+    await this.mail.send(recipients[0], `New reply to your comment on ${row.title}`, text);
     return { sent: true };
   }
 
@@ -632,12 +714,14 @@ export class CommentsService {
     if (!/^[a-zA-Z][a-zA-Z0-9_]{0,63}$/.test(key)) throw new BadRequestException('Invalid meta key');
     if (JSON.stringify(value ?? null).length > 10_000) throw new BadRequestException('Meta value is too large');
     await this.assertCommentOnSite(commentId);
+    const prior = await this.db.one('SELECT id FROM comment_meta WHERE "commentId" = $1 AND "metaKey" = $2', [commentId, key]);
     await this.db.query(
       `INSERT INTO comment_meta (id, "commentId", "metaKey", "metaValue")
        VALUES ($1, $2, $3, $4::jsonb)
        ON CONFLICT ("commentId", "metaKey") DO UPDATE SET "metaValue" = EXCLUDED."metaValue"`,
       [newId(), commentId, key, JSON.stringify(value ?? null)],
     );
+    await this.hooks.doAction(prior ? 'comment.meta_updated' : 'comment.meta_added', { commentId, key });
     return { key, value };
   }
 
@@ -648,6 +732,7 @@ export class CommentsService {
       [commentId, key],
     );
     if (!row) throw new NotFoundException('Meta not found');
+    await this.hooks.doAction('comment.meta_deleted', { commentId, key });
     return { deleted: true };
   }
 }

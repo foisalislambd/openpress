@@ -8,13 +8,20 @@ import { currentSiteId } from '../sites/site-context';
 import { validateBlocks } from '../blocks/block-document';
 import { blocksToHtml } from '../cms/publishing';
 import { effectiveBase } from '../settings/permalink-bases';
+import { HooksService, NOOP_HOOKS } from '../hooks/hooks.service';
+import { kses } from '../html/kses';
 
 @Injectable()
 export class WidgetsService {
+  private readonly hooks: HooksService;
+
   constructor(
     private db: DbService,
     private registry: ExtensionRegistry,
-  ) {}
+    hooks?: HooksService,
+  ) {
+    this.hooks = hooks ?? NOOP_HOOKS;
+  }
 
   types() {
     return [
@@ -33,6 +40,17 @@ export class WidgetsService {
   async create(input: { area: string; type: string; title?: string; text?: string; blocks?: unknown[] }) {
     const area = areaOf(input.area);
     this.assertType(input.type);
+    // Areas are implicit: sidebar/footer always exist, any other area is
+    // "registered" by its first widget instance on this site.
+    const areaKnown =
+      area === 'sidebar' ||
+      area === 'footer' ||
+      Boolean(
+        await this.db.one('SELECT id FROM widget_instances WHERE area = $1 AND "siteId" = $2 LIMIT 1', [
+          area,
+          currentSiteId(),
+        ]),
+      );
     const position = await this.db.one<{ max: number }>(
       'SELECT COALESCE(max(position), -1)::int AS max FROM widget_instances WHERE area = $1 AND "siteId" = $2',
       [area, currentSiteId()],
@@ -43,6 +61,7 @@ export class WidgetsService {
       `INSERT INTO widget_instances (id, area, type, position, settings, "siteId") VALUES ($1, $2, $3, $4, $5::jsonb, $6)`,
       [id, area, input.type, (position?.max ?? -1) + 1, JSON.stringify(settings), currentSiteId()],
     );
+    if (!areaKnown) await this.hooks.doAction('widget_area.registered', { id: area, name: area });
     await this.syncSettings();
     return { id };
   }
@@ -103,29 +122,30 @@ export class WidgetsService {
           categoryBase,
           blocksHtml: row.type === 'blocks' ? blocksToHtml(row.settings.blocks ?? []) : undefined,
         });
+        let view: WidgetView;
         if (core) {
-          views.push(core);
-          continue;
+          view = core;
+        } else {
+          const html = await this.registry.renderWidgets([
+            { type: row.type, title: String(row.settings.title ?? ''), text: String(row.settings.text ?? '') },
+          ]);
+          view = {
+            id: row.id,
+            type: row.type,
+            title: String(row.settings.title ?? ''),
+            text: html[0] ?? String(row.settings.text ?? ''),
+          };
         }
-        const html = await this.registry.renderWidgets([
-          { type: row.type, title: String(row.settings.title ?? ''), text: String(row.settings.text ?? '') },
-        ]);
-        views.push({
-          id: row.id,
-          type: row.type,
-          title: String(row.settings.title ?? ''),
-          text: html[0] ?? String(row.settings.text ?? ''),
-        });
+        views.push(await this.filterWidgetView(view, row, area));
       }
       return views;
     };
     const names = [...new Set(['sidebar', 'footer', ...source.map((row) => row.area)])];
-    const areas: Record<string, WidgetView[]> = {};
+    let areas: Record<string, WidgetView[]> = {};
+    for (const name of names) areas[name] = await render(name);
+    areas = await this.filterWidgetAreas(areas);
     const widgets: Record<string, string[]> = {};
-    for (const name of names) {
-      areas[name] = await render(name);
-      widgets[name] = areas[name].map(widgetPlainText);
-    }
+    for (const [name, views] of Object.entries(areas)) widgets[name] = views.map(widgetPlainText);
     return { areas, widgets };
   }
 
@@ -164,11 +184,83 @@ export class WidgetsService {
       );
       if (!count?.count) return current;
       const listed = await this.list();
-      return { ...current, widgets: project(listed.areas) };
+      return { ...current, widgets: await this.filterWidgetAreas(project(listed.areas)) };
     } catch (error) {
       if (isUndefinedTable(error)) return current;
       throw error;
     }
+  }
+
+  /**
+   * widget.params / widget_title / widget.content for one rendered widget.
+   * Block widgets filter their block list (re-validated, then rendered);
+   * other widgets with HTML text filter the HTML, which is kses-sanitized
+   * after the filter. Search/recent-posts/categories views have no HTML
+   * body, so widget.content does not apply to them.
+   */
+  private async filterWidgetView(
+    view: WidgetView,
+    row: { id: string; type: string; settings: Record<string, unknown> },
+    area: string,
+  ): Promise<WidgetView> {
+    const widget = { id: row.id, type: row.type, area, title: view.title };
+    const params = validateWidgetParams(
+      await this.hooks.applyFilters('widget.params', {}, { area, widget }),
+    );
+    const titled = await this.hooks.applyFilters('widget_title', view.title, { widget });
+    const title = typeof titled === 'string' ? titled.trim().slice(0, 200) : view.title;
+    let text = view.text;
+    if (row.type === 'blocks') {
+      const blocks = await this.hooks.applyFilters(
+        'widget.content',
+        structuredClone(Array.isArray(row.settings.blocks) ? row.settings.blocks : []),
+        { widget, html: view.text ?? '' },
+      );
+      if (Array.isArray(blocks)) {
+        const validated = validateBlocks(blocks.slice(0, 200));
+        if (validated.ok) text = blocksToHtml(validated.blocks);
+      }
+    } else if (typeof view.text === 'string') {
+      const html = await this.hooks.applyFilters('widget.content', view.text, { widget });
+      if (typeof html === 'string') text = kses(html.slice(0, 50_000));
+    }
+    return {
+      ...view,
+      title,
+      ...(text !== undefined ? { text } : {}),
+      ...(Object.keys(params).length ? { params } : {}),
+    };
+  }
+
+  /**
+   * widget_areas may only subset/reorder the existing areas and the
+   * widgets inside them (intersected by area name / widget id against the
+   * originals, which are what gets returned): a plugin cannot inject
+   * areas or widgets. Non-object results are ignored.
+   */
+  private async filterWidgetAreas<T extends { id: string }>(
+    areas: Record<string, T[]>,
+  ): Promise<Record<string, T[]>> {
+    const filtered: unknown = await this.hooks.applyFilters('widget_areas', structuredClone(areas), {});
+    if (!filtered || typeof filtered !== 'object' || Array.isArray(filtered)) return areas;
+    const out: Record<string, T[]> = {};
+    for (const [area, raw] of Object.entries(filtered as Record<string, unknown>)) {
+      const original = areas[area];
+      if (!original || !Array.isArray(raw)) continue;
+      const byId = new Map(original.map((item) => [item.id, item]));
+      const seen = new Set<string>();
+      const kept: T[] = [];
+      for (const entry of raw.slice(0, original.length)) {
+        const id = entry && typeof entry === 'object' ? (entry as { id?: unknown }).id : undefined;
+        if (typeof id !== 'string' || seen.has(id)) continue;
+        const match = byId.get(id);
+        if (!match) continue;
+        seen.add(id);
+        kept.push(match);
+      }
+      out[area] = kept;
+    }
+    return out;
   }
 
   /**
@@ -276,4 +368,17 @@ function project(areas: Record<string, { id: string; type: string; settings: Rec
   if (!projected.sidebar) projected.sidebar = [];
   if (!projected.footer) projected.footer = [];
   return projected;
+}
+
+const WIDGET_PARAM_NAMES = new Set(['beforeWidget', 'afterWidget', 'beforeTitle', 'afterTitle']);
+
+/** Only wrapper params survive; values are kses-sanitized HTML, capped. */
+function validateWidgetParams(value: unknown): Record<string, string> {
+  if (!value || typeof value !== 'object' || Array.isArray(value)) return {};
+  const params: Record<string, string> = {};
+  for (const [name, raw] of Object.entries(value as Record<string, unknown>)) {
+    if (!WIDGET_PARAM_NAMES.has(name) || typeof raw !== 'string' || !raw.trim()) continue;
+    params[name] = kses(raw.slice(0, 500));
+  }
+  return params;
 }

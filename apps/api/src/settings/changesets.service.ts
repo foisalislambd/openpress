@@ -64,6 +64,12 @@ export class ChangesetsService implements OnModuleInit {
 
   async list(actorId: string) {
     await this.assertCanCustomize(actorId);
+    // customize_register equivalent: the changeset list is the customizer
+    // data endpoint the admin customize screen loads first (after the
+    // customize capability check, never for anonymous callers).
+    // Notification only — plugin settings register via the plugin API,
+    // no registry object is passed to handlers.
+    await this.hooks.doAction('customizer.register', { siteId: currentSiteId() });
     return this.db.query<ChangesetRow>(
       `SELECT ${COLUMNS} FROM customizer_changesets
        WHERE "siteId" = $1 ORDER BY "createdAt" DESC LIMIT 100`,
@@ -209,6 +215,12 @@ export class ChangesetsService implements OnModuleInit {
       throw error;
     }
     await this.hooks.doAction('customizer.changeset_applied', { id: row.id });
+    // customizer.saved: a changeset publish (manual or scheduled) is
+    // the customizer save path; changedKeys only, never values.
+    await this.hooks.doAction('customizer.saved', {
+      siteId: row.siteId,
+      changedKeys: Object.keys(sanitized.changes),
+    });
   }
 
   private async get(id: string): Promise<ChangesetRow> {

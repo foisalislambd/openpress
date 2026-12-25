@@ -9,6 +9,18 @@ Release notes for each tag.
 
 ## [Unreleased]
 
+## [1.3.0] - 2026-12-25
+
+Hook catalog expansion: compared against the full WordPress core hook list
+(2,572 named hooks), 110 were already covered, 247 were missing but
+meaningful, and 2,215 were WordPress-internal surfaces with no equivalent
+here. The meaningful set is now implemented — the catalog grows from 55 to
+283 hooks (content/comment/user/media/term/menu/render/design/settings/
+mail/cron/REST/feed/theme/plugin/site/privacy/i18n lifecycle), each with a
+real emit site, permission gating, docs, and SDK types. Veto/grant filters
+are deny-only; secret settings and credentials never reach plugins.
+Migration 026 adds site spam status.
+
 ## [1.2.0] - 2026-12-25
 
 WordPress core feature parity, built in OpenPress's own architecture

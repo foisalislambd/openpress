@@ -1,21 +1,84 @@
-import { BadRequestException, Injectable } from '@nestjs/common';
+import { BadRequestException, Injectable, Optional } from '@nestjs/common';
 import { DbService } from '../db/db.service';
+import { HooksService, NOOP_HOOKS } from '../hooks/hooks.service';
+import { validateLocaleTag, validateTranslated } from '../hooks/h4c-hooks';
+import { currentSiteId } from '../sites/site-context';
 import { GettextEntry, translate } from './gettext';
 import { compileJsonCatalog, compileMo, parsePo } from './po';
 
+/**
+ * i18n hooks (H4 slice C). The gettext lookup itself (`translate` in
+ * gettext.ts) stays synchronous and hook-free; the async filters are
+ * applied here, at the service/endpoint level:
+ * - `locale.determine` then `locale` during locale resolution
+ *   (results validated as locale tags, core value on garbage),
+ * - `i18n.string` / `i18n.plural` on the translated result of
+ *   `translate()` (validated string, core text on garbage),
+ * - `i18n.textdomain_loaded` when a catalog is compiled or served.
+ */
 @Injectable()
 export class I18nService {
-  constructor(private db: DbService) {}
+  private readonly hooks: HooksService;
+
+  constructor(
+    private db: DbService,
+    @Optional() hooks?: HooksService,
+  ) {
+    this.hooks = hooks ?? NOOP_HOOKS;
+  }
+
+  /**
+   * Resolve the effective locale: explicit input, else the site
+   * language setting, else 'en'; then the determine_locale and locale
+   * filters, each validated against the previous value.
+   */
+  async resolveLocale(input: {
+    locale?: string;
+    userId?: string;
+    siteId?: string;
+  } = {}): Promise<string> {
+    let core = input.locale ? validateLocaleTag(input.locale, 'en') : null;
+    if (!core) {
+      const row = await this.db
+        .one<{ value: unknown }>('SELECT value FROM settings WHERE key = $1', ['siteLanguage'])
+        .catch(() => null);
+      core = validateLocaleTag(typeof row?.value === 'string' ? row.value : 'en', 'en');
+    }
+    const siteId = input.siteId ?? currentSiteId();
+    const determined = validateLocaleTag(
+      await this.hooks.applyFilters('locale.determine', core, {
+        locale: core,
+        ...(input.userId ? { userId: input.userId } : {}),
+        siteId,
+      }),
+      core,
+    );
+    return validateLocaleTag(
+      await this.hooks.applyFilters('locale', determined, {
+        locale: determined,
+        ...(input.userId ? { userId: input.userId } : {}),
+      }),
+      determined,
+    );
+  }
 
   async catalog(locale?: string) {
-    return this.db.query(
+    const resolved = locale ? await this.resolveLocale({ locale }) : null;
+    const rows = await this.db.query(
       `SELECT locale, "stringKey" AS key, value
        FROM i18n_strings
        WHERE ($1::text IS NULL OR locale = $1)
        ORDER BY locale, "stringKey"
        LIMIT 5000`,
-      [locale ?? null],
+      [resolved],
     );
+    if (resolved) {
+      await this.hooks.doAction('i18n.textdomain_loaded', {
+        domain: 'openpress',
+        locale: resolved,
+      });
+    }
+    return rows;
   }
 
   async upsert(locale: string, key: string, value: string) {
@@ -38,7 +101,7 @@ export class I18nService {
   }
 
   async messages(locale?: string) {
-    return this.db.query<GettextEntry>(
+    const rows = await this.db.query<GettextEntry>(
       `SELECT locale, domain, context, msgid, "msgidPlural" AS "msgidPlural", msgstr, "msgstrPlural" AS "msgstrPlural"
        FROM gettext_entries
        WHERE ($1::text IS NULL OR locale = $1)
@@ -46,6 +109,17 @@ export class I18nService {
        LIMIT 5000`,
       [locale ?? null],
     );
+    const loaded = new Set<string>();
+    for (const row of rows) {
+      const key = `${row.domain}:${row.locale}`;
+      if (loaded.has(key)) continue;
+      loaded.add(key);
+      await this.hooks.doAction('i18n.textdomain_loaded', {
+        domain: row.domain,
+        locale: row.locale,
+      });
+    }
+    return rows;
   }
 
   async saveMessage(input: GettextEntry) {
@@ -106,6 +180,10 @@ export class I18nService {
         );
       }
     });
+    await this.hooks.doAction('i18n.textdomain_loaded', {
+      domain: (domain || 'openpress').trim(),
+      locale: locale.trim().toLowerCase(),
+    });
     const json = compileJsonCatalog(locale, domain, messages);
     return {
       imported: messages.filter((message) => message.msgid).length,
@@ -115,15 +193,30 @@ export class I18nService {
   }
 
   async translate(query: { locale: string; msgid: string; domain?: string; context?: string; count?: number }) {
-    const locale = query.locale.trim().toLowerCase().slice(0, 16);
+    const locale = await this.resolveLocale({ locale: query.locale });
+    const domain = query.domain || 'openpress';
     const rows = await this.db.query<GettextEntry>(
       `SELECT locale, domain, context, msgid, "msgidPlural", msgstr, "msgstrPlural"
        FROM gettext_entries
        WHERE locale = ANY($1::text[]) AND domain = $2 AND context = $3 AND msgid = $4
        LIMIT 2`,
-      [[locale, locale.split('-')[0]], query.domain || 'openpress', query.context || '', query.msgid.slice(0, 500)],
+      [[locale, locale.split('-')[0]], domain, query.context || '', query.msgid.slice(0, 500)],
     );
-    return { text: translate(rows, query) };
+    const core = translate(rows, { ...query, locale });
+    const source = query.msgid.slice(0, 500);
+    const filtered =
+      query.count == null
+        ? await this.hooks.applyFilters('i18n.string', core, {
+            translated: core,
+            source,
+            domain,
+          })
+        : await this.hooks.applyFilters('i18n.plural', core, {
+            translated: core,
+            source,
+            count: query.count,
+          });
+    return { text: validateTranslated(filtered, core) };
   }
 
   async remove(locale: string, key: string) {

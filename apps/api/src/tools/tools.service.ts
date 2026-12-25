@@ -1,4 +1,4 @@
-import { BadRequestException, Injectable, Logger, NotFoundException } from '@nestjs/common';
+import { BadRequestException, Injectable, Logger, NotFoundException, Optional } from '@nestjs/common';
 import * as bcrypt from 'bcryptjs';
 import { createHash } from 'crypto';
 import { mkdirSync, writeFileSync } from 'fs';
@@ -25,6 +25,8 @@ import { requestPublic } from '../security/outbound-url';
 import { SettingsService } from '../settings/settings.service';
 import { currentSiteId, runWithSite } from '../sites/site-context';
 import { findUniqueSlug, slugBase } from '../db/slug';
+import { HooksService, NOOP_HOOKS } from '../hooks/hooks.service';
+import { sanitizeCounts } from '../hooks/h4c-hooks';
 
 /**
  * Opt-in switches for the destructive parts of a WXR import. All default off:
@@ -102,10 +104,15 @@ export function menuUrlToInternal(raw: string, siteOrigin?: string): string | nu
 export class ToolsService {
   private readonly logger = new Logger('Tools');
 
+  private readonly hooks: HooksService;
+
   constructor(
     private db: DbService,
     private settings: SettingsService,
-  ) {}
+    @Optional() hooks?: HooksService,
+  ) {
+    this.hooks = hooks ?? NOOP_HOOKS;
+  }
 
   async exportPersonalData(email: string) {
     const normalized = email.trim().toLowerCase();
@@ -226,6 +233,14 @@ export class ToolsService {
       };
     });
     const siteUrl = process.env.WEB_ORIGIN ?? 'http://localhost:3000';
+    await this.hooks.doAction('export.generated', {
+      kind: 'wxr',
+      counts: sanitizeCounts({
+        items: items.length,
+        posts: items.filter((item) => item.type === 'POST').length,
+        pages: items.filter((item) => item.type === 'PAGE').length,
+      }),
+    });
     return buildWxr({
       siteTitle: String(settings.siteTitle ?? 'OpenPress'),
       siteUrl,
@@ -365,6 +380,7 @@ export class ToolsService {
       throw new BadRequestException('No entries found. Map the title field if the file uses different names.');
     }
     const siteId = currentSiteId();
+    await this.hooks.doAction('import.started', { source: 'emdash', siteId });
     const warnings: string[] = [];
     let imported = 0;
     for (const entry of entries) {
@@ -421,6 +437,10 @@ export class ToolsService {
         warnings.push(`Skipped duplicate slug for "${entry.title}".`);
       }
     }
+    await this.hooks.doAction('import.finished', {
+      source: 'emdash',
+      counts: sanitizeCounts({ imported, total: entries.length }),
+    });
     return { imported, total: entries.length, warnings };
   }
 
@@ -450,6 +470,7 @@ export class ToolsService {
     options: ImportOptions,
   ) {
     const siteId = currentSiteId();
+    await this.hooks.doAction('import.started', { source: 'wxr', siteId });
     const mediaByWpId = new Map<string, string>();
     const authorCache = new Map<string, string>();
     let progress = 0;
@@ -648,6 +669,15 @@ export class ToolsService {
        WHERE id = $1`,
       [jobId, `Imported ${imported}`, JSON.stringify({ imported, notes: notes.slice(0, 200) })],
     );
+    await this.hooks.doAction('import.finished', {
+      source: 'wxr',
+      counts: sanitizeCounts({
+        imported,
+        items: bundle.items.length,
+        attachments: bundle.attachments.length,
+        menuItems: bundle.menuItems.length,
+      }),
+    });
   }
 
   private async importComments(contentId: string, item: WxrItem) {

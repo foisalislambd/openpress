@@ -206,7 +206,7 @@ export class GraphqlController {
         ...input,
         authorId: actor.sub,
         trusted,
-      })) as { id: string; body: string; parentId?: string | null; authorName?: string | null };
+      })) as unknown as { id: string; body: string; parentId?: string | null; authorName?: string | null };
       return {
         id: comment.id,
         body: comment.body,

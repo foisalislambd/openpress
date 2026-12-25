@@ -106,8 +106,15 @@ export class SiteEditorController {
   @Get('preview-check')
   @UseGuards(JwtAuthGuard, CapabilitiesGuard)
   @RequireAnyCap('edit_theme_options', 'manage_options')
-  previewCheck(@Query('theme') theme?: string) {
-    const info = this.siteEditor.themeInfo(theme || 'default');
-    return { ok: true, theme: info.id, engine: info.engine };
+  previewCheck(@Query('theme') theme: string | undefined, @CurrentUser() user: JwtPayload) {
+    return this.siteEditor.previewCheck(theme || undefined, user.sub);
+  }
+
+  /** Explicit exit from an inactive-theme preview session. */
+  @Post('preview-stop')
+  @UseGuards(JwtAuthGuard, CapabilitiesGuard)
+  @RequireAnyCap('edit_theme_options', 'manage_options')
+  previewStop(@Query('theme') theme: string | undefined, @CurrentUser() user: JwtPayload) {
+    return this.siteEditor.previewStop(theme || undefined, user.sub);
   }
 }

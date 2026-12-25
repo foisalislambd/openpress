@@ -1,5 +1,7 @@
 import { Injectable } from '@nestjs/common';
 import { kses } from '../html/kses';
+import { HooksService, NOOP_HOOKS } from '../hooks/hooks.service';
+import { sanitizeFilteredHtml } from '../blocks/render-hooks';
 import { AdminField } from './admin-fields';
 import { CollectionSchema } from './collections';
 import {
@@ -414,6 +416,10 @@ export function expandShortcodes(
 
 @Injectable()
 export class ExtensionRegistry {
+  // Optional so tests/scripts can construct the registry bare; Nest
+  // injects the global HooksService (same pattern as DynamicBlocksService).
+  constructor(private readonly hooks: HooksService = NOOP_HOOKS) {}
+
   private pages: AdminPage[] = [];
   private widgets: WidgetType[] = [];
   private shortcodes: Shortcode[] = [];
@@ -838,12 +844,26 @@ export class ExtensionRegistry {
         const marker = /^\{\{form:([a-z0-9-]+)\}\}$/.exec(raw.trim());
         // Escape once at the outermost level; inner renders pass through
         // raw so nested output is not double-escaped.
-        next +=
+        const rendered =
           marker && depth === 0
             ? this.renderForm(shortcode.pluginId, marker[1])
             : depth === 0
               ? escapePluginText(raw)
               : raw;
+        // shortcode.render filters the rendered output; a changed result
+        // is allowlist-sanitized, so a filter cannot forge the form
+        // marker or inject active markup (unchanged core output — escaped
+        // text or the core-built form — passes through verbatim).
+        const filtered = await this.hooks.applyFilters('shortcode.render', rendered, {
+          tag: node.tag,
+          attrs: Object.fromEntries(
+            Object.entries(node.attrs)
+              .slice(0, 20)
+              .map(([key, value]) => [key, String(value).slice(0, 500)]),
+          ),
+          pluginId: shortcode.pluginId,
+        });
+        next += sanitizeFilteredHtml(rendered, filtered);
       }
       return next;
     };

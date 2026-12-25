@@ -26,6 +26,7 @@ import {
 import { basename, dirname, join, resolve, sep } from 'path';
 import { DbService } from '../db/db.service';
 import { isUndefinedTable } from '../db/errors';
+import { HooksService, NOOP_HOOKS } from '../hooks/hooks.service';
 import { currentSiteId } from '../sites/site-context';
 import { mergeThemeManifest } from './theme-merge';
 import {
@@ -470,8 +471,14 @@ export class InstalledThemesService implements OnModuleInit {
   private installing = new Set<string>();
   private staged = new Map<string, StagedTheme>();
   private sweepTimer: NodeJS.Timeout | null = null;
+  private readonly hooks: HooksService;
 
-  constructor(@Optional() private db?: DbService) {}
+  constructor(
+    @Optional() private db?: DbService,
+    @Optional() hooks?: HooksService,
+  ) {
+    this.hooks = hooks ?? NOOP_HOOKS;
+  }
 
   onModuleInit() {
     if (!existsSync(THEMES_STORE_DIR)) {
@@ -511,20 +518,42 @@ export class InstalledThemesService implements OnModuleInit {
     }
   }
 
+  /**
+   * allowed_themes equivalent: plugins may only narrow the set of themes
+   * allowed on a site (subset/reorder by intersection); they can never
+   * allow a theme the network matrix has not enabled.
+   */
+  private async filterAllowedThemes(themeIds: string[], siteId: string): Promise<string[]> {
+    const filtered = await this.hooks.applyFilters('themes.allowed', [...themeIds], {
+      themeIds: [...themeIds],
+      siteId,
+    });
+    if (!Array.isArray(filtered)) return themeIds;
+    const allowed = new Set(themeIds);
+    return [...new Set(filtered.filter((id): id is string => typeof id === 'string' && allowed.has(id)))];
+  }
+
   async listWithMatrix() {
     const rows = await this.themeMatrix();
     const siteId = currentSiteId();
-    return this.list().map((theme) => ({
+    const themes = this.list();
+    const matrixAllowed = themes
+      .filter(
+        (theme) =>
+          // No matrix rows at all = legacy install: every theme is allowed.
+          rows.length === 0 ||
+          rows.some(
+            (row) =>
+              row.themeId === theme.id && row.enabled && (row.siteId === '*' || row.siteId === siteId),
+          ),
+      )
+      .map((theme) => theme.id);
+    const allowedIds = new Set(await this.filterAllowedThemes(matrixAllowed, siteId));
+    return themes.map((theme) => ({
       ...theme,
       networkEnabled: rows.some((row) => row.siteId === '*' && row.themeId === theme.id && row.enabled),
       siteEnabled: rows.some((row) => row.siteId === siteId && row.themeId === theme.id && row.enabled),
-      // No matrix rows at all = legacy install: every theme is allowed.
-      allowedForSite:
-        rows.length === 0 ||
-        rows.some(
-          (row) =>
-            row.themeId === theme.id && row.enabled && (row.siteId === '*' || row.siteId === siteId),
-        ),
+      allowedForSite: allowedIds.has(theme.id),
     }));
   }
 
@@ -548,26 +577,55 @@ export class InstalledThemesService implements OnModuleInit {
    */
   async assignThemeToSite(siteId: string, themeId: string) {
     if (!this.db) throw new BadRequestException('Database unavailable');
+    const rows = await this.themeMatrix();
+    // Matrix-allowed candidates ('default' is always a candidate), then
+    // the themes.allowed filter may narrow the set further.
+    const candidates =
+      rows.length === 0
+        ? ['default', ...this.list().map((theme) => theme.id)]
+        : [
+            'default',
+            ...rows
+              .filter((row) => row.enabled && (row.siteId === '*' || row.siteId === siteId))
+              .map((row) => row.themeId),
+          ];
     if (themeId !== 'default') {
       this.manifest(themeId);
-      const rows = await this.themeMatrix();
-      const allowed =
-        rows.length === 0 ||
-        rows.some(
-          (row) =>
-            row.themeId === themeId && row.enabled && (row.siteId === '*' || row.siteId === siteId),
-        );
-      if (!allowed) {
+      if (!candidates.includes(themeId)) {
         throw new BadRequestException(
           `Theme "${themeId}" is not enabled for this site by the network admin`,
         );
       }
+    }
+    const allowedIds = await this.filterAllowedThemes([...new Set(candidates)], siteId);
+    if (!allowedIds.includes(themeId)) {
+      throw new BadRequestException(`Theme "${themeId}" is not allowed for this site`);
+    }
+    const previous = await this.db
+      .one<{ value: unknown }>(
+        'SELECT value FROM site_options WHERE "siteId" = $1 AND key = $2',
+        [siteId, 'activeTheme'],
+      )
+      .catch(() => null);
+    let oldThemeId = typeof previous?.value === 'string' && previous.value ? previous.value : null;
+    if (!oldThemeId) {
+      const stored = await this.db
+        .one<{ value: unknown }>('SELECT value FROM settings WHERE key = $1', ['activeTheme'])
+        .catch(() => null);
+      oldThemeId = typeof stored?.value === 'string' && stored.value ? stored.value : 'default';
     }
     await this.db.query(
       `INSERT INTO site_options ("siteId", key, value) VALUES ($1, 'activeTheme', $2::jsonb)
        ON CONFLICT ("siteId", key) DO UPDATE SET value = EXCLUDED.value`,
       [siteId, JSON.stringify(themeId)],
     );
+    if (themeId !== oldThemeId) {
+      await this.hooks.doAction('theme.switched', {
+        oldThemeId,
+        newThemeId: themeId,
+        siteId,
+      });
+    }
     return { siteId, activeTheme: themeId };
   }
 
@@ -707,7 +765,20 @@ export class InstalledThemesService implements OnModuleInit {
       if (signatureStatus === 'invalid' || signatureStatus !== staged.signatureStatus) {
         throw new BadRequestException('Staged theme signature changed after review; upload the package again');
       }
-      return this.installFromDir(staged.dir, staged.manifest);
+      let fromVersion: string | null = null;
+      try {
+        fromVersion = this.manifest(staged.manifest.id).version;
+      } catch {
+        // Fresh install: no previous version.
+      }
+      const installed = this.installFromDir(staged.dir, staged.manifest);
+      await this.hooks.doAction('extension.updated', {
+        kind: 'theme',
+        id: installed.id,
+        fromVersion,
+        toVersion: installed.version,
+      });
+      return installed;
     } finally {
       rmSync(join(staged.dir, '..'), { recursive: true, force: true });
     }
@@ -996,11 +1067,79 @@ export class InstalledThemesService implements OnModuleInit {
    */
   async readTemplate(id: string, name: string) {
     if (!NAME_RE.test(name)) throw new BadRequestException('Invalid template name');
-    const override = await this.templateOverrideHtml(id, name);
-    if (override != null) return { name, html: override, overridden: true };
-    const html = this.lookupTemplate(id, name, 0);
-    if (html == null) throw new NotFoundException('Template not found');
-    return { name, html: sanitizeThemeHtml(html), overridden: false };
+    // Template hierarchy (WP {$type}_template_hierarchy, as the single
+    // template.hierarchy filter with {templates, type}): candidates are
+    // tried in order, site-editor override before theme file per
+    // candidate. Plugins may reorder/add/remove candidate names; names
+    // are validated and capped. '404', parts and custom templates have
+    // no core fallback, so a missing 404 still 404s to the built-in page.
+    const fallbacks: Record<string, string[]> = {
+      'front-page': ['front-page', 'home', 'index'],
+      home: ['home', 'index'],
+      category: ['category', 'archive', 'index'],
+      tag: ['tag', 'archive', 'index'],
+      author: ['author', 'archive', 'index'],
+      date: ['date', 'archive', 'index'],
+      search: ['search', 'archive', 'index'],
+      archive: ['archive', 'index'],
+      single: ['single', 'index'],
+      page: ['page', 'single', 'index'],
+    };
+    let candidates = fallbacks[name] ?? [name];
+    const filtered = await this.hooks.applyFilters('template.hierarchy', [...candidates], {
+      type: name,
+      themeId: id,
+    });
+    if (Array.isArray(filtered)) {
+      const valid = [
+        ...new Set(
+          filtered.filter((item): item is string => typeof item === 'string' && NAME_RE.test(item)),
+        ),
+      ].slice(0, 12);
+      if (valid.length) candidates = valid;
+    }
+    if (name === '404') {
+      // WP 404_template: choose the template that renders the 404 page.
+      const chosen = await this.hooks.applyFilters('template.404', candidates[0], { themeId: id });
+      if (typeof chosen === 'string' && NAME_RE.test(chosen)) {
+        candidates = [chosen, ...candidates.slice(1)];
+      }
+    }
+    for (const candidate of candidates) {
+      const override = await this.templateOverrideHtml(id, candidate);
+      if (override != null) {
+        await this.emitTemplatePartHooks(id, name);
+        return { name, html: override, overridden: true, resolvedTemplate: candidate };
+      }
+      const html = this.lookupTemplate(id, candidate, 0);
+      if (html != null) {
+        await this.emitTemplatePartHooks(id, name);
+        return { name, html: sanitizeThemeHtml(html), overridden: false, resolvedTemplate: candidate };
+      }
+    }
+    await this.hooks.doAction('template.not_found', {
+      template: name,
+      themeId: id,
+      path: `templates/${name}.html`,
+    });
+    throw new NotFoundException('Template not found');
+  }
+
+  /** get_header/get_footer/get_sidebar + get_template_part equivalents. */
+  private async emitTemplatePartHooks(themeId: string, name: string) {
+    const trio = ['header', 'footer', 'sidebar'];
+    let declaredParts: string[] = [];
+    try {
+      declaredParts = this.manifest(themeId).templateParts ?? [];
+    } catch {
+      // Broken manifest: trio names still count as parts.
+    }
+    if (trio.includes(name)) {
+      await this.hooks.doAction(`theme.${name}`, { themeId, template: name });
+    }
+    if (trio.includes(name) || declaredParts.includes(name)) {
+      await this.hooks.doAction('theme.template_part', { slug: name, name: null, themeId });
+    }
   }
 
   /** Raw theme-file template (no override), for the site editor original. */

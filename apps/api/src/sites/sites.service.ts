@@ -1,9 +1,10 @@
-import { BadRequestException, ConflictException, Injectable, NotFoundException } from '@nestjs/common';
+import { BadRequestException, ConflictException, Injectable, NotFoundException, Optional } from '@nestjs/common';
 import { DbService } from '../db/db.service';
 import { isUndefinedTable, isUniqueViolation } from '../db/errors';
 import { newId } from '../db/ids';
 import { PRIMARY_SITE_ID, currentSiteId } from './site-context';
 import { AuditService } from '../platform/audit.service';
+import { HooksService, NOOP_HOOKS } from '../hooks/hooks.service';
 
 const SLUG = /^[a-z0-9][a-z0-9-]{0,40}$/;
 const OPTION_KEY = /^[a-zA-Z][a-zA-Z0-9_]{0,63}$/;
@@ -19,10 +20,15 @@ export type SiteRow = {
 
 @Injectable()
 export class SitesService {
+  private readonly hooks: HooksService;
+
   constructor(
     private db: DbService,
     private audit: AuditService,
-  ) {}
+    @Optional() hooks?: HooksService,
+  ) {
+    this.hooks = hooks ?? NOOP_HOOKS;
+  }
 
   async list() {
     try {
@@ -83,6 +89,13 @@ export class SitesService {
         [newId(), name, slug, domain],
       );
       if (actorId && site) await this.audit.record('site.created', { siteId: site.id, slug }, actorId);
+      if (site) {
+        await this.hooks.doAction('site.created', {
+          siteId: site.id,
+          slug,
+          ...(actorId ? { adminId: actorId } : {}),
+        });
+      }
       return site;
     } catch (error) {
       if (isUniqueViolation(error)) throw new ConflictException('A site with that slug already exists');
@@ -91,12 +104,21 @@ export class SitesService {
   }
 
   async update(id: string, input: { name?: string; domain?: string; status?: string }, actorId?: string) {
-    if (input.status && input.status !== 'public' && input.status !== 'archived') {
+    if (
+      input.status &&
+      input.status !== 'public' &&
+      input.status !== 'archived' &&
+      input.status !== 'spam'
+    ) {
       throw new BadRequestException('Invalid site status');
     }
-    if (id === PRIMARY_SITE_ID && input.status === 'archived') {
+    if (id === PRIMARY_SITE_ID && input.status && input.status !== 'public') {
       throw new BadRequestException('The primary site stays public');
     }
+    const previous =
+      input.status !== undefined
+        ? await this.db.one<{ status: string }>('SELECT status FROM sites WHERE id = $1', [id])
+        : null;
     const sets: string[] = [];
     const params: unknown[] = [];
     const add = (column: string, value: unknown) => {
@@ -115,6 +137,20 @@ export class SitesService {
     );
     if (!row) throw new NotFoundException('Site not found');
     if (actorId) await this.audit.record('site.updated', { siteId: id, changed: Object.keys(input) }, actorId);
+    if (input.status !== undefined && previous && previous.status !== row.status) {
+      if (previous.status === 'archived' || row.status === 'archived') {
+        await this.hooks.doAction('site.archived', {
+          siteId: id,
+          archived: row.status === 'archived',
+        });
+      }
+      if (previous.status === 'spam' || row.status === 'spam') {
+        await this.hooks.doAction('site.spam_flagged', {
+          siteId: id,
+          spam: row.status === 'spam',
+        });
+      }
+    }
     return row;
   }
 
@@ -160,6 +196,7 @@ export class SitesService {
       await sql.query('DELETE FROM sites WHERE id = $1', [id]);
     });
     if (actorId) await this.audit.record('site.deleted', { siteId: id }, actorId);
+    await this.hooks.doAction('site.deleted', { siteId: id });
     return { id, deleted: true };
   }
 }
