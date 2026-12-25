@@ -2,9 +2,14 @@
 
 Scaffold a local OpenPress project that contains the NestJS API (`apps/api`) and the Next.js app (`apps/web`).
 
-The package is **private and is not published**. Merging the OpenPress repository does not upload it to npm, GitHub Packages, or any other registry. The name `create-openpress` is provisional. This repo does not claim that name is free on npm.
+Published on npm. Create a site with:
 
-## Available now
+```bash
+npm create openpress@latest my-site
+# or: npx create-openpress@latest my-site
+```
+
+## From a checkout
 
 Run it from a GitHub checkout of [openpress](https://github.com/foisalislambd/openpress):
 
@@ -13,11 +18,10 @@ git clone https://github.com/foisalislambd/openpress.git
 cd openpress
 pnpm install
 node packages/create-openpress/bin/create-openpress.mjs --help
-node packages/create-openpress/bin/create-openpress.mjs --version
 node packages/create-openpress/bin/create-openpress.mjs ../my-site --yes
 ```
 
-Or pack a tarball in that checkout and run the packed CLI. This still does not publish:
+Or pack a tarball in that checkout and run the packed CLI:
 
 ```bash
 pnpm --filter create-openpress pack --pack-destination /tmp/openpress-cli
@@ -25,18 +29,7 @@ tar -xzf /tmp/openpress-cli/create-openpress-*.tgz -C /tmp/openpress-cli
 node /tmp/openpress-cli/package/bin/create-openpress.mjs "/tmp/my site" --yes --skip-install
 ```
 
-The tarball filename uses the version in this `package.json`, which follows the repository `VERSION.md`.
-
-## Not available yet
-
-Do not run these. They need a registry release that this repository does not perform:
-
-```bash
-npx create-openpress@latest my-site
-npm create openpress@latest my-site
-```
-
-Publishing later is a separate change: confirm the npm name, remove `"private": true` from this `package.json`, and add the package back to the Release workflow's publish list on purpose. Until then the workflow refuses this package name and any private package.
+The tarball filename uses the version in this `package.json`, which follows the repository `VERSION.md`. Releases publish this package to npm via trusted publishing; see [docs/releasing.md](https://github.com/foisalislambd/openpress/blob/main/docs/releasing.md).
 
 ## Prerequisites
 

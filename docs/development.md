@@ -11,7 +11,7 @@ openpress/
     shared/              # types
     themes/
       default/           # built-in theme only
-    create-openpress/    # source-only project scaffolder; not published
+    create-openpress/    # project scaffolder, published on npm
   scripts/
     local-postgres.mjs   # embedded DB helper
   docs/                  # you are here

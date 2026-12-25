@@ -3,6 +3,16 @@
   "version": "1.3.0",
   "description": "TypeScript types for OpenPress theme.json manifests",
   "license": "MIT",
+  "keywords": [
+    "openpress",
+    "cms",
+    "theme",
+    "sdk"
+  ],
+  "homepage": "https://github.com/foisalislambd/openpress#readme",
+  "bugs": {
+    "url": "https://github.com/foisalislambd/openpress/issues"
+  },
   "type": "module",
   "main": "./dist/index.js",
   "types": "./dist/index.d.ts",

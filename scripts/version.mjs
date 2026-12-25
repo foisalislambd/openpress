@@ -11,8 +11,8 @@ export const VERSION_FILE = join(ROOT, 'VERSION.md');
 
 /**
  * package.json files whose versions follow VERSION.md.
- * create-openpress is included so the CLI version stays aligned. The Release
- * workflow does not publish it; packages/create-openpress/package.json is private.
+ * create-openpress is included so the CLI version stays aligned; the Release
+ * workflow publishes it to npm with the SDK packages (trusted publishing).
  */
 export const PUBLISHED_PACKAGES = [
   'packages/plugin-sdk/package.json',

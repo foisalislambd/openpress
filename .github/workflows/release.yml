@@ -265,9 +265,12 @@ jobs:
         with:
           version: 10.34.1
 
+      # Node 24 bundles npm 11+, which trusted publishing (OIDC) requires
+      # (>= 11.5.1). No stored npm token anywhere: a leftover token in the
+      # environment makes the npm CLI use it and never try OIDC.
       - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4
         with:
-          node-version: 22
+          node-version: 24
           registry-url: https://registry.npmjs.org
 
       - name: Install and build publishable packages
@@ -278,38 +281,39 @@ jobs:
           # Committed package versions must already match VERSION.md; the
           # publish step no longer rewrites them in the runner.
           node scripts/version.mjs check
-          # create-openpress is version-synced above and is not built or published here.
-          pnpm --filter @openpress/plugin-sdk --filter @openpress/theme-sdk build
+          pnpm --filter @openpress/plugin-sdk --filter @openpress/theme-sdk --filter create-openpress build
+          npm --version
 
-      - name: Publish to npm
+      # Trusted publishing: npm exchanges this job's OIDC token for a
+      # short-lived publish credential, but only for packages whose
+      # npmjs.com settings trust this repository + release.yml workflow.
+      # Provenance attestations are generated automatically.
+      - name: Publish to npm (trusted publishing)
         shell: bash
         env:
-          NODE_AUTH_TOKEN: ${{ secrets.NPM_TOKEN }}
-          NPM_TOKEN: ${{ secrets.NPM_TOKEN }}
           VERSION: ${{ needs.prepare.outputs.version }}
         run: |
-          set -euo pipefail
-          if [ -z "${NPM_TOKEN}" ]; then
-            echo "::error title=npm publish not configured::NPM_TOKEN is not set, so the SDK packages were NOT published for ${VERSION}. Add an npm automation token as the NPM_TOKEN repository secret (or configure npm trusted publishing), then re-run this workflow with retry. The git tag, GitHub Release, and container images already published."
-            exit 1
-          fi
+          set -uo pipefail
           tag="$(node --input-type=module -e 'import { distTag } from "./scripts/version.mjs"; process.stdout.write(distTag(process.argv[1]))' "${VERSION}")"
-          # create-openpress is source-only. Do not add it to this list.
-          for dir in packages/plugin-sdk packages/theme-sdk; do
+          failed=0
+          for dir in packages/plugin-sdk packages/theme-sdk packages/create-openpress; do
             name="$(node -p "require('./${dir}/package.json').name")"
-            if [ "$name" = "create-openpress" ]; then
-              echo "::error::create-openpress is source-only and is not published to npm."
-              exit 1
-            fi
             private="$(node -p "Boolean(require('./${dir}/package.json').private)")"
             if [ "$private" = "true" ]; then
-              echo "::error::${name} is private. This workflow only publishes the public SDK packages."
-              exit 1
+              echo "::error::${name} is private. This workflow only publishes the public packages."
+              failed=1
+              continue
             fi
             version="$(node -p "require('./${dir}/package.json').version")"
             if npm view "${name}@${version}" version >/dev/null 2>&1; then
               echo "::warning title=already published::${name}@${version} is already on npm. Skipping."
               continue
             fi
-            npm publish --access public --provenance --tag "${tag}" --ignore-scripts "${dir}"
+            # Lifecycle scripts must run: create-openpress prepack copies the
+            # project template into the tarball.
+            if ! npm publish --access public --provenance --tag "${tag}" "${dir}"; then
+              echo "::error title=npm publish failed::${name}@${version} was NOT published. Trusted publishing needs one-time owner setup (docs/releasing.md): 1) create the @openpress org on npmjs.com, 2) publish each package once manually (npm login, then npm publish), 3) in each package's npm settings add a trusted publisher for GitHub Actions: repository foisalislambd/openpress, workflow release.yml, allow publish. Then re-run this workflow with retry. The git tag, GitHub Release, and container images already published."
+              failed=1
+            fi
           done
+          exit "${failed}"

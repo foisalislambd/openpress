@@ -1,3 +1,4 @@
+import { ADMIN_FIELD_TYPES, type ThemeSetting } from './admin-fields';
 import { sanitizeThemeTokens } from './theme-html-sanitize';
 import {
   mergeThemeDesign,
@@ -20,7 +21,7 @@ export interface ThemeContribution {
   templateParts?: string[];
   menuLocations?: { id: string; label: string }[];
   widgetAreas?: string[];
-  settings?: { key: string; type?: string; label?: string; default?: string }[];
+  settings?: ThemeSetting[];
   patterns?: { name: string; title: string; blocks?: unknown[] }[];
   styles?: { block: string; name: string; label: string }[];
   design?: ThemeDesign;
@@ -34,16 +35,58 @@ function cleanString(value: unknown, max: number): value is string {
   return typeof value === 'string' && value.length <= max && !/[\u0000-\u001f\u007f]/.test(value);
 }
 
-type Setting = { key: string; type?: string; label?: string; default?: string };
+type Setting = ThemeSetting;
 
+const SETTING_KEY_RE = /^[a-zA-Z][a-zA-Z0-9_-]{0,40}$/;
+const SETTING_TYPES = new Set<string>([...ADMIN_FIELD_TYPES, 'string', 'boolean']);
+
+/**
+ * Preserve a validated AdminField setting through child-theme merge / served
+ * manifest sanitization. Mirrors themes.service themeSettingError caps;
+ * anything out of shape is dropped field-by-field, never passed through raw.
+ */
 function sanitizeSetting(setting: Setting): Setting | null {
-  if (!setting || typeof setting.key !== 'string' || !ID_RE.test(setting.key)) return null;
+  if (!setting || typeof setting.key !== 'string' || !SETTING_KEY_RE.test(setting.key)) return null;
   const out: Setting = { key: setting.key };
-  if (setting.type === 'string' || setting.type === 'number' || setting.type === 'boolean') {
-    out.type = setting.type;
+  if (setting.type && SETTING_TYPES.has(setting.type)) out.type = setting.type;
+  if (cleanString(setting.label, 120)) out.label = setting.label;
+  if (cleanString(setting.placeholder, 200)) out.placeholder = setting.placeholder;
+  if (cleanString(setting.help, 500)) out.help = setting.help;
+  for (const bound of ['min', 'max', 'step'] as const) {
+    const value = setting[bound];
+    if (typeof value === 'number' && Number.isFinite(value)) out[bound] = value;
   }
-  if (cleanString(setting.label, 80)) out.label = setting.label;
-  if (cleanString(setting.default, 500)) out.default = setting.default;
+  if (out.min !== undefined && out.max !== undefined && out.min > out.max) {
+    delete out.min;
+    delete out.max;
+  }
+  if (Array.isArray(setting.options)) {
+    const options: NonNullable<ThemeSetting['options']> = setting.options
+      .slice(0, 100)
+      .flatMap((option): NonNullable<ThemeSetting['options']> => {
+        if (cleanString(option, 200)) return [option];
+        if (
+          option &&
+          typeof option === 'object' &&
+          cleanString((option as { value?: unknown }).value, 200) &&
+          cleanString((option as { label?: unknown }).label, 120)
+        ) {
+          return [{ value: (option as { value: string }).value, label: (option as { label: string }).label }];
+        }
+        return [];
+      });
+    if (options.length) out.options = options;
+  }
+  const fallback = setting.default;
+  if (
+    typeof fallback === 'boolean' ||
+    (typeof fallback === 'number' && Number.isFinite(fallback)) ||
+    (typeof fallback === 'string' &&
+      fallback.length <= 5000 &&
+      !/[\u0000-\u0008\u000b\u000c\u000e-\u001f\u007f]/.test(fallback))
+  ) {
+    out.default = fallback;
+  }
   return out;
 }
 

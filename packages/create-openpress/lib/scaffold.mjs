@@ -101,7 +101,7 @@ export function findSourceRoot(start = PACKAGE_ROOT) {
     return { root: template, kind: 'template' };
   }
   throw new CliError(
-    'Could not find the OpenPress source. Run this CLI from a checkout of the GitHub repository, or from a tarball packed with pnpm --filter create-openpress pack. create-openpress is not published to npm.',
+    'Could not find the OpenPress source. Run this CLI from a checkout of the GitHub repository, or from a tarball packed with pnpm --filter create-openpress pack. create-openpress is published on npm: npm create openpress@latest my-site',
   );
 }
 
@@ -858,9 +858,7 @@ export function renderSetup(info) {
 
 This directory was created by \`create-openpress\` ${info.version} from the OpenPress source tree (${info.sourceKind}).
 It contains the NestJS API (\`apps/api\`) and the Next.js app (\`apps/web\`) so they can be installed and run with pnpm.
-It is not a wrapper around an unpublished npm package.
-
-\`npx create-openpress\` and \`npm create openpress\` are not published. The npm name is provisional.
+Create another site any time with \`npm create openpress@latest my-site\`.
 
 ## What this command already did
 
@@ -945,9 +943,9 @@ The \`create-openpress compose <version>\` command, run from a GitHub checkout o
 export function helpText(version = readOwnVersion()) {
   return `create-openpress ${version}
 
-Create a local OpenPress project from a GitHub checkout or from a tarball packed in that checkout.
-This package is not published. npx create-openpress and npm create openpress do not work yet.
-The npm package name is provisional and is not claimed to be available.
+Create a local OpenPress project. Published on npm:
+  npm create openpress@latest my-site
+  npx create-openpress@latest my-site
 
 Usage
   create-openpress <directory> [options]
@@ -1329,7 +1327,7 @@ function prependReadme(dest, version) {
   const marker = '<!-- create-openpress-scaffold -->';
   const current = readFileSync(path, 'utf8');
   if (current.includes(marker)) return;
-  const banner = `${marker}\n\nThis folder was created by create-openpress ${version} from the OpenPress source tree. Setup steps for this copy are in [SETUP.md](SETUP.md). \`npx create-openpress\` is not published.\n\n`;
+  const banner = `${marker}\n\nThis folder was created by create-openpress ${version} from the OpenPress source tree. Setup steps for this copy are in [SETUP.md](SETUP.md). Create another with \`npm create openpress@latest my-site\`.\n\n`;
   writeFileSync(path, banner + current);
 }
 

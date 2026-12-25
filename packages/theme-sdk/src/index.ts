@@ -45,11 +45,13 @@ export interface AdminField {
 /**
  * One customizer setting. Legacy `string`/`boolean` types are still accepted
  * and render as text/checkbox; saved values are coerced (checkbox boolean,
- * number number-or-null, the rest strings).
+ * number number-or-null, the rest strings). Keys match
+ * `^[a-zA-Z][a-zA-Z0-9_-]{0,40}$` and must be unique; at most 40 settings.
  */
-export interface ThemeSetting extends Omit<AdminField, 'label' | 'type'> {
+export interface ThemeSetting extends Omit<AdminField, 'label' | 'type' | 'default'> {
   label?: string;
   type?: AdminFieldType | 'string' | 'boolean';
+  default?: string | number | boolean;
 }
 export type ThemeFont = 'sans' | 'serif' | 'mono';
 export type ThemeLayout = 'cards' | 'list';

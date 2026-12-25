@@ -34,6 +34,25 @@ export interface AdminField {
   required?: boolean;
 }
 
+/**
+ * One theme customizer setting (theme.json `settings`): the AdminField
+ * contract plus legacy `string`/`boolean` types. Validated at install by
+ * themes.service themeSettingError; preserved through child-theme merge by
+ * theme-merge sanitizeSetting.
+ */
+export interface ThemeSetting {
+  key: string;
+  type?: AdminFieldType | 'string' | 'boolean';
+  label?: string;
+  default?: string | number | boolean;
+  options?: (AdminFieldOption | string)[];
+  min?: number;
+  max?: number;
+  step?: number;
+  placeholder?: string;
+  help?: string;
+}
+
 export const ADMIN_FIELD_TYPES: readonly AdminFieldType[] = [
   'text',
   'textarea',

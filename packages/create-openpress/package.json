@@ -1,9 +1,19 @@
 {
   "name": "create-openpress",
   "version": "1.3.0",
-  "private": true,
-  "description": "Create a local OpenPress project from a GitHub checkout. Not published to npm.",
+  "description": "Create a new OpenPress site: npm create openpress@latest my-site",
   "license": "MIT",
+  "keywords": [
+    "openpress",
+    "cms",
+    "create",
+    "scaffold",
+    "wordpress-alternative"
+  ],
+  "homepage": "https://github.com/foisalislambd/openpress#readme",
+  "bugs": {
+    "url": "https://github.com/foisalislambd/openpress/issues"
+  },
   "type": "module",
   "bin": {
     "create-openpress": "./bin/create-openpress.mjs",
@@ -16,6 +26,9 @@
     "README.md",
     "LICENSE"
   ],
+  "publishConfig": {
+    "access": "public"
+  },
   "scripts": {
     "build": "node --check bin/create-openpress.mjs && node --check bin/openpress.mjs && node --check lib/scaffold.mjs && node --check lib/site-cli.mjs && node --check lib/pack-template.mjs && node --check lib/zip.mjs",
     "prepack": "node ./lib/pack-template.mjs",

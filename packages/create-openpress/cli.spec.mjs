@@ -128,7 +128,7 @@ test('help and version do not require a directory', async () => {
   const io = captureIo();
   await main(['--help'], io);
   await main(['-h'], io);
-  assert.match(io.text(), /not published/);
+  assert.match(io.text(), /npm create openpress@latest/);
   assert.match(io.text(), /--skip-install/);
   assert.match(io.text(), /--non-interactive/);
   const versionIo = captureIo();
@@ -253,7 +253,7 @@ test('scaffolds a project into a path with spaces and never overwrites it', asyn
   assert.equal(setup.includes('postgresql://'), false);
   assert.match(setup, /pnpm db:migrate/);
   assert.match(setup, /pnpm dev/);
-  assert.match(setup, /not published/);
+  assert.match(setup, /npm create openpress@latest/);
   const pkg = JSON.parse(readFileSync(join(dest, 'package.json'), 'utf8'));
   assert.equal(pkg.scripts['release:bump'], undefined);
   assert.equal(pkg.scripts['test:release'], undefined);
@@ -372,20 +372,24 @@ test('root package scripts in a generated project do not bump or publish', () =>
   assert.doesNotMatch(env, /JWT_SECRET="old"/);
 });
 
-test('the release workflow still publishes the SDKs and cannot publish create-openpress', () => {
+test('the release workflow publishes SDKs and create-openpress via trusted publishing', () => {
   const workflow = readFileSync(releaseWorkflow, 'utf8');
   const pkg = JSON.parse(readFileSync(join(here, 'package.json'), 'utf8'));
-  assert.equal(pkg.private, true);
-  assert.equal(pkg.publishConfig, undefined);
-  assert.match(workflow, /npm publish --access public --provenance --tag "\$\{tag\}" --ignore-scripts "\$\{dir\}"/);
-  assert.match(workflow, /for dir in packages\/plugin-sdk packages\/theme-sdk; do/);
-  assert.doesNotMatch(workflow, /for dir in[^\n]*create-openpress/);
-  assert.match(workflow, /create-openpress is source-only/);
+  assert.equal(pkg.private, undefined);
+  assert.equal(pkg.publishConfig.access, 'public');
+  assert.equal(pkg.bin['create-openpress'], './bin/create-openpress.mjs');
+  assert.match(workflow, /for dir in packages\/plugin-sdk packages\/theme-sdk packages\/create-openpress; do/);
+  assert.match(workflow, /npm publish --access public --provenance --tag "\$\{tag\}" "\$\{dir\}"/);
+  assert.doesNotMatch(workflow, /--ignore-scripts/);
+  assert.doesNotMatch(workflow, /NPM_TOKEN|NODE_AUTH_TOKEN/);
+  assert.match(workflow, /id-token: write/);
+  assert.match(workflow, /node-version: 24/);
   assert.match(workflow, /node packages\/create-openpress\/bin\/create-openpress\.mjs compose/);
   const ci = readFileSync(join(repoRoot, '.github/workflows/create-openpress.yml'), 'utf8');
   assert.match(ci, /contents: read/);
   assert.doesNotMatch(ci, /npm publish/);
   assert.doesNotMatch(ci, /registry-url/);
+  assert.match(ci, /Packed tarball scaffolds standalone/);
 });
 
 test('a packed tarball scaffolds the current API and web source', { timeout: 120_000 }, async () => {

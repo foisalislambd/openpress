@@ -11,7 +11,7 @@ docker pull ghcr.io/foisalislambd/openpress-api:1.2.0
 docker pull ghcr.io/foisalislambd/openpress-web:1.2.0
 ```
 
-From a GitHub checkout, `node packages/create-openpress/bin/create-openpress.mjs compose <version>` prints a Compose file that pins those images (postgres, redis, one-shot migrate, api, worker, web, with persistent volumes). It does not pull them. `npx create-openpress` is not published. A normal project scaffold (`create-openpress <directory>`) copies this source tree instead, and `docker-compose.prod.yml` builds images from that source. Image tags for a version exist after that version is merged to `main` and the Release workflow finishes. See [releasing.md](releasing.md).
+From a GitHub checkout, `node packages/create-openpress/bin/create-openpress.mjs compose <version>` prints a Compose file that pins those images (postgres, redis, one-shot migrate, api, worker, web, with persistent volumes). It does not pull them. `npx create-openpress@latest compose <version>` prints the same file from npm. A normal project scaffold (`create-openpress <directory>`) copies this source tree instead, and `docker-compose.prod.yml` builds images from that source. Image tags for a version exist after that version is merged to `main` and the Release workflow finishes. See [releasing.md](releasing.md).
 
 **Web image caveat:** `NEXT_PUBLIC_API_URL` is inlined into the browser bundle at image build time. The published GHCR web image is built with `http://localhost:4000`, so it only works for a browser on the same machine. For a public domain, rebuild the web image with your API origin:
 

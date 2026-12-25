@@ -12,7 +12,7 @@
 [![Version check](https://img.shields.io/github/actions/workflow/status/foisalislambd/openpress/version-check.yml?label=version)](https://github.com/foisalislambd/openpress/actions/workflows/version-check.yml)
 [![License: MIT / GPL-2.0-or-later icons](https://img.shields.io/badge/License-MIT%20%2F%20GPL--2.0--or--later-blue.svg)](LICENSE)
 
-A self-hosted CMS for posts, pages, media, themes, plugins, and roles, without a PHP runtime. The admin follows WordPress. The code is NestJS, Next.js, and PostgreSQL. The version in [`VERSION.md`](VERSION.md) is what gets tagged and imaged. `@openpress/plugin-sdk` and `@openpress/theme-sdk` follow that version. `create-openpress` follows it too, and stays in this repository until a later, explicit publish.
+A self-hosted CMS for posts, pages, media, themes, plugins, and roles, without a PHP runtime. The admin follows WordPress. The code is NestJS, Next.js, and PostgreSQL. The version in [`VERSION.md`](VERSION.md) is what gets tagged and imaged. `@openpress/plugin-sdk` and `@openpress/theme-sdk` follow that version. `create-openpress` follows it too and is published on npm.
 
 ## See it in action
 
@@ -62,7 +62,7 @@ OpenPress fits a team that already works in React and Node and wants WordPress h
 
 **Requirements:** Node.js 20 or newer, pnpm 10 or newer, and PostgreSQL 14 or newer.
 
-Two ways to get the API and web app onto a machine are available from GitHub today. Neither one downloads `create-openpress` from npm.
+The fastest way is npm. A GitHub checkout works too.
 
 ### From a GitHub checkout
 
@@ -114,19 +114,18 @@ pnpm --filter @openpress/web start
 
 `docker compose up -d` starts PostgreSQL only (bound to 127.0.0.1, development credentials). `docker-compose.prod.yml` is the self-hosted option that builds the API, worker, and web images from this source, runs migrations first, and keeps uploads/plugins/themes in named volumes. Set `POSTGRES_PASSWORD`, `JWT_SECRET`, `JWT_REFRESH_SECRET`, `WEB_ORIGIN`, `API_PUBLIC_URL`, and `NEXT_PUBLIC_API_URL` in the environment — do not edit secrets into the file. Details are in [docs/installation.md](docs/installation.md) and [docs/deployment.md](docs/deployment.md).
 
-### create-openpress from this checkout
-
-This is available now. It copies this repository's API, web app, workspace packages, lockfile, and migrations into an empty directory. It does not publish a package.
+### create-openpress from npm
 
 ```bash
-node packages/create-openpress/bin/create-openpress.mjs --help
-node packages/create-openpress/bin/create-openpress.mjs --version
-node packages/create-openpress/bin/create-openpress.mjs ../my-site --yes
+npm create openpress@latest my-site
+# or: npx create-openpress@latest my-site
 ```
+
+It copies the API, web app, workspace packages, lockfile, and migrations into an empty directory. From a checkout, the same CLI is `node packages/create-openpress/bin/create-openpress.mjs ../my-site --yes`.
 
 `--yes` accepts the defaults: write gitignored env files with generated JWT secrets, run `pnpm install --frozen-lockfile`, and do not migrate or seed. Pass `--skip-install` to copy files only. Pass `--migrate` or `--seed` only when PostgreSQL is already running. The command refuses a directory that already has files.
 
-A packed tarball, still without a registry, is:
+A packed tarball from a checkout is:
 
 ```bash
 pnpm --filter create-openpress pack --pack-destination /tmp/openpress-cli
@@ -144,16 +143,7 @@ node packages/create-openpress/bin/create-openpress.mjs plugin hello-note
 
 Flags, errors, and troubleshooting are in [packages/create-openpress/README.md](packages/create-openpress/README.md).
 
-### Not published
-
-These commands are the intended future interface. They are **not published**, and merging this repository does not publish them. The npm name `create-openpress` is provisional and is not claimed to be available.
-
-```bash
-npx create-openpress@latest my-site
-npm create openpress@latest my-site
-```
-
-`create-openpress compose <version>`, from a checkout, only prints a Compose file that pins `ghcr.io/foisalislambd/openpress-api` and `ghcr.io/foisalislambd/openpress-web`. It does not pull images. Image tags and the SDK packages are described in [docs/releasing.md](docs/releasing.md).
+`create-openpress compose <version>` only prints a Compose file that pins `ghcr.io/foisalislambd/openpress-api` and `ghcr.io/foisalislambd/openpress-web`. It does not pull images. Image tags and the SDK packages are described in [docs/releasing.md](docs/releasing.md).
 
 ## Plugins, in short
 
@@ -174,14 +164,14 @@ WordPress export files go to **Tools → Import**. Private, password, and schedu
 
 ## Releasing
 
-`VERSION.md` is one version number. `pnpm release:bump patch|minor|major` advances it. Merging a higher version to `main` tags `vX.Y.Z`, opens a GitHub Release whose notes are the generated changelog, pushes the images, and publishes `@openpress/plugin-sdk` and `@openpress/theme-sdk`. `create-openpress` is versioned with that file and is not published. The same or a lower version does nothing. See [docs/releasing.md](docs/releasing.md).
+`VERSION.md` is one version number. `pnpm release:bump patch|minor|major` advances it. Merging a higher version to `main` tags `vX.Y.Z`, opens a GitHub Release whose notes are the generated changelog, pushes the images, and publishes `@openpress/plugin-sdk`, `@openpress/theme-sdk`, and `create-openpress` to npm via trusted publishing (OIDC, no npm token). The same or a lower version does nothing. See [docs/releasing.md](docs/releasing.md).
 
 ## Documentation
 
 | Guide | Description |
 |---|---|
 | [Docs index](docs/README.md) | All guides |
-| [Releasing](docs/releasing.md) | Version file, images, npm SDKs, source-only CLI |
+| [Releasing](docs/releasing.md) | Version file, images, npm packages via trusted publishing |
 | [Installation](docs/installation.md) | Env vars and database options |
 | [Themes](docs/themes.md) | `runtime-v1` and `react-v1` |
 | [Plugins](docs/plugins.md) | Manifest, permissions, actions, filters |

@@ -28,6 +28,7 @@ import { DbService } from '../db/db.service';
 import { isUndefinedTable } from '../db/errors';
 import { HooksService, NOOP_HOOKS } from '../hooks/hooks.service';
 import { currentSiteId } from '../sites/site-context';
+import { ADMIN_FIELD_TYPES, type ThemeSetting } from './admin-fields';
 import { mergeThemeManifest } from './theme-merge';
 import {
   sanitizeStyleVariations,
@@ -58,6 +59,8 @@ export {
   validateThemeTokens,
 } from './theme-html-sanitize';
 
+export type { ThemeSetting } from './admin-fields';
+
 export interface ThemeManifestFile {
   id: string;
   name: string;
@@ -81,7 +84,11 @@ export interface ThemeManifestFile {
   templateParts?: string[];
   menuLocations?: { id: string; label: string }[];
   widgetAreas?: string[];
-  settings?: { key: string; type?: string; label?: string; default?: string }[];
+  /**
+   * Customizer fields: the AdminField contract (see admin-fields.ts), plus
+   * legacy `string`/`boolean` types that render as text/checkbox.
+   */
+  settings?: ThemeSetting[];
   patterns?: { name: string; title: string; blocks?: unknown[] }[];
   styles?: { block: string; name: string; label: string }[];
   design?: ThemeDesign;
@@ -175,6 +182,67 @@ export function plainPackages(value: unknown): value is Record<string, string> {
   );
 }
 
+const THEME_SETTING_KEYS = new Set([
+  'key', 'type', 'label', 'default', 'options', 'min', 'max', 'step', 'placeholder', 'help',
+]);
+const THEME_SETTING_TYPES = new Set<string>([...ADMIN_FIELD_TYPES, 'string', 'boolean']);
+/** Key shape themeMods persistence accepts (settings.service sanitizeThemeMods). */
+const THEME_SETTING_KEY_RE = /^[a-zA-Z][a-zA-Z0-9_-]{0,40}$/;
+
+/**
+ * One customizer setting: the AdminField contract the customizer renderer
+ * already implements, validated allowlist-style. Legacy `string`/`boolean`
+ * types stay accepted (render as text/checkbox). Every string is capped;
+ * `default` may carry newlines for textarea/code fields.
+ */
+export function themeSettingError(setting: unknown): string | null {
+  const invalid = 'Each setting needs a key and optional AdminField type, label, default, options, min, max, step, placeholder and help';
+  if (!isPlainObject(setting)) return invalid;
+  if (Object.keys(setting).some((key) => !THEME_SETTING_KEYS.has(key))) return invalid;
+  if (typeof setting.key !== 'string' || !THEME_SETTING_KEY_RE.test(setting.key)) return invalid;
+  if (setting.type !== undefined && !THEME_SETTING_TYPES.has(setting.type as string)) return invalid;
+  if (setting.label !== undefined && !isCleanString(setting.label, 120)) return invalid;
+  if (setting.placeholder !== undefined && !isCleanString(setting.placeholder, 200)) return invalid;
+  if (setting.help !== undefined && !isCleanString(setting.help, 500)) return invalid;
+  for (const bound of ['min', 'max', 'step'] as const) {
+    const value = setting[bound];
+    if (value !== undefined && (typeof value !== 'number' || !Number.isFinite(value))) return invalid;
+  }
+  if (
+    typeof setting.min === 'number' &&
+    typeof setting.max === 'number' &&
+    setting.min > setting.max
+  ) {
+    return 'Setting min must not exceed max';
+  }
+  if (setting.options !== undefined) {
+    if (!Array.isArray(setting.options) || setting.options.length > 100) return invalid;
+    for (const option of setting.options) {
+      if (typeof option === 'string') {
+        if (!isCleanString(option, 200)) return invalid;
+      } else if (
+        !isPlainObject(option) ||
+        Object.keys(option).some((key) => key !== 'value' && key !== 'label') ||
+        !isCleanString(option.value, 200) ||
+        !isCleanString(option.label, 120)
+      ) {
+        return invalid;
+      }
+    }
+  }
+  if (setting.default !== undefined) {
+    const value = setting.default;
+    const ok =
+      typeof value === 'boolean' ||
+      (typeof value === 'number' && Number.isFinite(value)) ||
+      (typeof value === 'string' &&
+        value.length <= 5000 &&
+        !/[\u0000-\u0008\u000b\u000c\u000e-\u001f\u007f]/.test(value));
+    if (!ok) return invalid;
+  }
+  return null;
+}
+
 /** Returns an error message, or null when the manifest is valid. */
 export function validateThemeManifest(manifest: unknown): string | null {
   if (!isPlainObject(manifest)) return 'theme.json must be an object';
@@ -250,17 +318,8 @@ export function validateThemeManifest(manifest: unknown): string | null {
         if (settingKeys.has(setting.key)) return 'Setting keys must be unique';
         settingKeys.add(setting.key);
       }
-      if (
-        !isPlainObject(setting) ||
-        Object.keys(setting).some((key) => !['key', 'type', 'label', 'default'].includes(key)) ||
-        typeof setting.key !== 'string' ||
-        !ID_RE.test(setting.key) ||
-        (setting.type !== undefined && !['string', 'number', 'boolean'].includes(setting.type as string)) ||
-        (setting.label !== undefined && !isCleanString(setting.label, 80)) ||
-        (setting.default !== undefined && !isCleanString(setting.default, 500))
-      ) {
-        return 'Each setting needs a lowercase key and optional type, label and default';
-      }
+      const error = themeSettingError(setting);
+      if (error) return error;
     }
   }
   if (manifest.patterns !== undefined) {

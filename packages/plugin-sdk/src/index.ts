@@ -7,9 +7,18 @@
  * guarantee that a plugin can only use its declared permissions.
  */
 
+/**
+ * Every permission plugin.json may declare. Mirrors the API list in
+ * apps/api/src/extensions/plugin-manifest.ts — keep the two in sync
+ * (apps/api/test/sdk-sync.spec.ts asserts they match).
+ */
 export const PLUGIN_PERMISSIONS = [
   'content:read',
+  /** Drafts, private/password content, and non-public metadata. Without it content:read is published+public only. */
+  'content:read_private',
   'content:write',
+  /** Update/meta/terms on content the plugin did not create. Without it writes are own-content only. */
+  'content:write_others',
   'storage',
   'network:request',
   'email:send',
@@ -20,17 +29,37 @@ export const PLUGIN_PERMISSIONS = [
   'widgets',
   'shortcodes',
   'blocks',
+  /** Plugin-scoped collections. Not raw SQL. */
   'data',
   'cron',
   'users:read',
   'users:write',
   'comments',
+  /** Guest email addresses in comments.list. Without it they are redacted. */
+  'comments:read_private',
+  /** Filter the wp_mail payload (recipients/subject/body) before sending. */
+  'hooks:mail',
+  /** Filter assistant.complete input (prompt + context). */
+  'hooks:assistant',
   'media',
   'modeling',
   'i18n',
+  /** Add fields to the public GraphQL schema. Resolvers run in the sandbox. */
   'graphql',
+  /** Accepted so older manifests still parse. The sandbox does not expose raw SQL. */
   'database',
-  'content:read_private',
+  /** Theme/design/template hooks. */
+  'themes',
+  /** Plugin/theme lifecycle and update hooks. */
+  'extensions',
+  /** Multisite site lifecycle hooks. */
+  'sites',
+  /** Privacy exporter/eraser registries and privacy hooks. */
+  'privacy',
+  /** Import lifecycle hooks. */
+  'import',
+  /** Export lifecycle hooks. */
+  'export',
 ] as const;
 
 export type PluginPermission = (typeof PLUGIN_PERMISSIONS)[number];
@@ -49,19 +78,32 @@ export interface PluginManifest {
   dependencies?: string[];
   /** Hosts `ctx.http.fetch` may call when `network:request` is declared. */
   allowedHosts?: string[];
+  /**
+   * Ports `ctx.http.fetch` may use. Default is 80 for http and 443 for
+   * https; when declared, only these ports are allowed (shown at install
+   * review).
+   */
+  allowedPorts?: number[];
   /** Delete this plugin's collections and storage when the plugin is deleted. */
   removeData?: boolean;
-  /** Must-use plugin: always active, cannot be deactivated or deleted in the admin. */
-  mustUse?: boolean;
+  // No `mustUse` field: must-use is an operator decision, not something a
+  // plugin can declare. The operator places the plugin in the must-use
+  // directory (OPENPRESS_MUST_USE_DIR); it then always loads and cannot be
+  // deactivated or deleted in the admin.
 }
 
-export type FieldType = 'string' | 'text' | 'number' | 'boolean';
+export type FieldType = 'string' | 'text' | 'number' | 'boolean' | 'date' | 'json' | 'relation';
 
 export interface CollectionField {
   type: FieldType;
   required?: boolean;
   max?: number;
+  /** Allowed string values. Compared as exact matches. */
   values?: string[];
+  /** No two records in the collection may share this field's value. */
+  unique?: boolean;
+  /** Relation fields only: the collection (same plugin) the id points at. */
+  collection?: string;
 }
 
 export interface CollectionSchema {

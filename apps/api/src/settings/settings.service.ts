@@ -730,7 +730,7 @@ function groupFor(key: string) {
 function sanitizeThemeMods(mods: Record<string, unknown>) {
   const next: Record<string, unknown> = {};
   for (const [key, value] of Object.entries(mods).slice(0, 40)) {
-    if (!/^[a-zA-Z][a-zA-Z0-9_]{0,40}$/.test(key)) continue;
+    if (!/^[a-zA-Z][a-zA-Z0-9_-]{0,40}$/.test(key)) continue;
     if (key === 'accent' || key === 'background') {
       const color = sanitizeThemeColor(value);
       if (color) next[key] = color;
@@ -741,7 +741,8 @@ function sanitizeThemeMods(mods: Record<string, unknown>) {
       if (font) next[key] = font;
       continue;
     }
-    if (typeof value === 'string') next[key] = value.slice(0, 500);
+    // 5000 aligns with textarea/code customizer fields (AdminField contract).
+    if (typeof value === 'string') next[key] = value.slice(0, 5000);
     else if (typeof value === 'number' && Number.isFinite(value)) next[key] = value;
     else if (typeof value === 'boolean') next[key] = value;
   }
