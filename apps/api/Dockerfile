@@ -4,7 +4,7 @@
 # (default CMD), the worker (`node dist/worker.js`), and the one-shot
 # migration/seed commands (`./node_modules/.bin/tsx db/migrate.ts`) —
 # tsx is a production dependency of @openpress/api for exactly that.
-FROM node:22-alpine AS base
+FROM node:26-alpine AS base
 WORKDIR /app
 RUN corepack enable
 COPY package.json pnpm-lock.yaml pnpm-workspace.yaml ./
@@ -27,7 +27,7 @@ FROM base AS prod-deps
 RUN pnpm install --frozen-lockfile --prod --filter @openpress/api... \
   && mkdir -p apps/api/node_modules
 
-FROM node:22-alpine AS runtime
+FROM node:26-alpine AS runtime
 ENV NODE_ENV=production
 WORKDIR /app
 COPY --from=prod-deps /app/node_modules ./node_modules
