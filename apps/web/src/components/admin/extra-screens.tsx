@@ -263,15 +263,36 @@ export function MenusScreen() {
   const dragIdRef = useRef<string | null>(null);
   const [message, setMessage] = useState('');
   const [error, setError] = useState('');
+  // Same rapid-mutation guard as Widgets: latest menus in a ref (updated
+  // synchronously), order/location PUTs serialized, stale load responses
+  // ignored so they cannot clobber a newer optimistic change.
+  const menusRef = useRef<MenuRecord[]>([]);
+  const loadSeqRef = useRef(0);
+  const orderQueueRef = useRef<Promise<void>>(Promise.resolve());
+  const orderGenRef = useRef(0);
+  const failedOrderGenRef = useRef(0);
+  const mutationGenRef = useRef(0);
+
+  function applyMenus(next: MenuRecord[]) {
+    menusRef.current = next;
+    setMenus(next);
+  }
 
   function load() {
+    const seq = ++loadSeqRef.current;
+    const genAtStart = mutationGenRef.current;
     api<MenuList>('/menus')
       .then((loaded) => {
-        setMenus(loaded.menus);
+        if (seq !== loadSeqRef.current || genAtStart !== mutationGenRef.current) return;
+        applyMenus(loaded.menus);
         setLocations(loaded.locations);
         setMenuId((current) => current || loaded.menus[0]?.id || '');
       })
-      .catch((err) => setError(err instanceof Error ? err.message : 'Could not load menus'));
+      .catch((err) => {
+        if (seq === loadSeqRef.current) {
+          setError(err instanceof Error ? err.message : 'Could not load menus');
+        }
+      });
   }
 
   useEffect(load, []);
@@ -294,21 +315,50 @@ export function MenusScreen() {
   async function addItem() {
     if (!menu || !label.trim()) return;
     setError('');
-    await api(`/menus/${encodeURIComponent(menu.id)}/items`, {
-      method: 'POST',
-      body: JSON.stringify({ title: label.trim(), url: url.trim() || '/', type: 'custom' }),
-    });
+    const title = label.trim();
+    // Clear synchronously so a rapid second click cannot re-add the same item.
     setLabel('');
+    try {
+      await api(`/menus/${encodeURIComponent(menu.id)}/items`, {
+        method: 'POST',
+        body: JSON.stringify({ title, url: url.trim() || '/', type: 'custom' }),
+      });
+    } catch (err) {
+      setLabel((current) => current || title);
+      throw err;
+    }
     setMessage('Item added.');
     load();
   }
 
-  async function saveOrder(next: { id: string; parentId: string | null }[]) {
-    if (!menu) return;
+  function saveOrder(
+    menuIdSnapshot: string,
+    next: { id: string; parentId: string | null }[],
+    optimistic: MenuRecord[],
+  ): Promise<void> {
     setError('');
-    await api(`/menus/${encodeURIComponent(menu.id)}/order`, { method: 'PUT', body: JSON.stringify({ items: next }) });
-    setMessage('Menu order saved.');
-    load();
+    applyMenus(optimistic);
+    const gen = ++orderGenRef.current;
+    mutationGenRef.current += 1;
+    const run = async () => {
+      if (gen <= failedOrderGenRef.current) return;
+      try {
+        await api(`/menus/${encodeURIComponent(menuIdSnapshot)}/order`, {
+          method: 'PUT',
+          body: JSON.stringify({ items: next }),
+        });
+        if (gen === orderGenRef.current) {
+          setMessage('Menu order saved.');
+          load();
+        }
+      } catch (err) {
+        failedOrderGenRef.current = orderGenRef.current;
+        setError(err instanceof Error ? err.message : 'Could not save the order');
+        load();
+      }
+    };
+    orderQueueRef.current = orderQueueRef.current.then(run, run);
+    return orderQueueRef.current;
   }
 
   function dropOn(targetId: string, event: DragEvent) {
@@ -316,7 +366,10 @@ export function MenusScreen() {
     const dragId = dragIdRef.current;
     if (!dragId || dragId === targetId) return;
     const nest = event.clientX - (event.currentTarget as HTMLElement).getBoundingClientRect().left > 48;
-    const next = [...rows];
+    // Build on the latest (possibly optimistic) order, not the render closure.
+    const currentMenu = menusRef.current.find((item) => item.id === menuId) ?? menusRef.current[0];
+    if (!currentMenu) return;
+    const next = [...menuRows(currentMenu.items)];
     const from = next.findIndex((row) => row.id === dragId);
     const [moved] = next.splice(from, 1);
     const to = next.findIndex((row) => row.id === targetId);
@@ -326,7 +379,31 @@ export function MenusScreen() {
       parentId: row.id === moved.id && nest && index > 0 ? next[index - 1].id : row.id === moved.id && !nest ? null : row.parentId,
     }));
     dragIdRef.current = null;
-    saveOrder(order).catch((err) => setError(err instanceof Error ? err.message : 'Could not save the order'));
+    // Optimistic tree rebuild in the new order so a second rapid drag
+    // starts from this order instead of the pre-drag one.
+    const nodes = new Map<string, MenuNode>();
+    const collect = (items: MenuNode[]) => {
+      for (const item of items) {
+        nodes.set(item.id, item);
+        collect(item.children ?? []);
+      }
+    };
+    collect(currentMenu.items);
+    const roots: MenuNode[] = [];
+    const placed = new Map<string, MenuNode>();
+    for (const entry of order) {
+      const original = nodes.get(entry.id);
+      if (!original) continue;
+      const node: MenuNode = { ...original, parentId: entry.parentId, children: [] };
+      placed.set(entry.id, node);
+      const parent = entry.parentId ? placed.get(entry.parentId) : undefined;
+      if (parent) (parent.children ??= []).push(node);
+      else roots.push(node);
+    }
+    const optimistic = menusRef.current.map((item) =>
+      item.id === currentMenu.id ? { ...item, items: roots } : item,
+    );
+    void saveOrder(currentMenu.id, order, optimistic);
   }
 
   return (
@@ -408,15 +485,22 @@ export function MenusScreen() {
                 checked={Boolean(menu) && locations[location.id] === menu?.id}
                 onChange={(event) => {
                   setError('');
-                  api('/menus/locations', {
-                    method: 'PUT',
-                    body: JSON.stringify({ locations: { [location.id]: event.target.checked ? menu?.id ?? null : null } }),
-                  })
-                    .then(load)
-                    .catch((err) => {
+                  const value = event.target.checked ? menu?.id ?? null : null;
+                  mutationGenRef.current += 1;
+                  setLocations((current) => ({ ...current, [location.id]: value }));
+                  const run = async () => {
+                    try {
+                      await api('/menus/locations', {
+                        method: 'PUT',
+                        body: JSON.stringify({ locations: { [location.id]: value } }),
+                      });
+                      load();
+                    } catch (err) {
                       setError(err instanceof Error ? err.message : 'Could not save the menu location');
                       load();
-                    });
+                    }
+                  };
+                  orderQueueRef.current = orderQueueRef.current.then(run, run);
                 }}
               />
               {location.label}
@@ -1520,6 +1604,19 @@ export function PrivacySettings() {
 type WidgetItem = { id: string; type: string; title: string; text?: string };
 type WidgetAreas = Record<string, WidgetItem[]>;
 
+function parseWidgetAreas(settings: SiteSettings): WidgetAreas {
+  const stored = (settings.widgets ?? {}) as WidgetAreas;
+  const next: WidgetAreas = { sidebar: [], footer: [] };
+  for (const [key, value] of Object.entries(stored)) {
+    if (!Array.isArray(value)) continue;
+    next[key] = value.map((item, index) => ({
+      ...item,
+      id: item.id || `${key}-${index}-${item.type}`,
+    }));
+  }
+  return next;
+}
+
 const WIDGET_TYPES = [
   { type: 'search', title: 'Search' },
   { type: 'recent-posts', title: 'Recent Posts' },
@@ -1539,6 +1636,28 @@ export function WidgetsScreen() {
   // dragstart has flushed, and the drop handler would read a stale null.
   const dragIdRef = useRef<string | null>(null);
   const [error, setError] = useState('');
+  // Latest areas/settings in refs, updated synchronously on every mutation:
+  // rapid consecutive adds/drags/deletes must build on the previous change,
+  // not on the render closure captured before the first save finished.
+  const areasRef = useRef<WidgetAreas>({ sidebar: [], footer: [] });
+  const serverAreasRef = useRef<WidgetAreas>({ sidebar: [], footer: [] });
+  const settingsRef = useRef<SiteSettings | null>(null);
+  // PUTs are serialized through this chain so snapshots can never land on
+  // the server out of order and overwrite a newer change with an older one.
+  const saveQueueRef = useRef<Promise<void>>(Promise.resolve());
+  const saveGenRef = useRef(0);
+  const failedGenRef = useRef(0);
+  const widgetSeqRef = useRef(0);
+
+  function applyAreas(next: WidgetAreas) {
+    areasRef.current = next;
+    setAreas(next);
+  }
+
+  function applySettings(next: SiteSettings) {
+    settingsRef.current = next;
+    setSettings(next);
+  }
 
   useEffect(() => {
     api<{ widgets?: { type: string; name: string }[] }>('/plugins/registry')
@@ -1555,17 +1674,10 @@ export function WidgetsScreen() {
         try {
           const loaded = await api<SiteSettings>('/settings');
           if (cancelled) return;
-          setSettings(loaded);
-          const stored = (loaded.widgets ?? {}) as WidgetAreas;
-          const next: WidgetAreas = { sidebar: [], footer: [] };
-          for (const [key, value] of Object.entries(stored)) {
-            if (!Array.isArray(value)) continue;
-            next[key] = value.map((item, index) => ({
-              ...item,
-              id: item.id || `${key}-${index}-${item.type}`,
-            }));
-          }
-          setAreas(next);
+          applySettings(loaded);
+          const next = parseWidgetAreas(loaded);
+          serverAreasRef.current = next;
+          applyAreas(next);
           if (loaded.activeTheme && loaded.activeTheme !== 'default') {
             const theme = await api<{ widgetAreas?: string[] }>(`/themes/installed/${encodeURIComponent(loaded.activeTheme)}`);
             if (cancelled) return;
@@ -1589,27 +1701,56 @@ export function WidgetsScreen() {
     };
   }, []);
 
-  async function save(next: WidgetAreas = areas) {
-    if (!settings) return;
+  async function resyncWidgets() {
+    try {
+      const loaded = await api<SiteSettings>('/settings');
+      applySettings(loaded);
+      const next = parseWidgetAreas(loaded);
+      serverAreasRef.current = next;
+      applyAreas(next);
+    } catch (err) {
+      console.error('Could not resync widgets', err);
+    }
+  }
+
+  function save(next: WidgetAreas = areasRef.current): Promise<void> {
+    if (!settingsRef.current) return Promise.resolve();
+    // Optimistic: the change is visible (and is the base for the next rapid
+    // mutation) immediately, before the PUT completes.
+    applyAreas(next);
     setError('');
     setSaved(false);
-    try {
-      const updated = await api<SiteSettings>('/settings', {
-        method: 'PUT',
-        body: JSON.stringify({ widgets: next }),
-      });
-      setSettings(updated);
-      setAreas(next);
-      setSaved(true);
-    } catch (err) {
-      console.error('Could not save widgets', err);
-      setError(err instanceof Error ? err.message : 'Could not save widgets');
-    }
+    const gen = ++saveGenRef.current;
+    const run = async () => {
+      // Snapshots queued behind a failed save were built on state the server
+      // never accepted; drop them instead of resurrecting phantom widgets.
+      if (gen <= failedGenRef.current) return;
+      try {
+        const updated = await api<SiteSettings>('/settings', {
+          method: 'PUT',
+          body: JSON.stringify({ widgets: next }),
+        });
+        serverAreasRef.current = next;
+        applySettings(updated);
+        if (gen === saveGenRef.current) setSaved(true);
+      } catch (err) {
+        console.error('Could not save widgets', err);
+        failedGenRef.current = saveGenRef.current;
+        // Roll back to the last server-accepted state right away so further
+        // clicks build on real state, then resync from the server.
+        applyAreas(serverAreasRef.current);
+        setSaved(false);
+        setError(err instanceof Error ? err.message : 'Could not save widgets');
+        void resyncWidgets();
+      }
+    };
+    saveQueueRef.current = saveQueueRef.current.then(run, run);
+    return saveQueueRef.current;
   }
 
   function locate(id: string) {
     for (const areaId of areaIds) {
-      const index = (areas[areaId] ?? []).findIndex((item) => item.id === id);
+      const index = (areasRef.current[areaId] ?? []).findIndex((item) => item.id === id);
       if (index >= 0) return { areaId, index };
     }
     return null;
@@ -1620,9 +1761,10 @@ export function WidgetsScreen() {
     if (!dragId) return;
     const from = locate(dragId);
     if (!from) return;
+    const current = areasRef.current;
     const next: WidgetAreas = {};
-    for (const areaId of new Set([...areaIds, ...Object.keys(areas)])) {
-      next[areaId] = [...(areas[areaId] ?? [])];
+    for (const areaId of new Set([...areaIds, ...Object.keys(current)])) {
+      next[areaId] = [...(current[areaId] ?? [])];
     }
     const [moved] = next[from.areaId].splice(from.index, 1);
     const list = next[targetArea] ?? [];
@@ -1651,15 +1793,22 @@ export function WidgetsScreen() {
                   type="button"
                   variant="secondary"
                   disabled={!settings}
-                  onClick={() =>
-                    save({
-                      ...areas,
+                  onClick={() => {
+                    const current = areasRef.current;
+                    widgetSeqRef.current += 1;
+                    void save({
+                      ...current,
                       [area]: [
-                        ...(areas[area] ?? []),
-                        { id: `${widget.type}-${Date.now()}`, type: widget.type, title: widget.title, text: '' },
+                        ...(current[area] ?? []),
+                        {
+                          id: `${widget.type}-${Date.now()}-${widgetSeqRef.current}`,
+                          type: widget.type,
+                          title: widget.title,
+                          text: '',
+                        },
                       ],
-                    })
-                  }
+                    });
+                  }}
                 >
                   Add
                 </Button>
@@ -1719,9 +1868,10 @@ export function WidgetsScreen() {
                         className="text-[13px] font-normal text-[#b32d2e]"
                         onClick={() => {
                           if (!confirm(`Delete the ${widget.title} widget?`)) return;
+                          const current = areasRef.current;
                           void save({
-                            ...areas,
-                            [areaId]: (areas[areaId] ?? []).filter((_, i) => i !== index),
+                            ...current,
+                            [areaId]: (current[areaId] ?? []).filter((_, i) => i !== index),
                           });
                         }}
                       >
@@ -1734,10 +1884,11 @@ export function WidgetsScreen() {
                         aria-label={`${widget.title} title`}
                         value={widget.title}
                         onChange={(e) => {
-                          const list = (areas[areaId] ?? []).map((item, i) =>
+                          const current = areasRef.current;
+                          const list = (current[areaId] ?? []).map((item, i) =>
                             i === index ? { ...item, title: e.target.value } : item,
                           );
-                          setAreas({ ...areas, [areaId]: list });
+                          applyAreas({ ...current, [areaId]: list });
                           setSaved(false);
                         }}
                       />
@@ -1749,10 +1900,11 @@ export function WidgetsScreen() {
                             rows={3}
                             value={widget.text ?? ''}
                             onChange={(e) => {
-                              const list = (areas[areaId] ?? []).map((item, i) =>
+                              const current = areasRef.current;
+                              const list = (current[areaId] ?? []).map((item, i) =>
                                 i === index ? { ...item, text: e.target.value } : item,
                               );
-                              setAreas({ ...areas, [areaId]: list });
+                              applyAreas({ ...current, [areaId]: list });
                               setSaved(false);
                             }}
                           />
