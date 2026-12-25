@@ -1399,8 +1399,8 @@ export class PluginsService implements OnModuleInit {
       return id;
     }
     await this.db.query(
-      `INSERT INTO users (id, email, name, "passwordHash", role)
-       VALUES ($1, $2, $3, $4, 'SUBSCRIBER')
+      `INSERT INTO users (id, email, name, "passwordHash", role, "updatedAt")
+       VALUES ($1, $2, $3, $4, 'SUBSCRIBER', now())
        ON CONFLICT DO NOTHING`,
       [id, email, `Plugin: ${manifest.name}`.slice(0, 120), `!plugin-${randomBytes(32).toString('hex')}`],
     );
