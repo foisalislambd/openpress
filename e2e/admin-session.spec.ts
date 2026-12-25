@@ -28,8 +28,12 @@ test('admin cookie session can publish, render, rotate, and log out', async ({ p
   await page.goto(`/${slug}`);
   await expect(page.getByRole('heading', { name: title })).toBeVisible();
 
-  const rotated = await page.evaluate(async (api) => {
-    const csrf = sessionStorage.getItem('op_csrf');
+  const rotation = await page.evaluate(async (api) => {
+    const csrfRes = await fetch(`${api}/api/auth/csrf`, {
+      credentials: 'include',
+      headers: { 'X-OpenPress-Client': 'web' },
+    });
+    const csrf = ((await csrfRes.json()) as { csrfToken?: string }).csrfToken;
     const res = await fetch(`${api}/api/auth/refresh`, {
       method: 'POST',
       credentials: 'include',
@@ -41,12 +45,13 @@ test('admin cookie session can publish, render, rotate, and log out', async ({ p
       body: '{}',
     });
     const data = (await res.json()) as { csrfToken?: string };
-    if (data.csrfToken) sessionStorage.setItem('op_csrf', data.csrfToken);
-    return res.status;
+    return { status: res.status, csrfToken: data.csrfToken ?? csrf };
   }, API);
-  expect(rotated).toBeLessThan(300);
-  const csrf = await page.evaluate(() => sessionStorage.getItem('op_csrf'));
+  expect(rotation.status).toBeLessThan(300);
+  const csrf = rotation.csrfToken;
   expect(csrf).toBeTruthy();
+  // The CSRF token must not be persisted in web storage.
+  expect(await page.evaluate(() => sessionStorage.getItem('op_csrf'))).toBeNull();
   const current = (await page.context().cookies(API)).find((cookie) => cookie.name === 'op_refresh')?.value;
   expect(current).toBeTruthy();
   expect(current).not.toBe(issued?.value);
