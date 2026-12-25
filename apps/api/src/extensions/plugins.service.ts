@@ -21,7 +21,7 @@ import {
 import { randomBytes, randomUUID } from 'crypto';
 import { tmpdir } from 'os';
 import { join, resolve, sep } from 'path';
-import { composeIsolatedDocument, isPluginPath, resolvePluginFile } from './isolated-app';
+import { composeIsolatedDocument, isPluginFilePath, isPluginPath, resolvePluginFile } from './isolated-app';
 import { DbService } from '../db/db.service';
 import { HooksService } from '../hooks/hooks.service';
 import { ExtensionRegistry } from './extension-registry';
@@ -850,7 +850,7 @@ export class PluginsService implements OnModuleInit {
     }
     if (registration.kind === 'page' && registration.slug && registration.title) {
       const screen = registration.screen === 'list' || registration.screen === 'content' || registration.screen === 'html' || registration.screen === 'app' ? registration.screen : 'form';
-      if (screen === 'app' && (!registration.entry || !isPluginPath(`/${registration.entry.replace(/^\/+/, '')}`))) {
+      if (screen === 'app' && (!registration.entry || !isPluginFilePath(`/${registration.entry.replace(/^\/+/, '')}`))) {
         this.logger.warn(`Plugin "${pluginId}" app page has an invalid entry path; dropping it`);
         return null;
       }
@@ -929,7 +929,7 @@ export class PluginsService implements OnModuleInit {
       });
     }
     if (registration.kind === 'block' && registration.name && registration.title) {
-      if (registration.editor && !isPluginPath(`/${registration.editor.replace(/^\/+/, '')}`)) {
+      if (registration.editor && !isPluginFilePath(`/${registration.editor.replace(/^\/+/, '')}`)) {
         this.logger.warn(`Plugin "${pluginId}" block editor has an invalid path; dropping the block`);
         return null;
       }

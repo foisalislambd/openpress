@@ -276,7 +276,9 @@ export class PluginsController {
   async settings(@Param('id') id: string, @Param('slug') slug: string) {
     const page = this.registry.page(id, slug);
     if (!page) throw new NotFoundException('Plugin page not found');
-    return { page, values: await this.plugins.getSettings(id) };
+    // The bundle entry path is server-side only (see AdminPage.entry).
+    const { entry: _entry, ...publicPage } = page;
+    return { page: publicPage, values: await this.plugins.getSettings(id) };
   }
 
   @Patch(':id/settings/:slug')

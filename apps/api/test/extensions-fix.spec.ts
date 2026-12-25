@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict';
 import { describe, it } from 'node:test';
-import { isPluginPath, readBridgeCall } from '../src/extensions/isolated-app';
+import { isPluginFilePath, isPluginPath, readBridgeCall } from '../src/extensions/isolated-app';
 import { compareVersions, hashPackageFiles, verifyPackageHash } from '../src/extensions/package-signature';
 import {
   assertPluginCallAllowed,
@@ -104,6 +104,32 @@ describe('C2 API-side plugin path validation', () => {
       );
     }
     assert.equal(isPluginPath('/items/42'), true);
+  });
+
+  it('accepts bundle filenames but never traversal (app screens, block editors)', () => {
+    // Regression: the strict REST validator rejected the dot in
+    // `/admin/inbox.html`, silently dropping every app screen and block
+    // editor at registration (e2e extension-platform iframe never rendered).
+    assert.equal(isPluginFilePath('/admin/inbox.html'), true);
+    assert.equal(isPluginFilePath('/editor/note.html'), true);
+    assert.equal(isPluginFilePath('/app.js'), true);
+    for (const path of [
+      '/../secret.html',
+      '/admin/../../secret.html',
+      '/admin/./inbox.html',
+      '/admin//inbox.html',
+      '/%2e%2e/secret.html',
+      '/admin/inbox.html%00.js',
+      '/admin/.hidden.html',
+      '/admin/inbox',
+      '/admin/inbox.php',
+      'admin/inbox.html',
+      '/admin/inbox.html?x=1',
+    ]) {
+      assert.equal(isPluginFilePath(path), false, path);
+    }
+    // REST paths stay dot-free strict.
+    assert.equal(isPluginPath('/admin/inbox.html'), false);
   });
 });
 

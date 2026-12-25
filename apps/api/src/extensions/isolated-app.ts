@@ -77,6 +77,23 @@ export function isPluginPath(path: string) {
   return /^\/[a-zA-Z0-9/_-]*$/.test(path);
 }
 
+/**
+ * Validator for plugin-relative bundle files (app-screen entry, block
+ * editor). Unlike REST paths these are real filenames, so a single dot
+ * extension is required — the strict REST validator above rejects
+ * `/admin/inbox.html`, which silently dropped every app screen and block
+ * editor at registration. Segments may not be `.`/`..`, start with a dot,
+ * or contain percent-encoding, backslashes, or empty parts, so the result
+ * can never traverse out of the plugin directory; `resolvePluginFile`
+ * re-checks containment when the file is served.
+ */
+export function isPluginFilePath(path: string) {
+  if (typeof path !== 'string' || !path.startsWith('/') || path.length > 200) return false;
+  if (!/\.(html|js)$/.test(path)) return false;
+  const segments = path.slice(1).split('/');
+  return segments.every((segment) => /^[a-zA-Z0-9_-]+(\.[a-zA-Z0-9]+)?$/.test(segment));
+}
+
 export function readBlockChange(data: unknown, keys: string[]) {
   if (!data || typeof data !== 'object') return null;
   const record = data as { type?: unknown; attributes?: unknown };
