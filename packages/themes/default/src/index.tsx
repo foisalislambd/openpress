@@ -125,7 +125,7 @@ function Layout({ settings, pages, children }: ThemeLayoutProps) {
     ? safeUrl(privacy.permalink) ?? `/${encodeURIComponent(privacy.slug)}`
     : undefined;
   return (
-    <div className="op-site flex min-h-screen flex-col text-zinc-900 dark:text-zinc-100">
+    <div className="flex min-h-screen flex-col text-zinc-900 dark:text-zinc-100">
       {chrome.head?.map((tag, index) => (
         <span key={`head-${index}`} dangerouslySetInnerHTML={{ __html: tag }} />
       ))}

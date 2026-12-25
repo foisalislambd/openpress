@@ -159,7 +159,6 @@ export function buildRuntimeTheme(
   function Layout({ settings, pages, children }: ThemeLayoutProps) {
     return (
       <div
-        className="op-site"
         style={{
           minHeight: '100vh',
           // Customizer background/font (CSS vars) override theme tokens;

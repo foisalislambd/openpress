@@ -47,7 +47,7 @@ export async function buildTemplateTheme(manifest: {
     const html = renderThemeTemplate(files.layout || '<header><h1>{{site.title}}</h1></header>{{yield}}<footer></footer>', siteData(settings));
     const parts = splitYield(html);
     return (
-      <div className="op-site">
+      <div>
         <link rel="stylesheet" href={`${API_URL}/api/themes/installed/${encodeURIComponent(manifest.id)}/style.css`} />
         <div dangerouslySetInnerHTML={{ __html: parts.before }} />
         {children}
