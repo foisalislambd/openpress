@@ -91,7 +91,14 @@ Module.prototype.require = function sandboxRequire(id) {
   return originalRequire.apply(this, arguments);
 };
 
-registerHooks({
+// module.registerHooks exists on Node >= 22.15 (engines allow >= 20).
+// On older Node the ESM import guard is unavailable; the CJS require guard
+// above still applies. Warn instead of crashing every plugin worker.
+if (typeof registerHooks !== 'function') {
+  process.stderr.write(
+    'openpress: Node < 22.15 — plugin ESM import guard unavailable, upgrade Node\n',
+  );
+} else registerHooks({
   load(url, context, nextLoad) {
     if (url.startsWith('node:') && blocked(url.slice('node:'.length))) {
       throw new Error(`Sandbox blocked import("${url}")`);
