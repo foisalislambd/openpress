@@ -400,6 +400,7 @@ x-api-environment: &api-environment
   WEBAUTHN_ORIGIN: \${WEBAUTHN_ORIGIN:-http://localhost:3000}
   PORT: 4000
   UPLOAD_DIR: /app/apps/api/uploads
+  BACKUP_DIR: /app/apps/api/backups
   STORAGE_DRIVER: \${STORAGE_DRIVER:-local}
   S3_ENDPOINT: \${S3_ENDPOINT:-}
   S3_REGION: \${S3_REGION:-us-east-1}
@@ -428,6 +429,8 @@ x-api-environment: &api-environment
 
 x-api-volumes: &api-volumes
   - uploads:/app/apps/api/uploads
+  # Stored/scheduled backups (BACKUP_DIR) must survive container recreates.
+  - backups:/app/apps/api/backups
   - plugins:/app/apps/api/plugins
   - themes-store:/app/apps/api/themes-store
 
@@ -522,6 +525,7 @@ volumes:
   pgdata:
   redisdata:
   uploads:
+  backups:
   plugins:
   themes-store:
 `;

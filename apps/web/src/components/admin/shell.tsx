@@ -6,6 +6,14 @@ import { useEffect, useRef, useState, useSyncExternalStore } from 'react';
 import type { Role, User } from '@openpress/shared';
 import { AdminBar, fetchPendingCommentCount } from '@/components/admin/admin-bar';
 import { api } from '@/lib/client-api';
+import {
+  ADMIN_SCHEMES,
+  nextThemeMode,
+  resolveAdminTheme,
+  type AdminScheme,
+} from '@/lib/admin-prefs';
+import { useUiPrefs } from '@/components/admin/user-prefs';
+import { ADMIN_LOCALES, useI18n } from '@/lib/i18n';
 import { cn } from '@/components/ui';
 
 type IconName = string;
@@ -123,6 +131,8 @@ const MENU: MenuEntry[] = [
     children: [
       { href: '/admin/themes', label: 'Themes', roles: ['ADMIN'], exact: true },
       { href: '/admin/appearance/customize', label: 'Customize', roles: ['ADMIN'], exact: true },
+      { href: '/admin/appearance/site-editor', label: 'Site editor', roles: ['ADMIN'], exact: true },
+      { href: '/admin/appearance/global-styles', label: 'Global styles', roles: ['ADMIN'], exact: true },
       { href: '/admin/appearance/widgets', label: 'Widgets', roles: ['ADMIN'], exact: true },
       { href: '/admin/appearance/menus', label: 'Menus', roles: ['ADMIN'], exact: true },
       { href: '/admin/appearance/theme-editor', label: 'Theme File Editor', roles: ['ADMIN'], exact: true },
@@ -181,8 +191,12 @@ const MENU: MenuEntry[] = [
       { href: '/admin/tools/hooks', label: 'Hooks', roles: ['ADMIN'], exact: true },
       { href: '/admin/sites', label: 'Sites', roles: ['ADMIN'], exact: true },
       { href: '/admin/tools/site-health', label: 'Site Health', roles: ['ADMIN'], exact: true },
+      { href: '/admin/tools/backup', label: 'Backup & Maintenance', roles: ['ADMIN'], exact: true },
       { href: '/admin/tools/export-personal-data', label: 'Export Personal Data', roles: ['ADMIN'], exact: true },
       { href: '/admin/tools/erase-personal-data', label: 'Erase Personal Data', roles: ['ADMIN'], exact: true },
+      { href: '/admin/tools/privacy', label: 'Privacy', roles: ['ADMIN'], exact: true },
+      { href: '/admin/tools/email', label: 'Email', roles: ['ADMIN'], exact: true },
+      { href: '/admin/tools/recovery', label: 'Recovery', roles: ['ADMIN'], exact: true },
     ],
   },
   {
@@ -235,6 +249,16 @@ function readNarrow() {
 
 function subscribeNarrow(onStoreChange: () => void) {
   const media = window.matchMedia('(max-width: 767px)');
+  media.addEventListener('change', onStoreChange);
+  return () => media.removeEventListener('change', onStoreChange);
+}
+
+function readPrefersDark() {
+  return window.matchMedia('(prefers-color-scheme: dark)').matches;
+}
+
+function subscribePrefersDark(onStoreChange: () => void) {
+  const media = window.matchMedia('(prefers-color-scheme: dark)');
   media.addEventListener('change', onStoreChange);
   return () => media.removeEventListener('change', onStoreChange);
 }
@@ -334,6 +358,10 @@ export function AdminShell({
   const [hash, setHash] = useState('');
   const folded = useSyncExternalStore(subscribeFold, readFold, () => false);
   const narrow = useSyncExternalStore(subscribeNarrow, readNarrow, () => false);
+  const prefersDark = useSyncExternalStore(subscribePrefersDark, readPrefersDark, () => false);
+  const [prefs, updatePrefs] = useUiPrefs();
+  const { locale, setLocale, t } = useI18n();
+  const adminTheme = resolveAdminTheme(prefs.theme.mode, prefersDark);
   const [mobileOpen, setMobileOpen] = useState(false);
   const [pending, setPending] = useState<number | null>(null);
   const [pendingError, setPendingError] = useState(false);
@@ -416,7 +444,11 @@ export function AdminShell({
   }
 
   return (
-    <div className="op-admin min-h-screen bg-[#f0f0f0] text-[#3c434a]">
+    <div
+      className="op-admin min-h-screen"
+      data-admin-theme={adminTheme}
+      data-admin-scheme={prefs.theme.scheme}
+    >
       <AdminBar
         user={user}
         context="admin"
@@ -435,7 +467,7 @@ export function AdminShell({
 
       <aside
         className={cn(
-          'fixed bottom-0 left-0 top-8 z-30 flex w-40 flex-col bg-[#1e1e1e] text-white transition-[width,transform] duration-150',
+          'op-admin-menu fixed bottom-0 left-0 top-8 z-30 flex w-40 flex-col text-white transition-[width,transform] duration-150',
           folded ? 'md:w-9' : 'md:w-40',
           mobileOpen ? 'max-md:translate-x-0' : 'max-md:-translate-x-full',
         )}
@@ -462,6 +494,39 @@ export function AdminShell({
             )}
           </ul>
         </nav>
+        <div className={cn('op-theme-controls', folded && !narrow && 'is-folded')}>
+          <button
+            type="button"
+            aria-label={`Admin theme: ${prefs.theme.mode}. Activate to switch to ${nextThemeMode(prefs.theme.mode)}.`}
+            title="Admin theme (system / light / dark)"
+            onClick={() =>
+              updatePrefs({ theme: { ...prefs.theme, mode: nextThemeMode(prefs.theme.mode) } })
+            }
+          >
+            {folded && !narrow
+              ? adminTheme === 'dark'
+                ? '☾'
+                : '☀'
+              : `Theme: ${prefs.theme.mode[0].toUpperCase()}${prefs.theme.mode.slice(1)}`}
+          </button>
+          {folded && !narrow ? null : (
+            <select
+              aria-label="Admin colour scheme"
+              value={prefs.theme.scheme}
+              onChange={(event) =>
+                updatePrefs({
+                  theme: { ...prefs.theme, scheme: event.target.value as AdminScheme },
+                })
+              }
+            >
+              {ADMIN_SCHEMES.map((scheme) => (
+                <option key={scheme.id} value={scheme.id}>
+                  {scheme.label}
+                </option>
+              ))}
+            </select>
+          )}
+        </div>
         <button
           type="button"
           onClick={toggleFold}
@@ -483,8 +548,23 @@ export function AdminShell({
           ))}
           {children}
         </div>
-        <footer className="mt-8 flex items-center justify-between px-5 py-4 text-[13px] text-[#50575e]">
+        <footer className="mt-8 flex items-center justify-between px-5 py-4 text-[13px] opacity-80">
           <span>Thank you for creating with OpenPress.</span>
+          <label className="flex items-center gap-2">
+            {t('common.language')}
+            <select
+              aria-label={t('common.language')}
+              value={locale}
+              onChange={(e) => setLocale(e.target.value)}
+              className="rounded border border-[#c3c4c7] bg-transparent px-1 py-0.5 text-[13px]"
+            >
+              {ADMIN_LOCALES.map((item) => (
+                <option key={item.code} value={item.code}>
+                  {item.label}
+                </option>
+              ))}
+            </select>
+          </label>
           <span>{version ? `Version ${version}` : 'OpenPress'}</span>
         </footer>
       </div>
@@ -513,6 +593,7 @@ function MenuBranch({
   pendingError: boolean;
   onHash: (hash: string) => void;
 }) {
+  const { tLabel } = useI18n();
   const rowRef = useRef<HTMLLIElement>(null);
   const [fly, setFly] = useState<{ top: number; left: number } | null>(null);
   const sectionOn = entry.children.some((child) => linkActive(pathname, hash, child));
@@ -529,7 +610,7 @@ function MenuBranch({
     <li ref={rowRef} className="relative" onMouseEnter={openFly} onMouseLeave={() => setFly(null)}>
       <Link
         href={entry.href}
-        title={iconOnly ? entry.label : undefined}
+        title={iconOnly ? tLabel(entry.label) : undefined}
         onClick={() => onHash(hashOf(entry.href))}
         className={cn(
           'flex h-[34px] items-center text-[13px] text-white no-underline hover:bg-[#3858e9] hover:text-white',
@@ -540,7 +621,7 @@ function MenuBranch({
           <Icon name={entry.icon} />
         </span>
         <span className={cn('min-w-0 flex-1 truncate pr-2', iconOnly && 'sr-only')}>
-          {entry.label}
+          {tLabel(entry.label)}
         </span>
         {entry.id === 'comments' && (pendingError || (pending !== null && pending > 0)) ? (
           <span
@@ -557,9 +638,9 @@ function MenuBranch({
       {inline ? (
         <Submenu entry={entry} pathname={pathname} hash={hash} onHash={onHash} />
       ) : fly ? (
-        <div className="fixed z-50 min-w-40 bg-[#0c0c0c] py-1 shadow-lg" style={{ top: fly.top, left: fly.left }}>
+        <div className="op-submenu fixed z-50 min-w-40 py-1 shadow-lg" style={{ top: fly.top, left: fly.left }}>
           <Link href={entry.href} className="block px-3 py-1.5 text-[13px] font-semibold text-white no-underline">
-            {entry.label}
+            {tLabel(entry.label)}
           </Link>
           <Submenu entry={entry} pathname={pathname} hash={hash} onHash={onHash} />
         </div>
@@ -579,8 +660,9 @@ function Submenu({
   hash: string;
   onHash: (hash: string) => void;
 }) {
+  const { tLabel } = useI18n();
   return (
-    <ul className="op-submenu bg-[#0c0c0c] py-1">
+    <ul className="op-submenu py-1">
       {entry.children.map((child) => {
         const on = linkActive(pathname, hash, child);
         return (
@@ -593,7 +675,7 @@ function Submenu({
                 on ? 'is-current text-white' : 'text-[#bcbcbc] hover:text-[#7b90ff]',
               )}
             >
-              {child.label}
+              {tLabel(child.label)}
             </Link>
           </li>
         );

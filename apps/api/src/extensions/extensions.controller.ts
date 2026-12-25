@@ -11,6 +11,7 @@ import {
   Param,
   Patch,
   Post,
+  Put,
   Query,
   Req,
   Res,
@@ -28,9 +29,11 @@ import { memoryStorage } from 'multer';
 import { JwtAuthGuard } from '../auth/jwt-auth.guard';
 import { CapabilitiesGuard, RequireCaps } from '../auth/capabilities.guard';
 import { ExtensionRegistry } from './extension-registry';
+import { validateAdminFieldValues } from './admin-fields';
 import { PluginsService } from './plugins.service';
 import { WidgetsService } from '../widgets/widgets.service';
 import { InstalledThemesService } from './themes.service';
+import { DirectoryService } from './directory.service';
 import { HooksService } from '../hooks/hooks.service';
 import { CORE_HOOKS } from '../hooks/hook-catalog';
 import { sanitizeFooterHtml, sanitizeHeadHtml } from './head-html';
@@ -58,6 +61,7 @@ export class PluginsController {
     private jwt: JwtService,
     private db: DbService,
     private capabilities: CapabilitiesService,
+    private directory: DirectoryService,
   ) {}
 
   @Get()
@@ -65,6 +69,65 @@ export class PluginsController {
   @RequireCaps('activate_plugins')
   list() {
     return this.plugins.list();
+  }
+
+  @Get('directory')
+  @UseGuards(JwtAuthGuard, CapabilitiesGuard)
+  @RequireCaps('activate_plugins')
+  browseDirectory(
+    @Query('kind') kind?: string,
+    @Query('q') q?: string,
+    @Query('tag') tag?: string,
+    @Query('force') force?: string,
+  ) {
+    return this.directory.browse({ kind, q, tag, force: force === '1' });
+  }
+
+  @Get('directory/settings')
+  @UseGuards(JwtAuthGuard, CapabilitiesGuard)
+  @RequireCaps('manage_network_options')
+  directorySettings() {
+    return this.directory.settings();
+  }
+
+  @Put('directory/settings')
+  @UseGuards(JwtAuthGuard, CapabilitiesGuard)
+  @RequireCaps('manage_network_options')
+  saveDirectorySettings(@Body() body: { registryUrl?: string }, @CurrentUser() user: JwtPayload) {
+    return this.directory.saveSettings(body ?? {}, user.sub);
+  }
+
+  /** Download + stage a registry package; commit stays a human action. */
+  @Post('directory/stage')
+  @UseGuards(JwtAuthGuard, CapabilitiesGuard)
+  @RequireCaps('activate_plugins')
+  stageFromDirectory(
+    @Body() body: { kind?: string; id?: string },
+    @CurrentUser() user: JwtPayload,
+  ) {
+    return this.directory.stageFromRegistry(body ?? {}, {
+      userId: user.sub,
+      siteId: currentSiteId(),
+    });
+  }
+
+  @Get('matrix')
+  @UseGuards(JwtAuthGuard, CapabilitiesGuard)
+  @RequireCaps('manage_network')
+  async pluginMatrix() {
+    return { rows: await this.plugins.activationMatrix() };
+  }
+
+  @Put('matrix/:id')
+  @UseGuards(JwtAuthGuard, CapabilitiesGuard)
+  @RequireCaps('manage_network')
+  setPluginMatrix(
+    @Param('id') id: string,
+    @Body() body: { siteId?: string; enabled?: boolean },
+  ) {
+    const enabled = body?.enabled === true;
+    if (!body?.siteId || body.siteId === '*') return this.plugins.setNetworkEnabled(id, enabled);
+    return this.plugins.setSiteEnabled(body.siteId, id, enabled);
   }
 
   @Get('hooks')
@@ -115,8 +178,14 @@ export class PluginsController {
     const rendered = await this.widgets.renderPublic();
     const head = await this.hooks.applyFilters('wp_head', [] as string[]);
     const footer = await this.hooks.applyFilters('wp_footer', [] as string[]);
+    const assets = this.registry.assetsForSite();
+    const assetTags = this.registry.assetTagsForSite();
     return {
-      assets: this.registry.assetsForSite(),
+      assets,
+      headAssets: assets.filter((asset) => asset.placement === 'head'),
+      footerAssets: assets.filter((asset) => asset.placement === 'footer'),
+      assetHeadHtml: assetTags.head,
+      assetFooterHtml: assetTags.footer,
       blocks: this.registry.blocksForEditor(),
       widgets: rendered.widgets,
       areas: rendered.areas,
@@ -140,7 +209,7 @@ export class PluginsController {
     }
     const registered = this.registry.assetFile(id, relative);
     if (!registered) throw new NotFoundException('Asset not found');
-    const root = resolve(process.cwd(), 'plugins', id);
+    const root = this.plugins.assetRoot(id);
     const target = resolve(root, normalize(relative));
     // Separator-safe containment (a sibling "plugin-evil" dir must not pass
     // a bare startsWith(root) check) and no symlink following.
@@ -158,11 +227,11 @@ export class PluginsController {
     const form = this.registry.form(id, formId);
     if (!form) throw new NotFoundException('Form not found');
     const source = body && typeof body === 'object' ? (body as Record<string, unknown>) : {};
-    const values: Record<string, string> = {};
-    for (const field of form.fields) {
-      const value = source[field.key];
-      if (typeof value !== 'string') continue;
-      values[field.key] = value.slice(0, field.type === 'textarea' ? 5000 : 500);
+    let values;
+    try {
+      values = validateAdminFieldValues(form.fields, source, { requireAll: true });
+    } catch (error) {
+      throw new BadRequestException(error instanceof Error ? error.message : 'Invalid form values');
     }
     return form.submit(values);
   }
@@ -329,6 +398,13 @@ export class PluginsController {
     return this.plugins.rollback(id);
   }
 
+  @Post('bulk')
+  @UseGuards(JwtAuthGuard, CapabilitiesGuard)
+  @RequireCaps('activate_plugins')
+  bulk(@Body() body: { action?: string; ids?: unknown }) {
+    return this.plugins.bulk(String(body?.action ?? ''), body?.ids);
+  }
+
   @Patch(':id/toggle')
   @UseGuards(JwtAuthGuard, CapabilitiesGuard)
   @RequireCaps('activate_plugins')
@@ -351,7 +427,32 @@ export class InstalledThemesController {
   // Public: the site needs to load runtime themes
   @Get('installed')
   list() {
-    return this.themes.list();
+    return this.themes.listWithMatrix();
+  }
+
+  @Get('matrix')
+  @UseGuards(JwtAuthGuard, CapabilitiesGuard)
+  @RequireCaps('manage_network')
+  async themeMatrix() {
+    return { rows: await this.themes.themeMatrix() };
+  }
+
+  @Put('matrix/:id')
+  @UseGuards(JwtAuthGuard, CapabilitiesGuard)
+  @RequireCaps('manage_network')
+  setThemeMatrix(
+    @Param('id') id: string,
+    @Body() body: { siteId?: string; enabled?: boolean },
+  ) {
+    return this.themes.setThemeEnabled(body?.siteId || '*', id, body?.enabled === true);
+  }
+
+  @Put('assign')
+  @UseGuards(JwtAuthGuard, CapabilitiesGuard)
+  @RequireCaps('manage_network')
+  assignTheme(@Body() body: { siteId?: string; themeId?: string }) {
+    if (!body?.siteId || !body?.themeId) throw new BadRequestException('siteId and themeId are required');
+    return this.themes.assignThemeToSite(body.siteId, body.themeId);
   }
 
   @Get('installed/:id')
@@ -405,6 +506,13 @@ export class InstalledThemesController {
   @UseInterceptors(zipUpload)
   upload(@UploadedFile() file: Express.Multer.File, @CurrentUser() user: JwtPayload) {
     return this.themes.install(file, { userId: user.sub, siteId: currentSiteId() });
+  }
+
+  @Post('installed/bulk')
+  @UseGuards(JwtAuthGuard, CapabilitiesGuard)
+  @RequireCaps('activate_plugins')
+  bulk(@Body() body: { action?: string; ids?: unknown }) {
+    return this.themes.bulkRemove(body?.action, body?.ids);
   }
 
   @Delete('installed/:id')

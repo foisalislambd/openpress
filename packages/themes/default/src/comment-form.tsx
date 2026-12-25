@@ -7,6 +7,8 @@ const API_URL = process.env.NEXT_PUBLIC_API_URL ?? 'http://localhost:4000';
 export function CommentForm({ contentId, closed }: { contentId: string; closed?: boolean }) {
   const [name, setName] = useState('');
   const [email, setEmail] = useState('');
+  const [website, setWebsite] = useState('');
+  const [notifyReply, setNotifyReply] = useState(false);
   const [body, setBody] = useState('');
   const [message, setMessage] = useState('');
   const [error, setError] = useState('');
@@ -52,6 +54,8 @@ export function CommentForm({ contentId, closed }: { contentId: string; closed?:
           contentId,
           guestName: signedIn ? undefined : name,
           guestEmail: signedIn ? undefined : email || undefined,
+          guestUrl: signedIn ? undefined : website || undefined,
+          notifyReply,
           body,
         }),
       });
@@ -93,6 +97,15 @@ export function CommentForm({ contentId, closed }: { contentId: string; closed?:
             className="w-full rounded border border-zinc-300 px-3 py-2 text-sm"
           />
           <input
+            type="url"
+            value={website}
+            onChange={(e) => setWebsite(e.target.value)}
+            placeholder="Website (optional)"
+            autoComplete="url"
+            aria-label="Website"
+            className="w-full rounded border border-zinc-300 px-3 py-2 text-sm"
+          />
+          <input
             type="email"
             value={email}
             onChange={(e) => setEmail(e.target.value)}
@@ -112,6 +125,14 @@ export function CommentForm({ contentId, closed }: { contentId: string; closed?:
         rows={4}
         className="w-full rounded border border-zinc-300 px-3 py-2 text-sm"
       />
+      <label className="flex items-center gap-2 text-sm text-zinc-600">
+        <input
+          type="checkbox"
+          checked={notifyReply}
+          onChange={(e) => setNotifyReply(e.target.checked)}
+        />
+        Email me when someone replies to my comment
+      </label>
       {error ? <p className="text-sm text-red-600">{error}</p> : null}
       {message ? <p className="text-sm text-emerald-700">{message}</p> : null}
       <button

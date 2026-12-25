@@ -3,6 +3,7 @@ import { permalinkDecision, templateCandidates } from '../cms/publishing';
 import { DbService } from '../db/db.service';
 import { SettingsService } from '../settings/settings.service';
 import { currentSiteId } from '../sites/site-context';
+import { permalinkBaseDecision } from '../settings/permalink-bases';
 
 @Controller('permalinks')
 export class PermalinksController {
@@ -16,7 +17,19 @@ export class PermalinksController {
     if (!path.startsWith('/') || path.includes('..') || path.includes('\\') || path.length > 512) return { action: 'none' };
     const settings = await this.settings.getAll();
     const structure = String(settings.permalinkStructure ?? '/%postname%/');
-    const slug = path.split('/').filter(Boolean).at(-1);
+    // Category/tag permalink bases: custom base rewrites to the built-in
+    // archive route; the built-in path redirects to the custom base.
+    const baseDecision = permalinkBaseDecision(path, {
+      categoryBase: settings.categoryBase,
+      tagBase: settings.tagBase,
+    });
+    if (baseDecision.action !== 'none') return baseDecision;
+    const segments = path.split('/').filter(Boolean);
+    // Rewrite bases (migration 020): /{base} = CPT archive,
+    // /{base}/{slug} = CPT single, /{taxonomyBase}/{term} = term archive.
+    const rewritten = await this.rewriteBaseDecision(segments);
+    if (rewritten) return rewritten;
+    const slug = segments.at(-1);
     if (!slug) return { action: 'none' };
     const row = await this.lookup(slug);
     return permalinkDecision(structure, path, row);
@@ -34,6 +47,45 @@ export class PermalinksController {
     return {
       templates: templateCandidates({ kind: safeKind, postType, slug, taxonomy, term }),
     };
+  }
+
+  private async rewriteBaseDecision(segments: string[]) {
+    if (segments.length < 1 || segments.length > 2) return null;
+    const [base, rest] = segments;
+    if (!/^[a-z0-9][a-z0-9-]{0,60}$/.test(base)) return null;
+    try {
+      const postType = await this.db.one<{ slug: string; hasArchive: boolean }>(
+        'SELECT slug, "hasArchive" FROM post_types WHERE "rewriteBase" = $1 AND public = true',
+        [base],
+      );
+      if (postType) {
+        if (!rest) {
+          return postType.hasArchive
+            ? { action: 'rewrite', slug: `archive/${postType.slug}` }
+            : { action: 'none' };
+        }
+        const item = await this.db.one<{ slug: string }>(
+          `SELECT slug FROM contents
+           WHERE slug = $1 AND "postType" = $2 AND "siteId" = $3
+             AND status = 'PUBLISHED' AND visibility = 'PUBLIC'`,
+          [rest, postType.slug, currentSiteId()],
+        );
+        return item ? { action: 'rewrite', slug: item.slug } : { action: 'none' };
+      }
+      if (rest) {
+        const taxonomy = await this.db.one<{ slug: string }>(
+          'SELECT slug FROM taxonomies WHERE "rewriteBase" = $1 AND public = true',
+          [base],
+        );
+        if (taxonomy) {
+          return { action: 'rewrite', slug: `taxonomy/${taxonomy.slug}/${rest}` };
+        }
+      }
+    } catch {
+      // Pre-migration database: rewrite bases simply do not resolve.
+      return null;
+    }
+    return null;
   }
 
   private lookup(slug: string) {
@@ -59,3 +111,4 @@ export class PermalinksController {
     );
   }
 }
+

@@ -141,6 +141,50 @@ export default function SettingsPage() {
             </td>
           </tr>
           <tr>
+            <th scope="row">Require Two-Factor Authentication</th>
+            <td>
+              {['ADMIN', 'EDITOR', 'AUTHOR', 'CONTRIBUTOR', 'SUBSCRIBER'].map((role) => {
+                const required = Array.isArray(settings.require2faRoles)
+                  ? (settings.require2faRoles as string[])
+                  : [];
+                return (
+                  <label key={role} className="mr-3 inline-flex items-center gap-1">
+                    <input
+                      type="checkbox"
+                      checked={required.includes(role)}
+                      onChange={(e) =>
+                        set({
+                          require2faRoles: e.target.checked
+                            ? [...required, role]
+                            : required.filter((item) => item !== role),
+                        })
+                      }
+                    />
+                    {role.charAt(0) + role.slice(1).toLowerCase()}
+                  </label>
+                );
+              })}
+              <p className="op-description">
+                Users in these roles must set up an authenticator app or passkey. They get a
+                grace period after first sign-in; the only administrator is warned but never
+                locked out.
+              </p>
+            </td>
+          </tr>
+          <tr>
+            <th scope="row">2FA Grace Period (days)</th>
+            <td>
+              <Input
+                aria-label="2FA grace period in days"
+                type="number"
+                min={0}
+                max={90}
+                value={Number(settings.require2faGraceDays ?? 7)}
+                onChange={(e) => set({ require2faGraceDays: Number(e.target.value) })}
+              />
+            </td>
+          </tr>
+          <tr>
             <th scope="row">New User Default Role</th>
             <td>
               <Select

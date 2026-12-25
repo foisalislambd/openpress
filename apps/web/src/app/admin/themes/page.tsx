@@ -5,6 +5,11 @@ import type { SiteSettings } from '@openpress/shared';
 import { api } from '@/lib/client-api';
 import { Button } from '@/components/ui';
 import { Notice, Screen } from '@/components/admin/screen';
+import { DirectoryBrowse } from '@/components/admin/directory-browse';
+import {
+  describeBulkResults,
+  type BulkItemResult,
+} from '@/components/admin/bulk-results';
 
 interface ThemeItem {
   id: string;
@@ -51,6 +56,8 @@ export default function ThemesPage() {
   const [error, setError] = useState('');
   const [message, setMessage] = useState('');
   const [review, setReview] = useState<StagedTheme | null>(null);
+  const [selected, setSelected] = useState<Set<string>>(new Set());
+  const [bulkNotice, setBulkNotice] = useState<{ kind: 'success' | 'warning' | 'error'; lines: string[] } | null>(null);
   const fileRef = useRef<HTMLInputElement>(null);
 
   const load = useCallback(() => {
@@ -170,6 +177,57 @@ export default function ThemesPage() {
     }
   }
 
+  // No bulk theme endpoint exists, so delete one by one over the existing
+  // DELETE and report a result per theme.
+  const deletable = themes.filter((theme) => !theme.builtIn);
+  const allSelected =
+    deletable.length > 0 && deletable.every((theme) => selected.has(theme.id));
+
+  function toggleSelected(id: string, checked: boolean) {
+    setSelected((prev) => {
+      const next = new Set(prev);
+      if (checked) next.add(id);
+      else next.delete(id);
+      return next;
+    });
+  }
+
+  async function bulkDelete() {
+    const ids = deletable.filter((theme) => selected.has(theme.id)).map((theme) => theme.id);
+    if (!ids.length) return;
+    if (!confirm(`Delete ${ids.length} theme${ids.length === 1 ? '' : 's'} permanently?`)) return;
+    setBusy(true);
+    setError('');
+    setMessage('');
+    setBulkNotice(null);
+    const results: BulkItemResult[] = [];
+    for (const id of ids) {
+      try {
+        await api(`/themes/installed/${encodeURIComponent(id)}`, { method: 'DELETE' });
+        results.push({ id, ok: true });
+      } catch (err) {
+        results.push({
+          id,
+          ok: false,
+          message: err instanceof Error ? err.message : 'Delete failed',
+        });
+      }
+    }
+    if (results.some((result) => result.ok && result.id === active)) {
+      try {
+        await activate('default');
+      } catch {
+        // activate() already surfaces the error; deleted themes stay deleted.
+      }
+    }
+    setBulkNotice(
+      describeBulkResults('Bulk delete', results, (id) => themes.find((t) => t.id === id)?.name ?? id),
+    );
+    setSelected(new Set(results.filter((result) => !result.ok).map((result) => result.id)));
+    setBusy(false);
+    load();
+  }
+
   return (
     <Screen title="Themes">
       <div className="op-tablenav">
@@ -191,6 +249,15 @@ export default function ThemesPage() {
       </p>
       {error ? <Notice kind="error">{error}</Notice> : null}
       {message ? <Notice kind="success">{message}</Notice> : null}
+      {bulkNotice ? (
+        <Notice kind={bulkNotice.kind}>
+          {bulkNotice.lines.map((line) => (
+            <span key={line} className="block">
+              {line}
+            </span>
+          ))}
+        </Notice>
+      ) : null}
       {review ? (
         <div className="op-postbox mb-4 max-w-xl">
           <h2 className="px-3 py-2">Review {review.manifest.name}</h2>
@@ -229,6 +296,32 @@ export default function ThemesPage() {
           </div>
         </div>
       ) : null}
+      <div className="op-tablenav mb-3 flex items-center gap-2">
+        <label className="flex items-center gap-2 text-[13px]">
+          <input
+            type="checkbox"
+            aria-label="Select all deletable themes"
+            checked={allSelected}
+            disabled={busy || deletable.length === 0}
+            ref={(el) => {
+              if (el) el.indeterminate = !allSelected && deletable.some((t) => selected.has(t.id));
+            }}
+            onChange={(e) =>
+              setSelected(e.target.checked ? new Set(deletable.map((t) => t.id)) : new Set())
+            }
+          />
+          Select all
+        </label>
+        <Button
+          type="button"
+          variant="secondary"
+          disabled={busy || selected.size === 0}
+          onClick={bulkDelete}
+        >
+          Delete selected
+        </Button>
+        <span className="text-[13px] text-[#646970]">{selected.size} selected</span>
+      </div>
       <div className="grid gap-4 sm:grid-cols-2 lg:grid-cols-3">
         {themes.map((t) => (
           <div key={t.id} className="op-theme-card">
@@ -236,6 +329,17 @@ export default function ThemesPage() {
               <span className="dashicons dashicons-admin-appearance" />
             </div>
             <div className="op-theme-meta">
+              <label className="mb-2 flex items-center gap-2 text-[13px] text-[#646970]">
+                <input
+                  type="checkbox"
+                  aria-label={`Select ${t.name}`}
+                  checked={selected.has(t.id)}
+                  disabled={busy || t.builtIn}
+                  title={t.builtIn ? 'Built-in themes cannot be deleted' : undefined}
+                  onChange={(e) => toggleSelected(t.id, e.target.checked)}
+                />
+                {t.builtIn ? 'Built-in theme (cannot be deleted)' : 'Select for bulk delete'}
+              </label>
               <h2>
                 {t.name}
                 {t.id === active ? <span className="ml-2 text-[#00a32a]">Active</span> : null}
@@ -260,6 +364,7 @@ export default function ThemesPage() {
           </div>
         ))}
       </div>
+      <DirectoryBrowse kind="theme" />
     </Screen>
   );
 }

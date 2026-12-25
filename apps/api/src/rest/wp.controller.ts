@@ -89,13 +89,17 @@ export class WpController {
       name: 'OpenPress',
       namespaces: ['wp/v2'],
       routes: {
+        '/wp/v2': `${host}/api/wp/v2`,
         '/wp/v2/posts': `${host}/api/wp/v2/posts`,
+        '/wp/v2/posts/(?P<id>[\\d]+)': `${host}/api/wp/v2/posts/:id`,
         '/wp/v2/pages': `${host}/api/wp/v2/pages`,
+        '/wp/v2/pages/(?P<id>[\\d]+)': `${host}/api/wp/v2/pages/:id`,
         '/wp/v2/media': `${host}/api/wp/v2/media`,
         '/wp/v2/categories': `${host}/api/wp/v2/categories`,
         '/wp/v2/tags': `${host}/api/wp/v2/tags`,
         '/wp/v2/comments': `${host}/api/wp/v2/comments`,
         '/wp/v2/users': `${host}/api/wp/v2/users`,
+        '/oembed/1.0/embed': `${host}/api/oembed`,
       },
     };
   }

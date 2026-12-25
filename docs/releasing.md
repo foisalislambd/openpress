@@ -6,7 +6,7 @@
 
 ```text
 <!-- The only version line is the current OpenPress release. Bump with pnpm release:bump. -->
-1.1.0
+1.2.0
 ```
 
 Rules the workflow enforces:
@@ -79,14 +79,14 @@ Stable `1.4.2` is tagged `1.4.2`, `1.4`, `1`, and `latest`. A prerelease is tagg
 Images carry OCI labels for the version, git revision, source repository, and license (`MIT` for the API, `MIT AND GPL-2.0-or-later` for the web image, which contains the Gutenberg icons). They are built with SBOM and provenance attestations and signed keylessly with cosign (`cosign verify ghcr.io/foisalislambd/openpress-api:X.Y.Z --certificate-identity-regexp 'https://github.com/foisalislambd/openpress/.*' --certificate-oidc-issuer https://token.actions.githubusercontent.com`). The web image is built with `NEXT_PUBLIC_API_URL=http://localhost:4000` baked in; rebuild it with a public API origin for a real domain (see [deployment.md](deployment.md)).
 
 ```bash
-docker pull ghcr.io/foisalislambd/openpress-api:1.1.0
-docker pull ghcr.io/foisalislambd/openpress-web:1.1.0
+docker pull ghcr.io/foisalislambd/openpress-api:1.2.0
+docker pull ghcr.io/foisalislambd/openpress-web:1.2.0
 ```
 
 Or, from a GitHub checkout, print a Compose file pinned to a version. This does not pull images and does not use npm:
 
 ```bash
-node packages/create-openpress/bin/create-openpress.mjs compose 1.1.0 > docker-compose.ghcr.yml
+node packages/create-openpress/bin/create-openpress.mjs compose 1.2.0 > docker-compose.ghcr.yml
 ```
 
 `npx create-openpress compose` is not available. `create-openpress` is not published.

@@ -1,5 +1,5 @@
 import { Body, Controller, Delete, Get, Param, Patch, Post, UseGuards } from '@nestjs/common';
-import { IsOptional, IsString, Matches } from 'class-validator';
+import { ArrayMaxSize, IsArray, IsOptional, IsString, Matches } from 'class-validator';
 import { JwtAuthGuard } from '../auth/jwt-auth.guard';
 import { CapabilitiesGuard, RequireCaps } from '../auth/capabilities.guard';
 import { WidgetsService } from './widgets.service';
@@ -18,6 +18,11 @@ class WidgetDto {
   @IsOptional()
   @IsString()
   text?: string;
+
+  @IsOptional()
+  @IsArray()
+  @ArrayMaxSize(200)
+  blocks?: unknown[];
 }
 
 class WidgetPatchDto {
@@ -28,6 +33,11 @@ class WidgetPatchDto {
   @IsOptional()
   @IsString()
   text?: string;
+
+  @IsOptional()
+  @IsArray()
+  @ArrayMaxSize(200)
+  blocks?: unknown[];
 
   @IsOptional()
   @Matches(/^[a-z][a-z0-9-]{0,30}$/)

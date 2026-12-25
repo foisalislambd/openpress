@@ -4,6 +4,8 @@ import { DbService } from '../db/db.service';
 import { newId } from '../db/ids';
 import { HooksService } from '../hooks/hooks.service';
 import { SettingsService } from '../settings/settings.service';
+import { decryptTotpSecret } from '../auth/totp';
+import { mailHtml } from '../p10/p10-helpers';
 
 @Injectable()
 export class MailService implements OnModuleInit {
@@ -31,39 +33,72 @@ export class MailService implements OnModuleInit {
     const nextSubject = typeof mail.subject === 'string' ? mail.subject : subject;
     const nextBody = typeof mail.text === 'string' ? mail.text : body;
     const id = newId();
+    const settings = await this.settings.getAll().catch(() => ({} as Record<string, unknown>));
+    const html = mailHtml({
+      siteTitle: String(settings.siteTitle ?? 'OpenPress'),
+      subject: nextSubject,
+      text: nextBody,
+    });
     await this.db.query(
       `INSERT INTO mail_queue (id, "toAddress", subject, body, status) VALUES ($1, $2, $3, $4, 'QUEUED')`,
       [id, nextTo, nextSubject, nextBody],
     );
-    const host = process.env.SMTP_HOST;
+    await this.db
+      .query(`UPDATE mail_queue SET html = $2 WHERE id = $1`, [id, html])
+      .catch(() => undefined);
+    // Settings UI wins over env; env remains the deploy-time fallback.
+    const host = String(settings.smtpHost || process.env.SMTP_HOST || '');
     if (!host || !nextTo) {
       return { id, status: 'QUEUED' as const };
     }
     try {
+      const user = String(settings.smtpUser || process.env.SMTP_USER || '');
+      let pass = process.env.SMTP_PASSWORD ?? '';
+      const enc = await this.db
+        .one<{ value: unknown }>(`SELECT value FROM settings WHERE key = 'smtpPasswordEnc'`)
+        .catch(() => null);
+      if (typeof enc?.value === 'string' && enc.value) {
+        try {
+          pass = decryptTotpSecret(
+            enc.value,
+            process.env.WEBHOOK_SECRET_KEY || process.env.JWT_SECRET || 'openpress-dev-secret',
+          );
+        } catch {
+          pass = '';
+        }
+      }
       const transport = nodemailer.createTransport({
         host,
-        port: Number(process.env.SMTP_PORT || 587),
-        secure: process.env.SMTP_SECURE === 'true',
+        port: Number(settings.smtpPort || process.env.SMTP_PORT || 587),
+        secure: settings.smtpSecure === true || process.env.SMTP_SECURE === 'true',
         connectionTimeout: 10_000,
         greetingTimeout: 10_000,
         socketTimeout: 15_000,
-        auth:
-          process.env.SMTP_USER && process.env.SMTP_PASSWORD
-            ? { user: process.env.SMTP_USER, pass: process.env.SMTP_PASSWORD }
-            : undefined,
+        auth: user && pass ? { user, pass } : undefined,
       });
+      const fromAddress = String(
+        settings.mailFromAddress || process.env.SMTP_FROM || user || 'openpress@localhost',
+      );
+      const fromName = String(settings.mailFromName ?? '').replace(/[<>"\r\n]/g, '').slice(0, 120);
       await transport.sendMail({
-        from: process.env.SMTP_FROM || process.env.SMTP_USER || 'openpress@localhost',
+        from: fromName ? `"${fromName}" <${fromAddress}>` : fromAddress,
         to: nextTo,
         subject: nextSubject,
         text: nextBody,
+        html,
       });
       await this.db.query(`UPDATE mail_queue SET status = 'SENT' WHERE id = $1`, [id]);
+      await this.db
+        .query(`UPDATE mail_queue SET "sentAt" = now() WHERE id = $1`, [id])
+        .catch(() => undefined);
       return { id, status: 'SENT' as const };
     } catch (error) {
       const message = error instanceof Error ? error.message : 'send failed';
       this.logger.warn(message);
       await this.db.query(`UPDATE mail_queue SET status = 'FAILED' WHERE id = $1`, [id]);
+      await this.db
+        .query(`UPDATE mail_queue SET error = $2 WHERE id = $1`, [id, message.slice(0, 1000)])
+        .catch(() => undefined);
       return { id, status: 'FAILED' as const };
     }
   }

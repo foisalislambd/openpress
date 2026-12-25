@@ -1,12 +1,13 @@
 'use client';
 
 import Link from 'next/link';
-import { FormEvent, useEffect, useState, useSyncExternalStore } from 'react';
+import { FormEvent, useEffect, useState } from 'react';
 import type { Comment, Content, Paginated, SiteSettings, User } from '@openpress/shared';
 import { api } from '@/lib/client-api';
 import { listItems } from '@/lib/paginated';
 import { fetchPendingCommentCount } from '@/components/admin/admin-bar';
-import { Notice } from '@/components/admin/screen';
+import { Notice, Screen } from '@/components/admin/screen';
+import { useUiPrefs } from '@/components/admin/user-prefs';
 
 type WidgetKey = 'glance' | 'activity' | 'draft';
 
@@ -25,9 +26,13 @@ export default function DashboardPage() {
   const [loadError, setLoadError] = useState('');
   const [theme, setTheme] = useState('default');
   const [user, setUser] = useState<User | null>(null);
-  const [screenOpen, setScreenOpen] = useState(false);
-  const welcome = useSyncExternalStore(subscribeWelcome, readWelcome, () => true);
-  const shown = useSyncExternalStore(subscribeWidgets, readWidgets, () => DEFAULT_WIDGETS);
+  const [prefs, updatePrefs] = useUiPrefs();
+  const welcome = prefs.dashboard.welcomeDismissed !== true;
+  const shown: Record<WidgetKey, boolean> = {
+    glance: prefs.dashboard.widgets.glance ?? DEFAULT_WIDGETS.glance,
+    activity: prefs.dashboard.widgets.activity ?? DEFAULT_WIDGETS.activity,
+    draft: prefs.dashboard.widgets.draft ?? DEFAULT_WIDGETS.draft,
+  };
 
   const [title, setTitle] = useState('');
   const [body, setBody] = useState('');
@@ -97,9 +102,7 @@ export default function DashboardPage() {
   }, []);
 
   function toggleWidget(key: WidgetKey) {
-    const next = { ...shown, [key]: !shown[key] };
-    localStorage.setItem('op_dashboard_widgets', JSON.stringify(next));
-    window.dispatchEvent(new Event('op-widgets'));
+    updatePrefs({ dashboard: { widgets: { [key]: !shown[key] } } });
   }
 
   async function saveDraft(event: FormEvent) {
@@ -147,27 +150,27 @@ export default function DashboardPage() {
   const canMedia = user?.role === 'ADMIN' || user?.role === 'EDITOR' || user?.role === 'AUTHOR';
 
   return (
-    <div>
-      <div className="mb-3 flex items-end justify-between gap-4">
-        <h1 className="text-[23px] font-normal leading-tight">Dashboard</h1>
-        <button
-          type="button"
-          aria-expanded={screenOpen}
-          onClick={() => setScreenOpen((open) => !open)}
-          className="border border-[#c3c4c7] bg-white px-2 py-1 text-[13px] text-[#3858e9] hover:border-[#3858e9]"
-        >
-          Screen Options
-        </button>
-      </div>
-
-      {loadError ? <Notice kind="error">{loadError}</Notice> : null}
-
-      {screenOpen ? (
-        <div className="mb-4 border border-[#c3c4c7] bg-white px-4 py-3 text-[13px]">
-          <p className="mb-2 font-semibold">Widgets</p>
-          <div className="flex flex-wrap gap-x-5 gap-y-2">
+    <Screen
+      title="Dashboard"
+      helpTabs={{
+        overview:
+          'At a Glance counts your content, Activity shows recent posts and comments, and Quick Draft saves a draft without opening the editor. Screen Options chooses which widgets show; the choice is saved to your account.',
+        shortcuts: [
+          { keys: 'Tab', action: 'Move through widgets and links' },
+          { keys: 'Enter', action: 'Open the focused link or save the quick draft' },
+        ],
+        links: [
+          { href: '/admin/posts/new', label: 'Write a post' },
+          { href: '/admin/comments', label: 'Moderate comments' },
+          { href: '/admin/settings', label: 'Site settings' },
+        ],
+      }}
+      options={
+        <div className="op-screen-options">
+          <fieldset>
+            <legend>Widgets</legend>
             {WIDGETS.map((widget) => (
-              <label key={widget.key} className="inline-flex items-center gap-2">
+              <label key={widget.key}>
                 <input
                   type="checkbox"
                   checked={shown[widget.key]}
@@ -176,8 +179,14 @@ export default function DashboardPage() {
                 {widget.label}
               </label>
             ))}
-          </div>
+          </fieldset>
         </div>
+      }
+    >
+      {loadError ? (
+        <Notice kind="error" onDismiss={() => setLoadError('')}>
+          {loadError}
+        </Notice>
       ) : null}
 
       {welcome ? (
@@ -190,10 +199,9 @@ export default function DashboardPage() {
             <button
               type="button"
               className="text-[13px] text-[#c3c4c7] hover:text-white"
-              onClick={() => {
-                localStorage.setItem('op_welcome_dismissed', '1');
-                window.dispatchEvent(new Event('op-welcome'));
-              }}
+              onClick={() =>
+                updatePrefs({ dashboard: { widgets: {}, welcomeDismissed: true } })
+              }
             >
               Dismiss
             </button>
@@ -406,7 +414,7 @@ export default function DashboardPage() {
           </Postbox>
         ) : null}
       </div>
-    </div>
+    </Screen>
   );
 }
 
@@ -415,46 +423,6 @@ const DEFAULT_WIDGETS: Record<WidgetKey, boolean> = {
   activity: true,
   draft: true,
 };
-
-let widgetsSnapshot = DEFAULT_WIDGETS;
-
-function readWidgets() {
-  try {
-    const stored = localStorage.getItem('op_dashboard_widgets');
-    if (!stored) return DEFAULT_WIDGETS;
-    const parsed = JSON.parse(stored) as Partial<Record<WidgetKey, boolean>>;
-    const next = {
-      glance: typeof parsed.glance === 'boolean' ? parsed.glance : DEFAULT_WIDGETS.glance,
-      activity: typeof parsed.activity === 'boolean' ? parsed.activity : DEFAULT_WIDGETS.activity,
-      draft: typeof parsed.draft === 'boolean' ? parsed.draft : DEFAULT_WIDGETS.draft,
-    };
-    if (
-      next.glance === widgetsSnapshot.glance &&
-      next.activity === widgetsSnapshot.activity &&
-      next.draft === widgetsSnapshot.draft
-    ) {
-      return widgetsSnapshot;
-    }
-    widgetsSnapshot = next;
-    return widgetsSnapshot;
-  } catch {
-    return DEFAULT_WIDGETS;
-  }
-}
-
-function subscribeWidgets(onStoreChange: () => void) {
-  window.addEventListener('op-widgets', onStoreChange);
-  return () => window.removeEventListener('op-widgets', onStoreChange);
-}
-
-function readWelcome() {
-  return localStorage.getItem('op_welcome_dismissed') !== '1';
-}
-
-function subscribeWelcome(onStoreChange: () => void) {
-  window.addEventListener('op-welcome', onStoreChange);
-  return () => window.removeEventListener('op-welcome', onStoreChange);
-}
 
 function Postbox({ title, children }: { title: string; children: React.ReactNode }) {
   return (

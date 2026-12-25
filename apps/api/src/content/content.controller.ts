@@ -22,6 +22,7 @@ import { CapabilitiesService } from '../auth/capabilities.service';
 import { serializeBlocks, validateBlocks } from '../blocks/block-document';
 import { JwtPayload } from '../auth/jwt.strategy';
 import { ContentService } from './content.service';
+import { sendPublicJson } from '../core/public-cache';
 import type { Request, Response } from 'express';
 import { readUnlockCookies, writeUnlockCookie } from '../auth/session-cookie';
 import { IsString, Matches } from 'class-validator';
@@ -55,19 +56,25 @@ export class ContentController {
     private caps: CapabilitiesService,
   ) {}
 
+  // Public GETs answer through sendPublicJson: anonymous responses are
+  // shared-cacheable with an ETag (304 on If-None-Match); credentialed or
+  // unlock requests stay private/no-store. @Res() without passthrough so
+  // Nest does not overwrite a 304 with its default 200.
   @Get('public')
-  publicList(@Query() query: QueryContentDto) {
-    return this.content.findAll(query, true);
+  async publicList(@Query() query: QueryContentDto, @Req() req: Request, @Res() res: Response) {
+    sendPublicJson(req, res, await this.content.findAll(query, true));
   }
 
   @Get('public/slug/:slug')
-  publicBySlug(
+  async publicBySlug(
     @Param('slug') slug: string,
     @Headers('x-openpress-unlock') unlock: string | undefined,
     @Req() req: Request,
+    @Res() res: Response,
   ) {
     // Header (SSR forwarding) or the httpOnly unlock cookie directly.
-    return this.content.findBySlug(slug, true, [unlock ?? '', ...readUnlockCookies(req)]);
+    const body = await this.content.findBySlug(slug, true, [unlock ?? '', ...readUnlockCookies(req)]);
+    sendPublicJson(req, res, body);
   }
 
   @Post('public/slug/:slug/unlock')
@@ -85,12 +92,14 @@ export class ContentController {
   }
 
   @Get('public/id/:id')
-  publicById(
+  async publicById(
     @Param('id') id: string,
     @Headers('x-openpress-unlock') unlock: string | undefined,
     @Req() req: Request,
+    @Res() res: Response,
   ) {
-    return this.content.findOne(id, true, [unlock ?? '', ...readUnlockCookies(req)]);
+    const body = await this.content.findOne(id, true, [unlock ?? '', ...readUnlockCookies(req)]);
+    sendPublicJson(req, res, body);
   }
 
   @Post('blocks/render')
@@ -115,6 +124,13 @@ export class ContentController {
     await this.assertLibrary(user);
     if (type !== 'POST' && type !== 'PAGE') throw new BadRequestException('Invalid content type');
     return this.content.tableMeta(type, user.sub, await this.content.viewerFor(user));
+  }
+
+  @Get('authors')
+  @UseGuards(JwtAuthGuard)
+  async authors(@Query('type') type: string | undefined, @CurrentUser() user: JwtPayload) {
+    await this.assertLibrary(user);
+    return this.content.listAuthors(user, type === 'PAGE' ? 'PAGE' : 'POST');
   }
 
   @Post('empty-trash')

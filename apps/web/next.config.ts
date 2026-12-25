@@ -28,7 +28,7 @@ const contentSecurityPolicy = [
   "style-src 'self' 'unsafe-inline'",
   `img-src 'self' data: blob: https: ${apiOrigin}`,
   `media-src 'self' blob: https: ${apiOrigin}`,
-  "font-src 'self' data:",
+  `font-src 'self' data: ${apiOrigin}`,
   `connect-src 'self' ${apiOrigin}`,
   `frame-src 'self' ${apiOrigin} https://www.youtube-nocookie.com https://player.vimeo.com`,
   "worker-src 'self' blob:",
@@ -73,7 +73,10 @@ const nextConfig: NextConfig = {
     return [
       { source: '/uploads/:path*', destination: `${api}/uploads/:path*` },
       { source: '/feed', destination: `${api}/api/feed` },
+      { source: '/feed/:path*', destination: `${api}/api/feed/:path*` },
       { source: '/sitemap.xml', destination: `${api}/api/sitemap.xml` },
+      { source: '/sitemaps/:path*', destination: `${api}/api/sitemaps/:path*` },
+      { source: '/oembed', destination: `${api}/api/oembed` },
     ];
   },
 };

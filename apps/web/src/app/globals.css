@@ -8,25 +8,140 @@ html:has(.op-login) body {
   background: #f0f0f0;
 }
 
-/* wp-admin chrome: 13px system UI, set on the shell so the public site stays unchanged. */
+/* Admin theme variables. Scoped to the admin shell (.op-admin) so the
+   public site is never affected. The shell sets data-admin-theme
+   (light/dark, resolved from the user's system/light/dark preference) and
+   data-admin-scheme (accent colour scheme) from per-user prefs. */
 .op-admin {
   --op-canvas: #f0f0f0;
+  --op-surface: #fff;
+  --op-surface-alt: #f6f7f7;
+  --op-text: #3c434a;
+  --op-heading: #1d2327;
+  --op-muted: #646970;
+  --op-faint: #50575e;
+  --op-border: #c3c4c7;
+  --op-border-soft: #dcdcde;
+  --op-input-border: #8c8f94;
   --op-menu: #1e1e1e;
   --op-submenu: #0c0c0c;
   --op-accent: #3858e9;
-  background: #f0f0f0;
-  color: #3c434a;
+  --op-accent-hover: #183ad6;
+  --op-accent-bg: #3858e9;
+  --op-accent-bg-hover: #2145e6;
+  --op-danger: #b32d2e;
+  background: var(--op-canvas);
+  color: var(--op-text);
   font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, Oxygen-Sans, Ubuntu, Cantarell, "Helvetica Neue", sans-serif;
   font-size: 13px;
+  color-scheme: light;
+}
+.op-admin[data-admin-scheme="ocean"] {
+  --op-menu: #0b2e3a;
+  --op-submenu: #06202a;
+  --op-accent: #0e7490;
+  --op-accent-hover: #155e75;
+  --op-accent-bg: #0e7490;
+  --op-accent-bg-hover: #155e75;
+}
+.op-admin[data-admin-scheme="forest"] {
+  --op-menu: #14261a;
+  --op-submenu: #0c1a11;
+  --op-accent: #1d7a3a;
+  --op-accent-hover: #145c2b;
+  --op-accent-bg: #1d7a3a;
+  --op-accent-bg-hover: #145c2b;
+}
+.op-admin[data-admin-scheme="plum"] {
+  --op-menu: #241631;
+  --op-submenu: #180e22;
+  --op-accent: #6d28d9;
+  --op-accent-hover: #5b21b6;
+  --op-accent-bg: #6d28d9;
+  --op-accent-bg-hover: #5b21b6;
+}
+/* Dark: canvas/surface/text flip; accents lighten for link contrast on
+   dark surfaces while filled buttons keep a deep accent for white text. */
+.op-admin[data-admin-theme="dark"] {
+  --op-canvas: #14171b;
+  --op-surface: #1e2228;
+  --op-surface-alt: #262b33;
+  --op-text: #d7dbe0;
+  --op-heading: #f2f4f6;
+  --op-muted: #a7adb6;
+  --op-faint: #b6bcc4;
+  --op-border: #3d434c;
+  --op-border-soft: #333943;
+  --op-input-border: #6b7280;
+  --op-menu: #101216;
+  --op-submenu: #090b0e;
+  --op-accent: #93a7ff;
+  --op-accent-hover: #b3c1ff;
+  --op-danger: #ff8589;
+  color-scheme: dark;
+}
+.op-admin[data-admin-theme="dark"][data-admin-scheme="ocean"] {
+  --op-menu: #08222c;
+  --op-accent: #4cc3e0;
+  --op-accent-hover: #7fd4ec;
+}
+.op-admin[data-admin-theme="dark"][data-admin-scheme="forest"] {
+  --op-menu: #0e1d13;
+  --op-accent: #5fce85;
+  --op-accent-hover: #8fe0aa;
+}
+.op-admin[data-admin-theme="dark"][data-admin-scheme="plum"] {
+  --op-menu: #1b1027;
+  --op-accent: #c09aff;
+  --op-accent-hover: #d3baff;
 }
 .op-admin :focus-visible {
-  outline: 2px solid #3858e9;
+  outline: 2px solid var(--op-accent);
   outline-offset: 1px;
 }
+/* Public site keyboard focus (admin has its own accent rule above). */
+:focus-visible {
+  outline: 2px solid #2271b1;
+  outline-offset: 2px;
+}
+/* Form controls follow the theme even where screens hard-code light
+   Tailwind colours (unlayered rules win over Tailwind's utility layer). */
+.op-admin input:not([type="checkbox"]):not([type="radio"]):not([type="file"]),
+.op-admin select,
+.op-admin textarea {
+  background-color: var(--op-surface);
+  color: var(--op-heading);
+  border-color: var(--op-input-border);
+}
+.op-admin[data-admin-theme="dark"] .bg-white { background-color: var(--op-surface); }
+.op-admin[data-admin-theme="dark"] .bg-\[\#f6f7f7\] { background-color: var(--op-surface-alt); }
+.op-admin[data-admin-theme="dark"] .bg-\[\#f0f0f0\] { background-color: var(--op-canvas); }
+.op-admin[data-admin-theme="dark"] .text-\[\#1d2327\],
+.op-admin[data-admin-theme="dark"] .text-\[\#2c3338\],
+.op-admin[data-admin-theme="dark"] .text-\[\#3c434a\] { color: var(--op-heading); }
+.op-admin[data-admin-theme="dark"] .text-\[\#646970\],
+.op-admin[data-admin-theme="dark"] .text-\[\#50575e\],
+.op-admin[data-admin-theme="dark"] .text-\[\#787c82\] { color: var(--op-muted); }
+.op-admin[data-admin-theme="dark"] .border-\[\#c3c4c7\] { border-color: var(--op-border); }
+.op-admin[data-admin-theme="dark"] .border-\[\#dcdcde\] { border-color: var(--op-border-soft); }
+.op-admin[data-admin-theme="dark"] .border-\[\#8c8f94\] { border-color: var(--op-input-border); }
+.op-admin[data-admin-theme="dark"] .text-\[\#b32d2e\] { color: var(--op-danger); }
+/* Accent-coloured utilities follow the chosen scheme in both modes. */
+.op-admin .text-\[\#3858e9\] { color: var(--op-accent); }
+.op-admin .hover\:text-\[\#183ad6\]:hover { color: var(--op-accent-hover); }
+.op-admin .border-\[\#3858e9\] { border-color: var(--op-accent-bg); }
+.op-admin .bg-\[\#3858e9\] { background-color: var(--op-accent-bg); }
+.op-admin .hover\:bg-\[\#3858e9\]:hover { background-color: var(--op-accent-bg); }
+.op-admin .hover\:bg-\[\#2145e6\]:hover { background-color: var(--op-accent-bg-hover); }
+.op-admin .hover\:border-\[\#2145e6\]:hover { border-color: var(--op-accent-bg-hover); }
+.op-admin .op-admin-menu { background-color: var(--op-menu); }
+.op-admin .op-submenu { background-color: var(--op-submenu); }
+.op-admin .op-menu a:hover,
+.op-admin .op-menu a.is-current { background-color: var(--op-accent-bg); }
 
 /* Screens inside the admin, matched to wp-admin/css (wrap, list tables, forms). */
 .op-screen {
-  color: #3c434a;
+  color: var(--op-text);
   font-size: 13px;
   line-height: 1.4;
 }
@@ -37,19 +152,19 @@ html:has(.op-login) body {
   font-size: 23px;
   font-weight: 400;
   line-height: 1.3;
-  color: #1d2327;
+  color: var(--op-heading);
 }
 .op-screen h2 {
   font-size: 14px;
   font-weight: 600;
-  color: #1d2327;
+  color: var(--op-heading);
 }
 .op-screen a {
-  color: #3858e9;
+  color: var(--op-accent);
   text-decoration: none;
 }
 .op-screen a:hover {
-  color: #183ad6;
+  color: var(--op-accent-hover);
 }
 .op-screen .op-title-action {
   display: inline-block;
@@ -58,18 +173,18 @@ html:has(.op-login) body {
   margin-left: 4px;
   padding: 0 12px;
   min-height: 32px;
-  border: 1px solid #3858e9;
+  border: 1px solid var(--op-accent-bg);
   border-radius: 2px;
-  background: #f6f7f7;
-  color: #3858e9;
+  background: var(--op-surface-alt);
+  color: var(--op-accent);
   font-size: 13px;
   font-weight: 500;
   line-height: 30px;
   text-decoration: none;
 }
 .op-screen .op-title-action:hover {
-  border-color: #2145e6;
-  color: #2145e6;
+  border-color: var(--op-accent-bg-hover);
+  color: var(--op-accent-hover);
 }
 .op-screen .op-header-end {
   height: 0;
@@ -93,18 +208,18 @@ html:has(.op-login) body {
 .op-screen .op-subsubsub li + li::before {
   content: "|";
   padding: 0 6px;
-  color: #c3c4c7;
+  color: var(--op-border);
 }
 .op-screen .op-subsubsub button {
   background: none;
   border: 0;
   padding: 0;
-  color: #3858e9;
+  color: var(--op-accent);
   cursor: pointer;
   font-size: 13px;
 }
 .op-screen .op-subsubsub button.is-current {
-  color: #1d2327;
+  color: var(--op-heading);
   font-weight: 600;
 }
 .op-screen .op-tablenav {
@@ -118,39 +233,39 @@ html:has(.op-login) body {
 .op-screen table.op-list {
   width: 100%;
   border-collapse: collapse;
-  background: #fff;
-  border: 1px solid #c3c4c7;
+  background: var(--op-surface);
+  border: 1px solid var(--op-border);
   box-shadow: none;
 }
 .op-screen table.op-list th {
   padding: 8px 10px;
-  border-bottom: 1px solid #c3c4c7;
+  border-bottom: 1px solid var(--op-border);
   font-size: 14px;
   font-weight: 400;
   text-align: left;
-  color: #2c3338;
+  color: var(--op-heading);
   text-transform: none;
   letter-spacing: 0;
-  background: #fff;
+  background: var(--op-surface);
 }
 .op-screen table.op-list td {
   padding: 8px 10px;
-  border-bottom: 1px solid #f0f0f0;
+  border-bottom: 1px solid var(--op-canvas);
   font-size: 13px;
   vertical-align: top;
 }
 .op-screen table.op-list tbody tr:nth-child(odd) {
-  background: #f6f7f7;
+  background: var(--op-surface-alt);
 }
 .op-screen table.op-list .op-row-title {
-  color: #3858e9;
+  color: var(--op-accent);
   font-size: 14px;
   font-weight: 600;
 }
 /* Opacity (not visibility/display) keeps row actions in the tab order so
    keyboard users can reach them; focus-within reveals them on tab. */
 .op-screen .op-row-actions {
-  color: #646970;
+  color: var(--op-muted);
   font-size: 13px;
   opacity: 0;
 }
@@ -166,25 +281,26 @@ html:has(.op-login) body {
 }
 .op-screen .op-row-actions > * + *::before {
   content: " | ";
-  color: #a7aaad;
+  color: var(--op-muted);
 }
 .op-screen .op-row-actions button,
 .op-screen .op-row-actions a {
   background: none;
   border: 0;
   padding: 0;
-  color: #3858e9;
+  color: var(--op-accent);
   cursor: pointer;
   font-size: 13px;
 }
 .op-screen .op-row-actions .is-delete {
-  color: #b32d2e;
+  color: var(--op-danger);
 }
 .op-screen .op-notice {
+  position: relative;
   margin: 5px 0 15px;
-  padding: 1px 12px;
-  background: #fff;
-  border: 1px solid #c3c4c7;
+  padding: 1px 38px 1px 12px;
+  background: var(--op-surface);
+  border: 1px solid var(--op-border);
   border-left-width: 4px;
   box-shadow: none;
 }
@@ -206,7 +322,7 @@ html:has(.op-login) body {
   vertical-align: top;
   font-weight: 400;
   font-size: 14px;
-  color: #1d2327;
+  color: var(--op-heading);
 }
 .op-screen table.op-form td {
   padding: 12px 10px;
@@ -214,7 +330,7 @@ html:has(.op-login) body {
 }
 .op-screen .op-description {
   margin: 4px 0 0;
-  color: #646970;
+  color: var(--op-muted);
   font-style: italic;
 }
 .op-login {
@@ -325,7 +441,7 @@ html:has(.op-login) body {
 }
 
 .op-screen .op-status {
-  color: #646970;
+  color: var(--op-muted);
   font-weight: 400;
 }
 .op-screen table.op-list th.op-cb,
@@ -339,7 +455,7 @@ html:has(.op-login) body {
   text-align: center;
 }
 .op-screen table.op-list tfoot th {
-  border-top: 1px solid #c3c4c7;
+  border-top: 1px solid var(--op-border);
   border-bottom: 0;
 }
 .op-bulk {
@@ -355,14 +471,14 @@ html:has(.op-login) body {
   width: 200px;
 }
 .op-postbox {
-  border: 1px solid #c3c4c7;
-  background: #fff;
+  border: 1px solid var(--op-border);
+  background: var(--op-surface);
   box-shadow: none;
 }
 .op-postbox h2 {
   margin: 0;
-  border-bottom: 1px solid #c3c4c7;
-  background: #f6f7f7;
+  border-bottom: 1px solid var(--op-border);
+  background: var(--op-surface-alt);
   font-size: 14px;
   font-weight: 600;
 }
@@ -374,7 +490,7 @@ html:has(.op-login) body {
   padding: 8px 12px;
   border: 0;
   background: transparent;
-  color: #1d2327;
+  color: var(--op-heading);
   font-size: 14px;
   font-weight: 600;
   text-align: left;
@@ -382,8 +498,8 @@ html:has(.op-login) body {
 }
 .op-welcome {
   margin: 16px 0;
-  border: 1px solid #c3c4c7;
-  background: #fff;
+  border: 1px solid var(--op-border);
+  background: var(--op-surface);
   box-shadow: none;
 }
 .op-welcome-header {
@@ -431,7 +547,7 @@ html:has(.op-login) body {
   height: 16px;
   margin-right: 4px;
   font-size: 16px;
-  color: #646970;
+  color: var(--op-muted);
   vertical-align: text-bottom;
 }
 .op-editor-bar {
@@ -443,8 +559,8 @@ html:has(.op-login) body {
   gap: 12px;
   margin: 0 -20px 12px;
   padding: 8px 20px;
-  background: #fff;
-  border-bottom: 1px solid #dcdcde;
+  background: var(--op-surface);
+  border-bottom: 1px solid var(--op-border-soft);
 }
 .op-screen-meta {
   float: right;
@@ -503,7 +619,7 @@ html:has(.op-login) body {
   gap: 8px;
 }
 .op-list tr.is-inline td {
-  background: #f6f7f7;
+  background: var(--op-surface-alt);
 }
 .op-filters {
   display: flex;
@@ -512,10 +628,10 @@ html:has(.op-login) body {
   gap: 6px;
 }
 .op-screen-meta > button {
-  border: 1px solid #c3c4c7;
-  background: #fff;
+  border: 1px solid var(--op-border);
+  background: var(--op-surface);
   padding: 4px 8px;
-  color: #3c434a;
+  color: var(--op-text);
   font-size: 13px;
   cursor: pointer;
 }
@@ -525,30 +641,30 @@ html:has(.op-login) body {
 .op-screen-panel {
   clear: both;
   margin: 0 0 12px;
-  border: 1px solid #c3c4c7;
-  background: #fff;
+  border: 1px solid var(--op-border);
+  background: var(--op-surface);
   padding: 8px 16px 16px;
 }
 .op-dropzone {
   margin: 12px 0;
   padding: 48px 16px;
-  border: 2px dashed #c3c4c7;
-  background: #fff;
+  border: 2px dashed var(--op-border);
+  background: var(--op-surface);
   text-align: center;
 }
 .op-dropzone.is-over {
-  border-color: #3858e9;
+  border-color: var(--op-accent);
   background: rgba(56, 88, 233, 0.08);
 }
 .op-dropzone p {
   margin: 0 0 12px;
   font-size: 20px;
-  color: #1d2327;
+  color: var(--op-heading);
 }
 .op-theme-card {
   position: relative;
-  border: 1px solid #c3c4c7;
-  background: #fff;
+  border: 1px solid var(--op-border);
+  background: var(--op-surface);
   box-shadow: none;
 }
 .op-theme-shot {
@@ -577,8 +693,8 @@ html:has(.op-login) body {
   align-items: center;
   margin: 0 0 16px;
   padding: 16px;
-  border: 1px solid #c3c4c7;
-  background: #fff;
+  border: 1px solid var(--op-border);
+  background: var(--op-surface);
 }
 .op-health-mark {
   display: grid;
@@ -619,21 +735,21 @@ html:has(.op-login) body {
 .op-media-mode button,
 .op-media-pager button,
 .op-media-pager select {
-  border: 1px solid #8c8f94;
-  background: #fff;
+  border: 1px solid var(--op-input-border);
+  background: var(--op-surface);
   padding: 2px 8px;
   font-size: 13px;
 }
 .op-media-mode button.is-current {
-  background: #1d2327;
-  color: #fff;
-  border-color: #1d2327;
+  background: var(--op-heading);
+  color: var(--op-canvas);
+  border-color: var(--op-heading);
 }
 .op-media-pager {
   display: flex;
   align-items: center;
   gap: 6px;
-  color: #50575e;
+  color: var(--op-faint);
   font-size: 13px;
 }
 .op-media-file {
@@ -645,7 +761,7 @@ html:has(.op-login) body {
   width: 60px;
   height: 60px;
   object-fit: cover;
-  background: #f0f0f0;
+  background: var(--op-canvas);
 }
 .op-media-check {
   position: absolute;
@@ -662,8 +778,8 @@ html:has(.op-login) body {
   position: relative;
   aspect-ratio: 1;
   overflow: hidden;
-  border: 1px solid #c3c4c7;
-  background: #f0f0f0;
+  border: 1px solid var(--op-border);
+  background: var(--op-canvas);
 }
 .op-media-tile img {
   width: 100%;
@@ -695,6 +811,122 @@ html:has(.op-login) body {
   color: #fff;
   cursor: pointer;
 }
+
+/* Dismissible notices, help tabs, sortable headers, reorder buttons. */
+.op-notice-dismiss {
+  position: absolute;
+  top: 2px;
+  right: 4px;
+  border: 0;
+  background: none;
+  padding: 4px 8px;
+  color: var(--op-muted);
+  font-size: 16px;
+  line-height: 1;
+  cursor: pointer;
+}
+.op-notice-dismiss:hover { color: var(--op-heading); }
+.op-notice-action {
+  border: 0;
+  background: none;
+  padding: 0;
+  color: var(--op-accent);
+  font-size: 13px;
+  font-weight: 600;
+  cursor: pointer;
+  text-decoration: underline;
+}
+.op-notice-action:disabled { opacity: 0.6; cursor: wait; }
+.op-help-tabs {
+  display: flex;
+  gap: 4px;
+  margin-bottom: 10px;
+  border-bottom: 1px solid var(--op-border);
+}
+.op-help-tabs [role="tab"] {
+  border: 1px solid transparent;
+  border-bottom: 0;
+  background: none;
+  padding: 6px 12px;
+  color: var(--op-accent);
+  font-size: 13px;
+  cursor: pointer;
+}
+.op-help-tabs [role="tab"].is-current {
+  border-color: var(--op-border);
+  background: var(--op-surface);
+  color: var(--op-heading);
+  font-weight: 600;
+  margin-bottom: -1px;
+}
+.op-help-shortcuts th {
+  padding: 3px 16px 3px 0;
+  text-align: left;
+  font-weight: 400;
+  white-space: nowrap;
+}
+.op-help-shortcuts td { padding: 3px 0; }
+.op-help-shortcuts kbd {
+  border: 1px solid var(--op-border);
+  border-bottom-width: 2px;
+  border-radius: 3px;
+  background: var(--op-surface-alt);
+  padding: 0 5px;
+  font-family: inherit;
+  font-size: 12px;
+}
+.op-help-links { margin: 0; padding-left: 18px; }
+.op-help-links li { margin: 4px 0; }
+.op-sort-button {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  border: 0;
+  background: none;
+  padding: 0;
+  color: inherit;
+  font: inherit;
+  cursor: pointer;
+}
+.op-sort-button:hover { color: var(--op-accent); }
+.op-sort-arrow { font-size: 11px; color: var(--op-muted); }
+th[aria-sort] .op-sort-arrow { color: var(--op-accent); font-weight: 700; }
+.op-move-buttons { display: inline-flex; gap: 2px; }
+.op-move-buttons button {
+  border: 1px solid var(--op-border);
+  background: var(--op-surface);
+  color: var(--op-text);
+  padding: 1px 7px;
+  font-size: 12px;
+  line-height: 1.5;
+  cursor: pointer;
+}
+.op-move-buttons button:hover:not(:disabled) {
+  border-color: var(--op-accent);
+  color: var(--op-accent);
+}
+.op-move-buttons button:disabled { opacity: 0.4; cursor: default; }
+.op-theme-controls {
+  border-top: 1px solid rgba(255, 255, 255, 0.1);
+  padding: 8px;
+  display: grid;
+  gap: 6px;
+}
+.op-theme-controls button,
+.op-theme-controls select {
+  width: 100%;
+  border: 1px solid rgba(255, 255, 255, 0.25);
+  background: transparent;
+  color: #f0f0f0;
+  padding: 4px 6px;
+  font-size: 12px;
+  text-align: left;
+  cursor: pointer;
+}
+.op-theme-controls select option { color: #1d2327; }
+.op-theme-controls.is-folded { padding: 4px; }
+.op-theme-controls.is-folded button { text-align: center; padding: 4px 0; }
+
 @source "../../../../packages/themes";
 
 /* Rendered block content ("prose") styles used by themes */

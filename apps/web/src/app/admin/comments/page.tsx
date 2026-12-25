@@ -5,7 +5,9 @@ import type { Comment } from '@openpress/shared';
 import { api } from '@/lib/client-api';
 import { normalizePage } from '@/lib/paginated';
 import { Button, Select } from '@/components/ui';
-import { Notice, Screen } from '@/components/admin/screen';
+import { Notice, Screen, SortableHeader } from '@/components/admin/screen';
+import { useScreenPrefs } from '@/components/admin/user-prefs';
+import { sanitizePerPage, sanitizeSort, type SortState } from '@/lib/admin-prefs';
 import { invalidatePendingCommentCount } from '@/components/admin/admin-bar';
 
 const FILTERS = [
@@ -16,15 +18,22 @@ const FILTERS = [
   { value: 'TRASHED', label: 'Trash' },
 ];
 
-const PAGE_SIZE = 50;
 
 export default function CommentsPage() {
+  const [screenPrefs, setScreenPrefs] = useScreenPrefs('comments');
+  const pageSize = sanitizePerPage(screenPrefs.perPage, 50);
+  const sort = sanitizeSort(screenPrefs.sort, { orderby: 'date', order: 'desc' });
+  const [notice, setNotice] = useState<{ message: string; undo?: () => Promise<void> } | null>(
+    null,
+  );
   const [comments, setComments] = useState<Comment[]>([]);
   const [filter, setFilter] = useState('');
   const [selected, setSelected] = useState<string[]>([]);
   const [bulk, setBulk] = useState('APPROVED');
   const [replyTo, setReplyTo] = useState<string | null>(null);
   const [reply, setReply] = useState('');
+  const [editId, setEditId] = useState<string | null>(null);
+  const [editBody, setEditBody] = useState('');
   const [error, setError] = useState('');
   const [page, setPage] = useState(1);
   // Counts learned from each load. Expected API shape is the shared
@@ -36,11 +45,16 @@ export default function CommentsPage() {
 
   const load = useCallback(
     (keepError = '') => {
-      const params = new URLSearchParams({ page: String(page), perPage: String(PAGE_SIZE) });
+      const params = new URLSearchParams({
+        page: String(page),
+        perPage: String(pageSize),
+        orderby: sort.orderby,
+        order: sort.order,
+      });
       if (filter) params.set('status', filter);
       api<unknown>(`/comments?${params.toString()}`)
         .then((data) => {
-          const result = normalizePage<Comment>(data, PAGE_SIZE);
+          const result = normalizePage<Comment>(data, pageSize);
           setComments(result.items);
           setServerTotal(result.serverPaged ? result.total : null);
           setServerTotalPages(result.totalPages);
@@ -67,7 +81,7 @@ export default function CommentsPage() {
           setError(err instanceof Error ? err.message : 'Could not load comments');
         });
     },
-    [filter, page],
+    [filter, page, pageSize, sort.orderby, sort.order],
   );
 
   useEffect(load, [load]);
@@ -76,25 +90,41 @@ export default function CommentsPage() {
   const totalPages =
     serverTotal !== null
       ? serverTotalPages
-      : Math.max(1, Math.ceil(comments.length / PAGE_SIZE));
+      : Math.max(1, Math.ceil(comments.length / pageSize));
   const safePage = Math.min(page, totalPages);
   const visible =
     serverTotal !== null
       ? comments
-      : comments.slice((safePage - 1) * PAGE_SIZE, safePage * PAGE_SIZE);
+      : comments.slice((safePage - 1) * pageSize, safePage * pageSize);
   const byId = useMemo(
     () => new Map(comments.map((comment) => [comment.id, comment])),
     [comments],
   );
 
-  async function setStatus(id: string, status: string) {
+  async function patchStatus(id: string, status: string) {
+    await api(`/comments/${encodeURIComponent(id)}/status`, {
+      method: 'PATCH',
+      body: JSON.stringify({ status }),
+    });
+  }
+
+  async function setStatus(id: string, status: string, previous?: string) {
     setError('');
     try {
-      await api(`/comments/${encodeURIComponent(id)}/status`, {
-        method: 'PATCH',
-        body: JSON.stringify({ status }),
-      });
+      await patchStatus(id, status);
       invalidatePendingCommentCount();
+      if ((status === 'TRASHED' || status === 'SPAM') && previous && previous !== status) {
+        setNotice({
+          message:
+            status === 'TRASHED' ? '1 comment moved to the Trash.' : '1 comment marked as spam.',
+          undo: async () => {
+            await patchStatus(id, previous);
+            invalidatePendingCommentCount();
+            setNotice({ message: '1 comment restored.' });
+            load();
+          },
+        });
+      }
       load();
     } catch (err) {
       setError(err instanceof Error ? err.message : 'Could not update the comment');
@@ -117,22 +147,42 @@ export default function CommentsPage() {
     if (selected.length === 0) return;
     if (bulk === 'DELETE' && !confirm(`Delete ${selected.length} comment(s) permanently?`)) return;
     setError('');
+    const previous = comments
+      .filter((comment) => selected.includes(comment.id))
+      .map((comment) => ({ id: comment.id, status: comment.status }));
     try {
       await Promise.all(
         selected.map((id) =>
           bulk === 'DELETE'
             ? api(`/comments/${encodeURIComponent(id)}`, { method: 'DELETE' })
-            : api(`/comments/${encodeURIComponent(id)}/status`, {
-                method: 'PATCH',
-                body: JSON.stringify({ status: bulk }),
-              }),
+            : patchStatus(id, bulk),
         ),
       );
       invalidatePendingCommentCount();
+      if (bulk === 'TRASHED' || bulk === 'SPAM') {
+        setNotice({
+          message: `${previous.length} comment${previous.length === 1 ? '' : 's'} ${
+            bulk === 'TRASHED' ? 'moved to the Trash' : 'marked as spam'
+          }.`,
+          undo: async () => {
+            await Promise.all(previous.map(({ id, status }) => patchStatus(id, status)));
+            invalidatePendingCommentCount();
+            setNotice({
+              message: `${previous.length} comment${previous.length === 1 ? '' : 's'} restored.`,
+            });
+            load();
+          },
+        });
+      }
       load();
     } catch (err) {
       load(err instanceof Error ? err.message : 'Bulk action failed');
     }
+  }
+
+  function applySort(next: SortState) {
+    setScreenPrefs({ sort: next });
+    setPage(1);
   }
 
   const pager =
@@ -163,9 +213,69 @@ export default function CommentsPage() {
   return (
     <Screen
       title="Comments"
-      help="Approve comments before they show on the site. Spam and trash stay out of the public list."
+      helpTabs={{
+        overview:
+          'Approve comments before they show on the site. Spam and trash stay out of the public list, and moving a comment there shows an Undo notice. Click a column heading to sort. Your sort and page size are saved to your account.',
+        shortcuts: [
+          { keys: 'Tab', action: 'Move through filters, row actions, and pagination' },
+          { keys: 'Space', action: 'Select or deselect the focused comment checkbox' },
+          { keys: 'Enter', action: 'Activate the focused column sort or row action' },
+        ],
+        links: [
+          { href: '/admin/settings/discussion', label: 'Discussion Settings' },
+          { href: '/admin/posts', label: 'Posts' },
+        ],
+      }}
+      options={
+        <div className="op-screen-options">
+          <div>
+            <label htmlFor="op-comments-per-page">Number of items per page</label>{' '}
+            <select
+              id="op-comments-per-page"
+              value={pageSize}
+              onChange={(event) => {
+                setScreenPrefs({ perPage: Number(event.target.value) });
+                setPage(1);
+              }}
+            >
+              {[20, 50, 100].map((count) => (
+                <option key={count} value={count}>
+                  {count}
+                </option>
+              ))}
+            </select>
+          </div>
+        </div>
+      }
     >
-      {error ? <Notice kind="error">{error}</Notice> : null}
+      {notice ? (
+        <Notice
+          kind="success"
+          onDismiss={() => setNotice(null)}
+          action={
+            notice.undo
+              ? {
+                  label: 'Undo',
+                  onClick: async () => {
+                    try {
+                      await notice.undo?.();
+                    } catch (err) {
+                      setError(err instanceof Error ? err.message : 'Undo failed');
+                      throw err;
+                    }
+                  },
+                }
+              : undefined
+          }
+        >
+          {notice.message}
+        </Notice>
+      ) : null}
+      {error ? (
+        <Notice kind="error" onDismiss={() => setError('')}>
+          {error}
+        </Notice>
+      ) : null}
       <ul className="op-subsubsub">
         {FILTERS.map((item) => (
           <li key={item.value || 'all'}>
@@ -216,10 +326,10 @@ export default function CommentsPage() {
                 onChange={(e) => setSelected(e.target.checked ? visible.map((comment) => comment.id) : [])}
               />
             </th>
-            <th>Author</th>
+            <SortableHeader label="Author" field="author" sort={sort} onSort={applySort} />
             <th>Comment</th>
-            <th>In response to</th>
-            <th>Submitted on</th>
+            <SortableHeader label="In response to" field="content" sort={sort} onSort={applySort} />
+            <SortableHeader label="Submitted on" field="date" sort={sort} onSort={applySort} firstOrder="desc" />
           </tr>
         </thead>
         <tbody>
@@ -260,6 +370,16 @@ export default function CommentsPage() {
                   <div className="op-row-actions">
                     <button type="button" onClick={() => setReplyTo(comment.id)}>Reply</button>
                     {' | '}
+                    <button
+                      type="button"
+                      onClick={() => {
+                        setEditId(comment.id);
+                        setEditBody(comment.body);
+                      }}
+                    >
+                      Edit
+                    </button>
+                    {' | '}
                     {comment.status === 'APPROVED' ? (
                       <button type="button" onClick={() => setStatus(comment.id, 'PENDING')}>
                         Unapprove
@@ -272,7 +392,7 @@ export default function CommentsPage() {
                     {' | '}
                     {comment.status !== 'SPAM' ? (
                       <>
-                        <button type="button" onClick={() => setStatus(comment.id, 'SPAM')}>
+                        <button type="button" onClick={() => setStatus(comment.id, 'SPAM', comment.status)}>
                           Spam
                         </button>
                         {' | '}
@@ -280,7 +400,7 @@ export default function CommentsPage() {
                     ) : null}
                     {comment.status !== 'TRASHED' ? (
                       <>
-                        <button type="button" onClick={() => setStatus(comment.id, 'TRASHED')}>
+                        <button type="button" onClick={() => setStatus(comment.id, 'TRASHED', comment.status)}>
                           Trash
                         </button>
                         {' | '}
@@ -329,6 +449,41 @@ export default function CommentsPage() {
         </span>
         {pager}
       </div>
+      {editId ? (
+        <form
+          className="op-postbox mt-4 p-3"
+          onSubmit={async (event) => {
+            event.preventDefault();
+            if (!editBody.trim()) return;
+            setError('');
+            try {
+              await api(`/comments/${encodeURIComponent(editId)}`, {
+                method: 'PATCH',
+                body: JSON.stringify({ body: editBody.trim() }),
+              });
+              setEditId(null);
+              setEditBody('');
+              load();
+            } catch (err) {
+              setError(err instanceof Error ? err.message : 'Could not edit the comment');
+            }
+          }}
+        >
+          <label className="block text-[13px]">
+            Edit comment
+            <textarea
+              className="mt-1 w-full border border-[#8c8f94] p-2"
+              rows={3}
+              value={editBody}
+              onChange={(event) => setEditBody(event.target.value)}
+            />
+          </label>
+          <Button type="submit" className="mt-2">Save comment</Button>{' '}
+          <Button type="button" variant="secondary" className="mt-2" onClick={() => setEditId(null)}>
+            Cancel
+          </Button>
+        </form>
+      ) : null}
       {replyTo ? (
         <form
           className="op-postbox mt-4 p-3"
@@ -338,9 +493,9 @@ export default function CommentsPage() {
             if (!target || !reply.trim()) return;
             setError('');
             try {
-              await api('/comments', {
+              await api(`/comments/${encodeURIComponent(target.id)}/reply`, {
                 method: 'POST',
-                body: JSON.stringify({ contentId: target.contentId, parentId: target.id, body: reply.trim() }),
+                body: JSON.stringify({ body: reply.trim() }),
               });
               setReply('');
               setReplyTo(null);

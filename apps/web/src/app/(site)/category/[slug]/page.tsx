@@ -1,7 +1,7 @@
 import type { Metadata } from 'next';
 import { getPublicCategories, getPublicPosts, getSettings } from '@/lib/api';
 import { notFound } from 'next/navigation';
-import { resolveTheme } from '@/lib/themes';
+import { resolveThemeFor } from '@/lib/themes';
 import { renderTemplate } from '@/lib/templates';
 
 function prettifySlug(slug: string): string {
@@ -34,7 +34,13 @@ export async function generateMetadata({
   } catch (error) {
     console.error(`Category metadata lookup failed for "${slug}":`, error);
   }
-  const canonical = `/category/${encodeURIComponent(slug)}`;
+  const settings = await getSettings().catch(() => null);
+  const configuredBase = settings?.categoryBase;
+  const base =
+    typeof configuredBase === 'string' && /^[a-z0-9][a-z0-9-]{0,60}$/.test(configuredBase)
+      ? configuredBase
+      : 'category';
+  const canonical = `/${base}/${encodeURIComponent(slug)}`;
   return {
     title: `Category: ${name}`,
     alternates: { canonical },
@@ -52,7 +58,7 @@ export default async function CategoryPage({
   const { slug } = await params;
   const { page } = await searchParams;
   const settings = await getSettings();
-  const theme = await resolveTheme(settings.activeTheme);
+  const theme = await resolveThemeFor(settings);
   // Unknown term is a real 404; API-down throws to the error boundary
   // instead of a soft-404 200 page with zero posts.
   const terms = await getPublicCategories();
@@ -67,6 +73,11 @@ export default async function CategoryPage({
     settings,
     title: `Category: ${knownTerm.name || prettifySlug(slug)}`,
     posts,
-    paginationBasePath: `/category/${encodeURIComponent(slug)}`,
+    paginationBasePath: `/${
+      typeof settings.categoryBase === 'string' &&
+      /^[a-z0-9][a-z0-9-]{0,60}$/.test(settings.categoryBase)
+        ? settings.categoryBase
+        : 'category'
+    }/${encodeURIComponent(slug)}`,
   });
 }

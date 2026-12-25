@@ -12,6 +12,7 @@ import {
 } from '@nestjs/common';
 import { Request } from 'express';
 import {
+  IsBoolean,
   IsEmail,
   IsIn,
   IsOptional,
@@ -28,6 +29,8 @@ import { unlockSecret, verifyUnlock } from '../content/visibility';
 import { readUnlockCookies } from '../auth/session-cookie';
 import { currentSiteId } from '../sites/site-context';
 import { JwtAuthGuard } from '../auth/jwt-auth.guard';
+import { CurrentUser } from '../auth/current-user.decorator';
+import { JwtPayload } from '../auth/jwt.strategy';
 import { CapabilitiesGuard, RequireCaps } from '../auth/capabilities.guard';
 import { CommentsService } from './comments.service';
 
@@ -53,6 +56,41 @@ class CreateCommentDto {
   @IsOptional()
   @IsString()
   parentId?: string;
+
+  @IsOptional()
+  @IsString()
+  @MaxLength(500)
+  guestUrl?: string;
+
+  /** Opt-in reply notification email. */
+  @IsOptional()
+  @IsBoolean()
+  notifyReply?: boolean;
+}
+
+class EditCommentDto {
+  @IsOptional()
+  @IsString()
+  @MinLength(1)
+  @MaxLength(5000)
+  body?: string;
+
+  @IsOptional()
+  @IsString()
+  @MaxLength(100)
+  guestName?: string;
+
+  @IsOptional()
+  @IsEmail()
+  @MaxLength(254)
+  guestEmail?: string;
+}
+
+class ReplyCommentDto {
+  @IsString()
+  @MinLength(1)
+  @MaxLength(5000)
+  body: string;
 }
 
 class SetStatusDto {
@@ -71,8 +109,17 @@ export class CommentsController {
 
   // Public: approved comments for one piece of content
   @Get('content/:contentId')
-  forContent(@Param('contentId') contentId: string) {
-    return this.comments.findForContent(contentId);
+  forContent(
+    @Param('contentId') contentId: string,
+    @Query('page') page?: string,
+    @Query('perPage') perPage?: string,
+    @Query('order') order?: string,
+  ) {
+    return this.comments.findForContent(contentId, {
+      page: page === undefined ? undefined : Number(page),
+      perPage: perPage === undefined ? undefined : Number(perPage),
+      order,
+    });
   }
 
   // Public: guests can submit (goes to moderation). Stricter rate limit.
@@ -120,12 +167,15 @@ export class CommentsController {
     @Query('perPage') perPage?: string,
     @Query('search') search?: string,
     @Query('limit') limit?: string,
+    @Query('orderby') orderby?: string,
+    @Query('orderBy') orderBy?: string,
+    @Query('order') order?: string,
   ) {
     // ?limit=N (dashboard recent-comments) keeps the legacy array shape;
     // ?page/?perPage switch to { items, total, totalPages, ... }.
     if (page === undefined && perPage === undefined && limit !== undefined) {
       return this.comments
-        .findAll(status, 1, Number(limit) || 5, search)
+        .findAll(status, 1, Number(limit) || 5, search, { orderby, orderBy, order })
         .then((result) => (Array.isArray(result) ? result : result.items));
     }
     return this.comments.findAll(
@@ -133,7 +183,26 @@ export class CommentsController {
       page === undefined ? undefined : Number(page),
       perPage === undefined ? undefined : Number(perPage),
       search,
+      { orderby, orderBy, order },
     );
+  }
+
+  @Patch(':id')
+  @UseGuards(JwtAuthGuard, CapabilitiesGuard)
+  @RequireCaps('moderate_comments')
+  update(@Param('id') id: string, @Body() dto: EditCommentDto) {
+    return this.comments.update(id, dto);
+  }
+
+  @Post(':id/reply')
+  @UseGuards(JwtAuthGuard, CapabilitiesGuard)
+  @RequireCaps('moderate_comments')
+  reply(
+    @Param('id') id: string,
+    @Body() dto: ReplyCommentDto,
+    @CurrentUser() user: JwtPayload,
+  ) {
+    return this.comments.reply(id, dto.body, user.sub);
   }
 
   @Patch(':id/status')

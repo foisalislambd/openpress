@@ -1,9 +1,21 @@
-import { Allow, ArrayMaxSize, IsArray, IsBoolean, IsIn, IsISO8601, IsObject, IsOptional, IsString, Matches, MaxLength, MinLength } from 'class-validator';
+import { Allow, ArrayMaxSize, IsArray, IsBoolean, IsIn, IsISO8601, IsInt, IsObject, IsOptional, IsString, Matches, Max, MaxLength, Min, MinLength } from 'class-validator';
 
 const TYPES = ['POST', 'PAGE'] as const;
 const STATUSES = ['DRAFT', 'PENDING', 'PUBLISHED', 'SCHEDULED', 'TRASHED'] as const;
 const VISIBILITY = ['PUBLIC', 'PRIVATE', 'PASSWORD'] as const;
 const COMMENT_STATUS = ['open', 'closed'] as const;
+const POST_FORMATS = [
+  'standard',
+  'aside',
+  'gallery',
+  'link',
+  'image',
+  'quote',
+  'status',
+  'video',
+  'audio',
+  'chat',
+] as const;
 
 export class CreateContentDto {
   @IsString()
@@ -98,6 +110,38 @@ export class CreateContentDto {
   @IsOptional()
   @IsObject()
   fields?: Record<string, unknown>;
+
+  /** Page hierarchy (WP Page Attributes): parent page id, null = top level. */
+  @IsOptional()
+  @IsString()
+  @MaxLength(64)
+  parentId?: string | null;
+
+  @IsOptional()
+  @IsInt()
+  @Min(-100000)
+  @Max(100000)
+  menuOrder?: number;
+
+  /** Post format slug; omitted on create = writing default format. */
+  @IsOptional()
+  @IsIn(POST_FORMATS as unknown as string[])
+  format?: (typeof POST_FORMATS)[number];
+
+  /**
+   * Change author (quick/bulk edit + editor). Capability-checked in the
+   * service: edit_others_posts (posts) / edit_others_pages|edit_pages.
+   */
+  @IsOptional()
+  @IsString()
+  @MaxLength(64)
+  authorId?: string;
+
+  /** Per-page template name (site-editor template), '' = theme default. */
+  @IsOptional()
+  @IsString()
+  @MaxLength(61)
+  pageTemplate?: string | null;
 }
 
 export class UpdateContentDto extends CreateContentDto {
@@ -158,14 +202,42 @@ export class QueryContentDto {
   @Matches(/^(PUBLIC|PRIVATE|PASSWORD)(,(PUBLIC|PRIVATE|PASSWORD))*$/)
   visibility?: string;
 
+  /**
+   * YYYYMM library month filter, or 1-12 as the date-archive month when
+   * combined with `year` (and optional `day`). Ranges are validated by
+   * the query builder.
+   */
   @IsOptional()
-  @Matches(/^\d{6}$/)
+  @Matches(/^\d{1,6}$/)
   month?: string;
+
+  @IsOptional()
+  @Matches(/^\d{4}$/)
+  year?: string;
+
+  @IsOptional()
+  @Matches(/^\d{1,2}$/)
+  day?: string;
+
+  /** WordPress date-archive param: YYYYMM or YYYYMMDD. */
+  @IsOptional()
+  @Matches(/^\d{6}(\d{2})?$/)
+  m?: string;
 
   @IsOptional()
   @IsString()
   @MaxLength(64)
   authorId?: string;
+
+  /** Post format list filter (admin + public). */
+  @IsOptional()
+  @IsIn(POST_FORMATS as unknown as string[])
+  format?: (typeof POST_FORMATS)[number];
+
+  @IsOptional()
+  @IsString()
+  @MaxLength(64)
+  parentId?: string;
 
   @IsOptional()
   @IsISO8601()
@@ -175,12 +247,26 @@ export class QueryContentDto {
   @IsISO8601()
   before?: string;
 
+  /**
+   * Sort key (title/date/updated/author/status/...). Whitelisted in the
+   * query builder; unknown values fall back to the default sort rather
+   * than erroring, so this stays a plain bounded string.
+   */
   @IsOptional()
-  @IsIn(['date', 'title', 'modified', 'relevance'])
+  @IsString()
+  @MaxLength(32)
   orderBy?: string;
 
+  /** WordPress spelling of orderBy. */
   @IsOptional()
-  @IsIn(['ASC', 'DESC'])
+  @IsString()
+  @MaxLength(32)
+  orderby?: string;
+
+  /** asc/desc in any case; unknown values fall back to the default. */
+  @IsOptional()
+  @IsString()
+  @MaxLength(16)
   order?: string;
 
   @IsOptional()

@@ -1,4 +1,11 @@
 import { sanitizeThemeTokens } from './theme-html-sanitize';
+import {
+  mergeThemeDesign,
+  sanitizeStyleVariations,
+  sanitizeThemeDesign,
+  type StyleVariation,
+  type ThemeDesign,
+} from '../themes/design';
 
 export interface ThemeContribution {
   id: string;
@@ -16,6 +23,8 @@ export interface ThemeContribution {
   settings?: { key: string; type?: string; label?: string; default?: string }[];
   patterns?: { name: string; title: string; blocks?: unknown[] }[];
   styles?: { block: string; name: string; label: string }[];
+  design?: ThemeDesign;
+  variations?: StyleVariation[];
 }
 
 const ID_RE = /^[a-z0-9][a-z0-9-_]{0,40}$/;
@@ -70,6 +79,18 @@ export function mergeThemeManifest<T extends ThemeContribution>(child: T, parent
     settings: [...settings.values()],
     patterns: [...patterns.values()],
     styles: [...styles.values()],
+    // Design layers parent -> child; variations merge by id, child wins.
+    design: mergeThemeDesign(
+      sanitizeThemeDesign(parent.design),
+      sanitizeThemeDesign(child.design),
+    ),
+    variations: [
+      ...new Map(
+        [...sanitizeStyleVariations(parent.variations), ...sanitizeStyleVariations(child.variations)].map(
+          (variation) => [variation.id, variation],
+        ),
+      ).values(),
+    ],
   });
 }
 
@@ -127,6 +148,8 @@ function sanitizeTheme<T extends ThemeContribution>(theme: T): T {
       .map(sanitizePattern)
       .filter((item): item is { name: string; title: string; blocks: unknown[] } => item !== null)
       .slice(0, 40),
+    design: sanitizeThemeDesign(theme.design),
+    variations: sanitizeStyleVariations(theme.variations),
   };
 }
 

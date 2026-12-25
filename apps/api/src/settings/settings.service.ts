@@ -1,5 +1,6 @@
 import { BadRequestException, Injectable, NotFoundException } from '@nestjs/common';
 import { CoreRegistry } from '../core/core-registry';
+import { bumpPublicCacheVersion } from '../core/public-cache';
 import { DbService } from '../db/db.service';
 import { isUndefinedTable } from '../db/errors';
 import { HooksService } from '../hooks/hooks.service';
@@ -11,6 +12,12 @@ import { sanitizeCss } from '../cms/publishing';
 import { sanitizeThemeColor, sanitizeThemeFont } from '../blocks/block-styles';
 import { CapabilitiesService } from '../auth/capabilities.service';
 import { AuditService } from '../platform/audit.service';
+import { isSafeIdentityUrl } from '../ops/backup-format';
+import { currentSiteId, PRIMARY_SITE_ID } from '../sites/site-context';
+import { sanitizeGlobalStyles } from '../themes/design';
+import { isPostFormat } from '../content/post-formats';
+import { normalizePermalinkBase } from './permalink-bases';
+import { normalizeGraceDays, normalizeRequiredRoles } from '../auth/two-factor-policy';
 
 export const DEFAULT_SETTINGS: Record<string, unknown> = {
   siteTitle: 'OpenPress Site',
@@ -18,7 +25,13 @@ export const DEFAULT_SETTINGS: Record<string, unknown> = {
   activeTheme: 'default',
   homepageType: 'latest-posts',
   homepageId: null,
+  // Reading: page that lists latest posts when homepage is static.
+  postsPageId: null,
   postsPerPage: 10,
+  feedItems: 20,
+  feedFullText: false,
+  siteUrl: '',
+  homeUrl: '',
   allowRegistration: false,
   adminEmail: '',
   timezone: 'UTC',
@@ -32,21 +45,102 @@ export const DEFAULT_SETTINGS: Record<string, unknown> = {
   thumbnailSize: 150,
   mediumSize: 300,
   largeSize: 1024,
+  // Media sizes depth: per-size height (0 = proportional) + crop flags.
+  // thumbnailSize/mediumSize/largeSize stay the width keys existing
+  // installs already store; the pipeline reads all of them together.
+  thumbnailHeight: 150,
+  mediumHeight: 0,
+  largeHeight: 0,
+  thumbnailCrop: true,
+  mediumCrop: false,
+  largeCrop: false,
   permalinkStructure: '/%postname%/',
+  // Permalink category/tag bases ('' = built-in category/tag).
+  categoryBase: '',
+  tagBase: '',
   blogPublic: true,
   defaultOgImage: '',
   twitterSite: '',
   additionalCss: '',
   themeMods: {},
+  // Design system: chosen style variation + owner global-styles overrides.
+  globalStyles: {},
   commentNotify: true,
+  // Discussion depth (WP Settings > Discussion equivalents, own system).
+  commentRequireNameEmail: false,
+  commentCloseAfterDays: 0,
+  commentMaxDepth: 5,
+  commentPageSize: 0,
+  commentOrder: 'asc',
+  commentModerationWords: '',
+  commentDisallowedWords: '',
+  commentAvatars: true,
+  commentAvatarStyle: 'initials',
+  commentAvatarMaxRating: 'g',
+  registrationEmailVerification: false,
   languages: ['en'],
   privacyPageId: null,
   defaultCategoryId: null,
+  // Writing: default post format for new posts.
+  defaultPostFormat: 'standard',
   defaultRole: 'SUBSCRIBER',
+  // Enforced 2FA policy: roles that must enroll + grace window (days).
+  require2faRoles: [] as string[],
+  require2faGraceDays: 7,
   menus: [],
   menuLocations: { primary: 'Primary', footer: '' },
   widgets: { sidebar: [], footer: [] },
+  // Ops parity: maintenance mode, site identity, backup schedule,
+  // update checks. Internal-leaning keys are stripped from getPublic.
+  maintenanceMode: false,
+  maintenanceMessage: '',
+  maintenanceRetryAfter: 3600,
+  siteLogo: '',
+  siteIcon: '',
+  headerImage: '',
+  backgroundImage: '',
+  backupSchedule: 'off',
+  backupRetention: 5,
+  updateFeedUrl: '',
+  autoUpdateCore: false,
+  autoUpdatePlugins: false,
+  autoUpdateThemes: false,
+  // P10: privacy, email, recovery, debug. SMTP/debug/recovery keys are
+  // private (stripped from getPublic); the SMTP password itself lives
+  // encrypted under an internal key, never in this registry.
+  cookieConsentEnabled: false,
+  cookieConsentText: '',
+  retentionCommentDays: 0,
+  retentionTrashDays: 30,
+  retentionLogDays: 90,
+  mailFromName: '',
+  mailFromAddress: '',
+  smtpHost: '',
+  smtpPort: 587,
+  smtpUser: '',
+  smtpSecure: false,
+  debugMode: false,
+  recoverySafeMode: false,
 };
+
+/** Settings keys the unauthenticated endpoint must never expose. */
+const PRIVATE_KEYS = [
+  'adminEmail',
+  'require2faRoles',
+  'require2faGraceDays',
+  'backupSchedule',
+  'backupRetention',
+  'updateFeedUrl',
+  'autoUpdateCore',
+  'autoUpdatePlugins',
+  'autoUpdateThemes',
+  'smtpHost',
+  'smtpPort',
+  'smtpUser',
+  'smtpSecure',
+  'debugMode',
+  'recoverySafeMode',
+];
 
 // Only these keys can be written via the public settings API. Internal keys
 // (e.g. enabledPlugins) are managed by their own services and never exposed.
@@ -85,6 +179,18 @@ export class SettingsService {
     );
     const stored = Object.fromEntries(rows.map((row) => [row.key, row.value]));
     let all: Record<string, unknown> = { ...DEFAULT_SETTINGS, ...stored };
+    // Per-site theme assignment (network admin): a subsite's activeTheme /
+    // themeMods live in site_options and overlay the network defaults.
+    if (currentSiteId() !== PRIMARY_SITE_ID) {
+      const siteRows = await this.db
+        .query<{ key: string; value: unknown }>(
+          `SELECT key, value FROM site_options
+           WHERE "siteId" = $1 AND key = ANY($2::text[])`,
+          [currentSiteId(), ['activeTheme', 'themeMods', 'siteTitle', 'siteDescription']],
+        )
+        .catch(() => [] as { key: string; value: unknown }[]);
+      for (const row of siteRows) all[row.key] = row.value;
+    }
     all = await this.menus.overlay(all);
     all = await this.widgets.overlay(all);
     return all;
@@ -96,7 +202,15 @@ export class SettingsService {
    */
   async getPublic() {
     const all = await this.getAll();
-    const { adminEmail: _adminEmail, ...publicSettings } = all;
+    const {
+      adminEmail: _adminEmail,
+      // Word lists are moderation secrets: publishing them would hand
+      // spammers the exact strings to avoid.
+      commentModerationWords: _moderationWords,
+      commentDisallowedWords: _disallowedWords,
+      ...publicSettings
+    } = all;
+    for (const key of PRIVATE_KEYS) delete publicSettings[key];
     return publicSettings;
   }
 
@@ -108,9 +222,16 @@ export class SettingsService {
     if (!def) throw new NotFoundException('Setting is not registered');
     const error = validateOptionValue(def, value);
     if (error) throw new BadRequestException(error);
+    // Same depth checks as updateMany (formats, bases, 2FA policy...).
+    const checked: Record<string, unknown> = { [key]: value };
+    await this.validate(checked);
     if (key === 'defaultRole') await this.assertDefaultRole(value);
-    const stored = normalizeOptionValue(def, value);
+    let stored = normalizeOptionValue(def, checked[key]);
+    if (key === 'categoryBase' || key === 'tagBase') {
+      stored = normalizePermalinkBase(stored) ?? stored;
+    }
     await this.write(key, stored, def.autoload);
+    bumpPublicCacheVersion();
     if (actorId) await this.audit.record('settings.updated', { keys: [key] }, actorId);
     return { key, value: stored };
   }
@@ -128,6 +249,12 @@ export class SettingsService {
     if (payload.themeMods && typeof payload.themeMods === 'object' && !Array.isArray(payload.themeMods)) {
       payload.themeMods = sanitizeThemeMods(payload.themeMods as Record<string, unknown>);
     }
+    if ('globalStyles' in payload) {
+      payload.globalStyles = sanitizeGlobalStyles(payload.globalStyles);
+    }
+    for (const key of ['categoryBase', 'tagBase'] as const) {
+      if (key in payload) payload[key] = normalizePermalinkBase(payload[key]) ?? payload[key];
+    }
     await this.validate(payload);
     await this.db.tx(async (sql) => {
       for (const [key] of entries) {
@@ -143,6 +270,7 @@ export class SettingsService {
       }
     });
     await this.projectStructured(payload);
+    bumpPublicCacheVersion();
     if (actorId) {
       await this.audit.record(
         'settings.updated',
@@ -169,6 +297,80 @@ export class SettingsService {
       throw new BadRequestException('Invalid homepageType');
     }
     if ('defaultRole' in values) await this.assertDefaultRole(values.defaultRole);
+    if (
+      'backupSchedule' in values &&
+      !['off', 'daily', 'weekly'].includes(String(values.backupSchedule))
+    ) {
+      throw new BadRequestException('backupSchedule must be off, daily or weekly');
+    }
+    if (
+      'backupRetention' in values &&
+      (!Number.isInteger(values.backupRetention) ||
+        Number(values.backupRetention) < 1 ||
+        Number(values.backupRetention) > 100)
+    ) {
+      throw new BadRequestException('backupRetention must be between 1 and 100');
+    }
+    if (
+      'maintenanceRetryAfter' in values &&
+      (!Number.isInteger(values.maintenanceRetryAfter) ||
+        Number(values.maintenanceRetryAfter) < 60 ||
+        Number(values.maintenanceRetryAfter) > 86400)
+    ) {
+      throw new BadRequestException('maintenanceRetryAfter must be between 60 and 86400 seconds');
+    }
+    for (const key of ['siteLogo', 'siteIcon', 'headerImage', 'backgroundImage', 'updateFeedUrl']) {
+      if (key in values && !isSafeIdentityUrl(values[key])) {
+        throw new BadRequestException(`${key} must be an http(s) URL or a same-site path`);
+      }
+    }
+    if ('defaultPostFormat' in values && !isPostFormat(values.defaultPostFormat)) {
+      throw new BadRequestException('defaultPostFormat is not a known post format');
+    }
+    if ('postsPageId' in values && values.postsPageId !== null && typeof values.postsPageId !== 'string') {
+      throw new BadRequestException('postsPageId must be a page id or null');
+    }
+    if (
+      'homepageId' in values &&
+      'postsPageId' in values &&
+      values.homepageId &&
+      values.homepageId === values.postsPageId
+    ) {
+      throw new BadRequestException('Homepage and posts page must be different pages');
+    }
+    for (const key of ['categoryBase', 'tagBase'] as const) {
+      if (key in values && normalizePermalinkBase(values[key]) === null) {
+        throw new BadRequestException(`${key} must be a single lowercase slug segment and not a reserved path`);
+      }
+    }
+    const nextCategoryBase = normalizePermalinkBase(
+      'categoryBase' in values ? values.categoryBase : undefined,
+    );
+    const nextTagBase = normalizePermalinkBase('tagBase' in values ? values.tagBase : undefined);
+    if (
+      (nextCategoryBase && nextCategoryBase === 'tag') ||
+      (nextTagBase && nextTagBase === 'category') ||
+      (nextCategoryBase && nextTagBase && nextCategoryBase === nextTagBase)
+    ) {
+      throw new BadRequestException('Category and tag bases must be different and not claim each other');
+    }
+    for (const key of ['thumbnailHeight', 'mediumHeight', 'largeHeight'] as const) {
+      if (
+        key in values &&
+        (!Number.isInteger(values[key]) || Number(values[key]) < 0 || Number(values[key]) > 4096)
+      ) {
+        throw new BadRequestException(`${key} must be between 0 and 4096`);
+      }
+    }
+    if ('require2faRoles' in values) {
+      if (!Array.isArray(values.require2faRoles)) {
+        throw new BadRequestException('require2faRoles must be a list of role slugs');
+      }
+      values.require2faRoles = normalizeRequiredRoles(values.require2faRoles);
+    }
+    if ('require2faGraceDays' in values) {
+      values.require2faGraceDays = normalizeGraceDays(values.require2faGraceDays);
+    }
     if (
       'adminEmail' in values &&
       typeof values.adminEmail === 'string' &&
@@ -250,13 +452,15 @@ function typeFor(value: unknown): OptionDefinition['type'] {
 }
 
 function groupFor(key: string) {
-  if (['thumbnailSize', 'mediumSize', 'largeSize'].includes(key)) return 'media';
-  if (['allowComments', 'commentModeration', 'commentRegistration', 'commentNotify'].includes(key)) return 'discussion';
-  if (['permalinkStructure'].includes(key)) return 'permalinks';
+  if (key.startsWith('thumbnail') || key.startsWith('medium') || key.startsWith('large')) return 'media';
+  if (['defaultCategoryId', 'defaultPostFormat'].includes(key)) return 'writing';
+  if (['require2faRoles', 'require2faGraceDays'].includes(key)) return 'security';
+  if (key.startsWith('comment') || key === 'allowComments') return 'discussion';
+  if (['permalinkStructure', 'categoryBase', 'tagBase'].includes(key)) return 'permalinks';
   if (['blogPublic', 'defaultOgImage', 'twitterSite'].includes(key)) return 'seo';
-  if (['homepageType', 'homepageId', 'postsPerPage'].includes(key)) return 'reading';
+  if (['homepageType', 'homepageId', 'postsPageId', 'postsPerPage', 'feedItems', 'feedFullText'].includes(key)) return 'reading';
   if (['languages', 'siteLanguage'].includes(key)) return 'languages';
-  if (['menus', 'menuLocations', 'widgets', 'activeTheme', 'themeMods', 'additionalCss'].includes(key)) return 'appearance';
+  if (['menus', 'menuLocations', 'widgets', 'activeTheme', 'themeMods', 'globalStyles', 'additionalCss'].includes(key)) return 'appearance';
   return 'general';
 }
 

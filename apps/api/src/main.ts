@@ -27,8 +27,28 @@ async function bootstrap() {
       res.setHeader('Strict-Transport-Security', 'max-age=15552000; includeSubDomains');
     }
     const url = req.url ?? '';
-    if (url === '/wp-json' || url.startsWith('/wp-json/')) {
-      req.url = `/api${url.slice('/wp-json'.length) || '/'}`;
+    // REST discovery: point clients at the wp-json index. Prefer the
+    // configured web origin; fall back to a validated Host header.
+    const webOrigin = (process.env.WEB_ORIGIN ?? '').split(',')[0]?.trim();
+    let discoveryOrigin = '';
+    try {
+      const parsed = new URL(webOrigin);
+      if (parsed.protocol === 'http:' || parsed.protocol === 'https:') {
+        discoveryOrigin = parsed.origin;
+      }
+    } catch {
+      const host = req.headers.host ?? '';
+      if (/^[a-zA-Z0-9.-]+(:\d{1,5})?$/.test(host)) {
+        discoveryOrigin = `${req.protocol}://${host}`;
+      }
+    }
+    if (discoveryOrigin) {
+      res.setHeader('Link', `<${discoveryOrigin}/wp-json/>; rel="https://api.w.org/"`);
+    }
+    if (url === '/wp-json' || url === '/wp-json/') {
+      req.url = '/api/wp/v2';
+    } else if (url.startsWith('/wp-json/')) {
+      req.url = `/api${url.slice('/wp-json'.length)}`;
     }
     next();
   });
@@ -44,6 +64,10 @@ async function bootstrap() {
   );
   app.useStaticAssets(join(process.cwd(), process.env.UPLOAD_DIR ?? 'uploads'), {
     prefix: '/uploads',
+    // Upload filenames are random and derivatives are content-stable, so
+    // browsers/CDNs may cache them for a year (S3 objects already do).
+    maxAge: '365d',
+    immutable: true,
     setHeaders(res) {
       res.setHeader('X-Content-Type-Options', 'nosniff');
       res.setHeader('Content-Security-Policy', "default-src 'none'; sandbox");

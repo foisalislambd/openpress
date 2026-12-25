@@ -4,11 +4,16 @@ import { FormEvent, useEffect, useState } from 'react';
 import Link from 'next/link';
 import { useParams } from 'next/navigation';
 import { api } from '@/lib/client-api';
-import { Button, Input, Textarea } from '@/components/ui';
+import { Button, Input } from '@/components/ui';
+import {
+  AdminFieldControl,
+  initialFieldValue,
+  type AdminField,
+} from '@/components/admin/admin-field';
 import { Notice, Screen } from '@/components/admin/screen';
 import { IsolatedFrame } from '@/components/admin/isolated-frame';
 
-type Field = { key: string; label: string; type: 'text' | 'textarea' };
+type Field = AdminField;
 type Column = { key: string; label: string };
 type Page = {
   title: string;
@@ -19,14 +24,14 @@ type Page = {
   columns?: Column[];
   html?: string;
 };
-type Payload = { page: Page; values: Record<string, string> };
+type Payload = { page: Page; values: Record<string, unknown> };
 type RecordRow = { id: string; data: Record<string, unknown> };
 type ContentRow = { id: string; title: string; status: string; slug: string };
 
 export default function PluginSettingsPage() {
   const params = useParams<{ pluginId: string; slug: string }>();
   const [data, setData] = useState<Payload | null>(null);
-  const [values, setValues] = useState<Record<string, string>>({});
+  const [values, setValues] = useState<Record<string, unknown>>({});
   const [rows, setRows] = useState<RecordRow[]>([]);
   const [content, setContent] = useState<ContentRow[]>([]);
   const [title, setTitle] = useState('');
@@ -38,8 +43,10 @@ export default function PluginSettingsPage() {
     api<Payload>(`/plugins/${encodeURIComponent(params.pluginId)}/settings/${encodeURIComponent(params.slug)}`)
       .then((loaded) => {
         setData(loaded);
-        const next: Record<string, string> = {};
-        for (const field of loaded.page.fields) next[field.key] = String(loaded.values[field.key] ?? '');
+        const next: Record<string, unknown> = {};
+        for (const field of loaded.page.fields) {
+          next[field.key] = initialFieldValue(field, loaded.values[field.key]);
+        }
         setValues(next);
         if (loaded.page.screen === 'list' && loaded.page.collection) {
           return api<RecordRow[]>(`/plugins/${encodeURIComponent(params.pluginId)}/collections/${encodeURIComponent(loaded.page.collection)}`).then(setRows);
@@ -155,11 +162,11 @@ export default function PluginSettingsPage() {
                 <tr key={field.key}>
                   <th scope="row">{field.label}</th>
                   <td>
-                    {field.type === 'textarea' ? (
-                      <Textarea aria-label={field.label} rows={4} value={values[field.key] ?? ''} onChange={(e) => setValues({ ...values, [field.key]: e.target.value })} />
-                    ) : (
-                      <Input aria-label={field.label} value={values[field.key] ?? ''} onChange={(e) => setValues({ ...values, [field.key]: e.target.value })} />
-                    )}
+                    <AdminFieldControl
+                      field={field}
+                      value={values[field.key]}
+                      onChange={(value) => setValues({ ...values, [field.key]: value })}
+                    />
                   </td>
                 </tr>
               ))}

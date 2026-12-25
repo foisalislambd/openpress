@@ -7,6 +7,9 @@ export const CORE_WIDGETS = [
   { type: 'recent-posts', title: 'Recent Posts' },
   { type: 'categories', title: 'Categories' },
   { type: 'text', title: 'Text' },
+  // Block-based widget area (WP 5.8+): a block list stored per area and
+  // rendered through the same server block renderer as post content.
+  { type: 'blocks', title: 'Blocks' },
 ] as const;
 
 export type CoreWidgetType = (typeof CORE_WIDGETS)[number]['type'];
@@ -29,6 +32,9 @@ export function coreWidgetView(
   data: {
     posts?: { title: string; slug: string }[];
     categories?: { name: string; slug: string }[];
+    categoryBase?: string;
+    /** Pre-rendered HTML for a blocks widget (validated server-side). */
+    blocksHtml?: string;
   },
 ): WidgetView | null {
   if (!isCoreWidget(instance.type)) return null;
@@ -56,8 +62,16 @@ export function coreWidgetView(
       title,
       items: (data.categories ?? []).map((category) => ({
         label: category.name,
-        href: `/category/${category.slug}`,
+        href: `/${data.categoryBase || 'category'}/${encodeURIComponent(category.slug)}`,
       })),
+    };
+  }
+  if (instance.type === 'blocks') {
+    return {
+      id: instance.id,
+      type: instance.type,
+      title,
+      text: data.blocksHtml ?? '',
     };
   }
   return {
@@ -83,6 +97,11 @@ export function sanitizeWidgetSettings(type: string, settings: Record<string, un
   if (type === 'text' || type.includes('/')) {
     const text = kses(stringSetting(settings.text).slice(0, 5000));
     if (text) next.text = text;
+  }
+  if (type === 'blocks' && Array.isArray(settings.blocks)) {
+    // Stored verbatim here; WidgetsService validates through
+    // validateBlocks before persisting and blocksToHtml on render.
+    next.blocks = settings.blocks.slice(0, 200);
   }
   return next;
 }

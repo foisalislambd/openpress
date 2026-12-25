@@ -1,5 +1,6 @@
 import {
   BadRequestException,
+  ForbiddenException,
   Injectable,
   Logger,
   NotFoundException,
@@ -24,7 +25,7 @@ import { join, resolve, sep } from 'path';
 import { composeIsolatedDocument, isPluginFilePath, isPluginPath, resolvePluginFile } from './isolated-app';
 import { DbService } from '../db/db.service';
 import { HooksService } from '../hooks/hooks.service';
-import { ExtensionRegistry } from './extension-registry';
+import { ExtensionRegistry, normalizeBlockVariations } from './extension-registry';
 import { hashPackageFiles, SIGNATURE_FILE, verifyPackageHash, compareVersions, PackageSignature } from './package-signature';
 import {
   MAX_PLUGIN_HISTORY,
@@ -41,7 +42,8 @@ import {
   PluginManifest,
   validatePluginManifest,
 } from './plugin-manifest';
-import { pluginActivationOrder } from './plugin-order';
+import { activeDependents, bulkPluginOrder, BulkPluginAction, pluginActivationOrder } from './plugin-order';
+import { normalizeAdminFields, validateAdminFieldValue } from './admin-fields';
 import { CoreRegistry, optionType } from '../core/core-registry';
 import { TransientsService } from '../sites/transients.service';
 import { CronService } from '../cron/cron.service';
@@ -74,6 +76,7 @@ export {
 interface LoadedPlugin {
   manifest: PluginManifest;
   dir: string;
+  mustUse?: boolean;
   handle: SandboxHandle;
   lifecycle: { install?: string; deactivate?: string; uninstall?: string };
   migrations: { version: string; id: string }[];
@@ -115,6 +118,20 @@ export class PluginsService implements OnModuleInit {
   /** Sliding-window rate budgets keyed by plugin + bucket. */
   private rateWindows = new Map<string, number[]>();
   private sweepTimer: NodeJS.Timeout | null = null;
+  /**
+   * Cached site_plugins matrix for per-site hook dispatch. Refreshed on
+   * every matrix write through this service and at most every 5s
+   * otherwise (network-service writes that bypass this service are
+   * picked up within that window). Dispatch itself is a Set lookup.
+   */
+  private siteMatrixCache: {
+    at: number;
+    network: Set<string>;
+    bySite: Map<string, Set<string>>;
+    legacy: Set<string>;
+    hasRows: boolean;
+  } | null = null;
+  private siteMatrixInflight: Promise<void> | null = null;
 
   constructor(
     private db: DbService,
@@ -123,7 +140,59 @@ export class PluginsService implements OnModuleInit {
     private core: CoreRegistry,
     private transients: TransientsService,
     private cron: CronService,
-  ) {}
+  ) {
+    // Per-site hook dispatch filtering (see HooksService.siteGate).
+    if (typeof this.hooks.setPluginSiteResolver === 'function') {
+      this.hooks.setPluginSiteResolver((pluginId, siteId) =>
+        this.pluginEnabledForSite(pluginId, siteId),
+      );
+    }
+  }
+
+  /** Whether a plugin may receive hooks dispatched for a site. */
+  async pluginEnabledForSite(pluginId: string, siteId: string): Promise<boolean> {
+    if (this.isMustUse(pluginId)) return true;
+    await this.refreshSiteMatrix();
+    const matrix = this.siteMatrixCache;
+    if (!matrix) return true;
+    if (matrix.network.has(pluginId)) return true;
+    if (matrix.bySite.get(siteId)?.has(pluginId)) return true;
+    // Pre-migration installs: no matrix rows, legacy list = primary site.
+    return !matrix.hasRows && siteId === 'site_main' && matrix.legacy.has(pluginId);
+  }
+
+  private async refreshSiteMatrix(): Promise<void> {
+    if (this.siteMatrixCache && Date.now() - this.siteMatrixCache.at < 5_000) return;
+    if (this.siteMatrixInflight) return this.siteMatrixInflight;
+    this.siteMatrixInflight = (async () => {
+      const rows = await this.sitePluginRows();
+      const network = new Set<string>();
+      const bySite = new Map<string, Set<string>>();
+      for (const row of rows) {
+        if (!row.enabled) continue;
+        if (row.siteId === '*') network.add(row.pluginId);
+        else {
+          const set = bySite.get(row.siteId) ?? new Set<string>();
+          set.add(row.pluginId);
+          bySite.set(row.siteId, set);
+        }
+      }
+      this.siteMatrixCache = {
+        at: Date.now(),
+        network,
+        bySite,
+        legacy: rows.length === 0 ? new Set(await this.legacyEnabledIds()) : new Set(),
+        hasRows: rows.length > 0,
+      };
+    })().finally(() => {
+      this.siteMatrixInflight = null;
+    });
+    return this.siteMatrixInflight;
+  }
+
+  private invalidateSiteMatrix() {
+    this.siteMatrixCache = null;
+  }
 
   async onModuleInit() {
     if (!existsSync(PLUGINS_DIR)) mkdirSync(PLUGINS_DIR, { recursive: true });
@@ -132,16 +201,67 @@ export class PluginsService implements OnModuleInit {
       this.sweepTimer = setInterval(() => this.sweepStaged(), 5 * 60 * 1000);
       this.sweepTimer.unref?.();
     }
-    const enabled = new Set(await this.enabledIds());
-    const nodes = this.installedIds().map((id) => {
+    // Must-use plugins (OPENPRESS_MUST_USE_DIR, ops-managed on disk) load
+    // first and always; they are never toggleable from the admin/API.
+    const mustUse = this.mustUseIds();
+    const mustUseNodes = mustUse.map((id) => {
       let dependencies: string[] = [];
       try {
-        dependencies = this.readManifest(join(PLUGINS_DIR, id)).dependencies ?? [];
+        dependencies = this.readManifest(this.pluginDir(id)).dependencies ?? [];
       } catch (error) {
         this.errors.set(id, error instanceof Error ? error.message : String(error));
       }
-      return { id, dependencies, enabled: enabled.has(id) };
+      return { id, dependencies, enabled: true };
     });
+    const mustUsePlan = pluginActivationOrder([
+      ...mustUseNodes,
+      ...this.installedIds()
+        .filter((id) => !mustUse.includes(id))
+        .map((id) => ({ id, dependencies: [] as string[], enabled: true })),
+    ]);
+    for (const error of mustUsePlan.errors) {
+      const id = error.split(' ')[0];
+      if (mustUse.includes(id)) this.errors.set(id, error);
+    }
+    for (const id of mustUsePlan.order.filter((id) => mustUse.includes(id))) {
+      try {
+        await this.load(id);
+      } catch (e) {
+        const message = e instanceof Error ? e.message : String(e);
+        this.errors.set(id, message);
+        this.logger.error(`Failed to load must-use plugin "${id}": ${message}`);
+      }
+    }
+    // Recovery mode (P10): paused plugins and, in safe mode, every
+    // non-must-use plugin are skipped at boot. Load failures are recorded
+    // to extension_errors so the recovery screen/link can pause them.
+    const paused = new Set(
+      (
+        await this.db
+          .query<{ pluginId: string }>('SELECT "pluginId" FROM paused_plugins')
+          .catch(() => [] as { pluginId: string }[])
+      ).map((row) => row.pluginId),
+    );
+    const safeModeRow = await this.db
+      .one<{ value: unknown }>(`SELECT value FROM settings WHERE key = 'recoverySafeMode'`)
+      .catch(() => null);
+    const safeMode = safeModeRow?.value === true;
+    if (safeMode) this.logger.warn('Recovery safe mode is ON: non-must-use plugins are not loaded');
+    const enabled = new Set(
+      (await this.enabledIds()).filter((id) => !safeMode && !paused.has(id)),
+    );
+    for (const id of paused) this.errors.set(id, 'Paused by recovery mode');
+    const nodes = this.installedIds()
+      .filter((id) => !mustUse.includes(id))
+      .map((id) => {
+        let dependencies: string[] = [];
+        try {
+          dependencies = this.readManifest(join(PLUGINS_DIR, id)).dependencies ?? [];
+        } catch (error) {
+          this.errors.set(id, error instanceof Error ? error.message : String(error));
+        }
+        return { id, dependencies, enabled: enabled.has(id) };
+      });
     const plan = pluginActivationOrder(nodes);
     for (const error of plan.errors) this.logger.error(error);
     for (const id of plan.order) {
@@ -151,6 +271,12 @@ export class PluginsService implements OnModuleInit {
         const message = e instanceof Error ? e.message : String(e);
         this.errors.set(id, message);
         this.logger.error(`Failed to load plugin "${id}": ${message}`);
+        await this.db
+          .query(
+            `INSERT INTO extension_errors (id, "pluginId", message, context) VALUES ($1, $2, $3, 'load')`,
+            [randomUUID(), id, message.slice(0, 2000)],
+          )
+          .catch(() => undefined);
       }
     }
     for (const error of plan.errors) {
@@ -162,11 +288,15 @@ export class PluginsService implements OnModuleInit {
   }
 
   async list() {
-    const enabled = await this.enabledIds();
-    return this.installedIds().map((id) => {
+    const siteEnabled = await this.enabledForSite(currentSiteId());
+    const networkEnabled = await this.networkEnabledIds();
+    const mustUse = this.mustUseIds();
+    const ids = [...mustUse, ...this.installedIds().filter((id) => !mustUse.includes(id))];
+    return ids.map((id) => {
+      const isMustUse = mustUse.includes(id);
       let manifest: PluginManifest;
       try {
-        manifest = this.readManifest(join(PLUGINS_DIR, id));
+        manifest = this.readManifest(this.pluginDir(id));
         this.validateManifest(manifest);
         if (manifest.id !== id) throw new Error(`Manifest id "${manifest.id}" does not match directory "${id}"`);
       } catch (error) {
@@ -176,26 +306,32 @@ export class PluginsService implements OnModuleInit {
           name: id,
           version: '',
           main: '',
-          enabled: enabled.includes(id),
+          enabled: isMustUse || networkEnabled.includes(id) || siteEnabled.includes(id),
+          networkEnabled: networkEnabled.includes(id),
+          siteEnabled: siteEnabled.includes(id),
           loaded: false,
+          mustUse: isMustUse,
           permissions: [],
           requires: {},
           allowedHosts: [],
           sandbox: true,
-          canRollback: this.historyNames(id).length > 0,
+          canRollback: !isMustUse && this.historyNames(id).length > 0,
           error: message,
         };
       }
       return {
         ...manifest,
         id,
-        enabled: enabled.includes(id),
+        enabled: isMustUse || networkEnabled.includes(id) || siteEnabled.includes(id),
+        networkEnabled: networkEnabled.includes(id),
+        siteEnabled: siteEnabled.includes(id),
         loaded: this.loaded.has(id),
+        mustUse: isMustUse,
         permissions: manifest.permissions ?? [],
         requires: manifest.requires ?? {},
         allowedHosts: manifest.allowedHosts ?? [],
         sandbox: true,
-        canRollback: this.historyNames(id).length > 0,
+        canRollback: !isMustUse && this.historyNames(id).length > 0,
         error: this.errors.get(id) ?? null,
       };
     });
@@ -252,6 +388,7 @@ export class PluginsService implements OnModuleInit {
     if (zipError) throw new BadRequestException(zipError);
     const { manifest, rootPrefix } = this.findManifestInZip(zip, 'plugin.json');
     this.validateManifest(manifest);
+    this.assertNotMustUse(manifest.id, 'install');
     const token = randomUUID();
     const dest = join(tmpdir(), 'openpress-stage', token);
     try {
@@ -318,6 +455,7 @@ export class PluginsService implements OnModuleInit {
     // commits of the same token cannot race.
     this.staged.delete(token);
     const { manifest } = staged;
+    this.assertNotMustUse(manifest.id, 'install');
     return this.withOperationLock(manifest.id, async () => {
       try {
         // Re-verify the staged tree at commit time (tamper / partial write).
@@ -331,7 +469,7 @@ export class PluginsService implements OnModuleInit {
         }
         const dest = join(PLUGINS_DIR, manifest.id);
         const existed = existsSync(dest);
-        const wasEnabled = existed ? (await this.enabledIds()).includes(manifest.id) : true;
+        const wasEnabled = existed ? (await this.enabledForSite(currentSiteId())).includes(manifest.id) : true;
         const previousVersion = existed ? this.safeManifestVersion(dest) : null;
         const incoming = join(PLUGINS_DIR, `.incoming-${manifest.id}-${randomUUID()}`);
         const backup = join(PLUGINS_DIR, `.backup-${manifest.id}-${randomUUID()}`);
@@ -407,6 +545,7 @@ export class PluginsService implements OnModuleInit {
    * restore loads, and the enabled state is respected.
    */
   async rollback(id: string) {
+    this.assertNotMustUse(id, 'roll back');
     this.assertInstalled(id);
     return this.withOperationLock(id, async () => {
       const historyRoot = join(PLUGINS_DIR, '.history', id);
@@ -422,7 +561,7 @@ export class PluginsService implements OnModuleInit {
       const hash = hashPackageFiles(this.packageFiles(historyDir));
       await this.assertRollbackHash(id, restoredManifest.version, historyDir, hash);
       const dest = join(PLUGINS_DIR, id);
-      const wasEnabled = (await this.enabledIds()).includes(id);
+      const wasEnabled = (await this.enabledForSite(currentSiteId())).includes(id);
       const currentVersion = this.safeManifestVersion(dest);
       const incoming = join(PLUGINS_DIR, `.incoming-${id}-${randomUUID()}`);
       const backup = join(PLUGINS_DIR, `.backup-${id}-${randomUUID()}`);
@@ -565,29 +704,137 @@ export class PluginsService implements OnModuleInit {
   }
 
   async toggle(id: string) {
+    this.assertNotMustUse(id, 'activate or deactivate');
+    this.assertInstalled(id);
+    if ((await this.networkEnabledIds()).includes(id)) {
+      throw new BadRequestException(
+        `Plugin "${id}" is network-activated; only a network admin can deactivate it`,
+      );
+    }
+    const enabled = await this.enabledForSite(currentSiteId());
+    return this.setPluginEnabled(id, !enabled.includes(id));
+  }
+
+  /** Network-activate/deactivate: on for every site, subsites cannot opt out. */
+  async setNetworkEnabled(id: string, enabled: boolean) {
+    this.assertNotMustUse(id, 'activate or deactivate');
+    this.assertInstalled(id);
+    await this.writeSitePlugin('*', id, enabled);
+    await this.syncLegacyEnabled();
+    if (enabled && !this.loaded.has(id)) await this.load(id);
+    if (!enabled && !(await this.enabledIds()).includes(id) && this.loaded.has(id)) {
+      await this.shutdown(id, 'deactivate');
+    }
+    return { id, networkEnabled: enabled, loaded: this.loaded.has(id) };
+  }
+
+  /** Enable/disable for one specific site (network admin matrix). */
+  async setSiteEnabled(siteId: string, id: string, enabled: boolean) {
+    this.assertNotMustUse(id, 'activate or deactivate');
+    this.assertInstalled(id);
+    if (!enabled && (await this.networkEnabledIds()).includes(id)) {
+      throw new BadRequestException(
+        `Plugin "${id}" is network-activated and cannot be disabled per site`,
+      );
+    }
+    await this.writeSitePlugin(siteId, id, enabled);
+    await this.syncLegacyEnabled();
+    if (enabled && !this.loaded.has(id)) await this.load(id);
+    if (!enabled && !(await this.enabledIds()).includes(id) && this.loaded.has(id)) {
+      await this.shutdown(id, 'deactivate');
+    }
+    return { id, siteId, siteEnabled: enabled, loaded: this.loaded.has(id) };
+  }
+
+  async activationMatrix() {
+    const rows = await this.sitePluginRows();
+    return rows;
+  }
+
+  /**
+   * Bulk activate/deactivate/delete with per-item results. Items run
+   * sequentially in dependency-safe order (dependents first when turning
+   * off or deleting); one failure never rolls back the others.
+   */
+  async bulk(action: string, ids: unknown) {
+    if (action !== 'activate' && action !== 'deactivate' && action !== 'delete') {
+      throw new BadRequestException('Bulk action must be activate, deactivate, or delete');
+    }
+    if (!Array.isArray(ids) || ids.length === 0 || ids.length > 100) {
+      throw new BadRequestException('Bulk ids must be a list of 1 to 100 plugin ids');
+    }
+    const wanted = [...new Set(ids.map((id) => String(id)))];
+    const enabled = new Set(await this.enabledForSite(currentSiteId()));
+    const nodes = this.pluginNodes(enabled);
+    const ordered = bulkPluginOrder(action as BulkPluginAction, wanted, nodes);
+    const results: { id: string; ok: boolean; enabled?: boolean; loaded?: boolean; error?: string }[] = [];
+    for (const id of ordered) {
+      try {
+        if (action === 'delete') {
+          await this.remove(id);
+          results.push({ id, ok: true, enabled: false, loaded: false });
+        } else {
+          const result = await this.setPluginEnabled(id, action === 'activate');
+          results.push({ id, ok: true, enabled: result.enabled, loaded: result.loaded });
+        }
+      } catch (error) {
+        results.push({
+          id,
+          ok: false,
+          error: error instanceof Error ? error.message : String(error),
+        });
+      }
+    }
+    return { action, results };
+  }
+
+  /** Dependency graph nodes for every known plugin (must-use = enabled). */
+  private pluginNodes(enabled: Set<string>) {
+    const mustUse = this.mustUseIds();
+    const ids = [...mustUse, ...this.installedIds().filter((id) => !mustUse.includes(id))];
+    return ids.map((pluginId) => {
+      let dependencies: string[] = [];
+      try {
+        dependencies = this.readManifest(this.pluginDir(pluginId)).dependencies ?? [];
+      } catch {
+        dependencies = [];
+      }
+      return {
+        id: pluginId,
+        dependencies,
+        enabled: mustUse.includes(pluginId) || enabled.has(pluginId),
+      };
+    });
+  }
+
+  private assertNoActiveDependents(id: string, enabled: Set<string>, verb: string) {
+    const dependents = activeDependents(id, this.pluginNodes(enabled));
+    if (dependents.length) {
+      throw new BadRequestException(
+        `Cannot ${verb} "${id}" while these active plugins depend on it: ${dependents.join(', ')}`,
+      );
+    }
+  }
+
+  private async setPluginEnabled(id: string, nowEnabled: boolean) {
+    this.assertNotMustUse(id, 'activate or deactivate');
     this.assertInstalled(id);
     return this.withOperationLock(id, async () => {
-      const enabled = await this.enabledIds();
-      const nowEnabled = !enabled.includes(id);
-      const manifests = this.installedIds().map((pluginId) => {
-        let dependencies: string[] = [];
-        try {
-          dependencies = this.readManifest(join(PLUGINS_DIR, pluginId)).dependencies ?? [];
-        } catch {
-          dependencies = [];
-        }
-        return {
-          id: pluginId,
-          dependencies,
-          enabled: pluginId === id ? nowEnabled : enabled.includes(pluginId),
-        };
-      });
+      const enabled = await this.enabledForSite(currentSiteId());
+      if (enabled.includes(id) === nowEnabled) {
+        return { id, enabled: nowEnabled, loaded: this.loaded.has(id) };
+      }
+      if (!nowEnabled) this.assertNoActiveDependents(id, new Set(enabled), 'deactivate');
+      const manifests = this.pluginNodes(new Set(enabled)).map((node) => ({
+        ...node,
+        enabled: node.id === id ? nowEnabled : node.enabled,
+      }));
       const plan = pluginActivationOrder(manifests);
-      const problem = plan.errors.find((error) => error.startsWith(`${id} `) || error.includes(id));
+      const problem = plan.errors.find((error) => error.startsWith(`${id} `));
       if (problem) throw new BadRequestException(problem);
       if (nowEnabled) {
         try {
-          await this.load(id);
+          if (!this.loaded.has(id)) await this.load(id);
         } catch (error) {
           await this.setEnabled(id, false).catch(() => undefined);
           throw error;
@@ -595,15 +842,21 @@ export class PluginsService implements OnModuleInit {
         await this.setEnabled(id, true);
       } else {
         await this.setEnabled(id, false);
-        await this.shutdown(id, 'deactivate');
+        // The process stays loaded while another site (or the network)
+        // still has the plugin on; registrations are process-global, but
+        // hook dispatch is filtered per site (HooksService.siteGate) and
+        // bridge/registry data paths stay site-scoped.
+        if (!(await this.enabledIds()).includes(id)) await this.shutdown(id, 'deactivate');
       }
       return { id, enabled: nowEnabled, loaded: this.loaded.has(id) };
     });
   }
 
   async remove(id: string) {
+    this.assertNotMustUse(id, 'delete');
     this.assertInstalled(id);
     return this.withOperationLock(id, async () => {
+      this.assertNoActiveDependents(id, new Set(await this.enabledIds()), 'delete');
       let manifest: PluginManifest | null = null;
       try {
         manifest = this.readManifest(join(PLUGINS_DIR, id));
@@ -614,6 +867,9 @@ export class PluginsService implements OnModuleInit {
       else this.unload(id);
       if (manifest?.removeData) await this.purgePluginData(id);
       await this.setEnabled(id, false);
+      await this.db.query('DELETE FROM site_plugins WHERE "pluginId" = $1', [id]).catch(() => undefined);
+      this.invalidateSiteMatrix();
+      await this.syncLegacyEnabled().catch(() => undefined);
       rmSync(join(PLUGINS_DIR, id), { recursive: true, force: true });
       rmSync(join(PLUGINS_DIR, '.history', id), { recursive: true, force: true });
       this.errors.delete(id);
@@ -627,7 +883,7 @@ export class PluginsService implements OnModuleInit {
   private async load(id: string) {
     if (this.loaded.has(id)) this.unload(id);
     if (!ID_RE.test(id) || isReservedPluginId(id)) throw new Error(`Plugin id "${id}" is reserved or invalid`);
-    const dir = join(PLUGINS_DIR, id);
+    const dir = this.pluginDir(id);
     const manifest = this.readManifest(dir);
     this.validateManifest(manifest);
     // Identity is bound to the directory: a manifest claiming another id
@@ -689,6 +945,7 @@ export class PluginsService implements OnModuleInit {
     const loaded: LoadedPlugin = {
       manifest,
       dir,
+      mustUse: this.isMustUse(id),
       handle,
       lifecycle,
       migrations,
@@ -827,6 +1084,7 @@ export class PluginsService implements OnModuleInit {
         registration.event,
         (...args) => handle.invoke(registration.id, args),
         clampPluginPriority(registration.priority ?? 10),
+        { pluginId },
       );
     }
     if (registration.kind === 'filter' && registration.event) {
@@ -846,6 +1104,7 @@ export class PluginsService implements OnModuleInit {
           }
         },
         clampPluginPriority(registration.priority ?? 10),
+        { pluginId },
       );
     }
     if (registration.kind === 'page' && registration.slug && registration.title) {
@@ -865,11 +1124,7 @@ export class PluginsService implements OnModuleInit {
         columns: (registration.columns ?? []).filter((column) => column.key && column.label).slice(0, 8),
         html: screen === 'html' ? kses(String(registration.html || '').slice(0, 20_000)) : undefined,
         entry: screen === 'app' ? registration.entry : undefined,
-        fields: (registration.fields ?? []).slice(0, 50).map((field) => ({
-          key: field.key,
-          label: field.label,
-          type: field.type === 'textarea' ? 'textarea' : 'text',
-        })),
+        fields: normalizeAdminFields(registration.fields),
       });
     }
     if (registration.kind === 'collection' && registration.schema) {
@@ -881,11 +1136,7 @@ export class PluginsService implements OnModuleInit {
         id: registration.widgetId,
         title: String(registration.title).slice(0, 120),
         postTypes: (registration.postTypes ?? ['post']).filter((item) => /^[a-z0-9-]{1,40}$/.test(item)).slice(0, 12),
-        fields: (registration.fields ?? []).slice(0, 50).map((field) => ({
-          key: field.key,
-          label: field.label,
-          type: field.type === 'textarea' ? 'textarea' : 'text',
-        })),
+        fields: normalizeAdminFields(registration.fields),
       });
     }
     if (registration.kind === 'dashboard' && registration.widgetId && registration.title) {
@@ -913,11 +1164,7 @@ export class PluginsService implements OnModuleInit {
         pluginId,
         id: registration.widgetId,
         title: String(registration.title).slice(0, 120),
-        fields: (registration.fields ?? []).slice(0, 50).map((field) => ({
-          key: field.key,
-          label: field.label,
-          type: field.type === 'textarea' ? 'textarea' : 'text',
-        })),
+        fields: normalizeAdminFields(registration.fields),
         submit: (values) => handle.invoke(registration.id, [values]),
       });
     }
@@ -925,7 +1172,7 @@ export class PluginsService implements OnModuleInit {
       this.registry.addShortcode({
         pluginId,
         tag: registration.tag,
-        render: (attrs) => handle.invoke(registration.id, [attrs]) as Promise<string>,
+        render: (attrs, inner) => handle.invoke(registration.id, [attrs, inner]) as Promise<string>,
       });
     }
     if (registration.kind === 'block' && registration.name && registration.title) {
@@ -946,6 +1193,7 @@ export class PluginsService implements OnModuleInit {
             type: attribute.type === 'number' || attribute.type === 'boolean' ? attribute.type : 'string',
             label: attribute.label,
           })),
+        variations: normalizeBlockVariations(registration.variations),
         editor: registration.editor,
         render: (props) => handle.invoke(registration.id, [props]) as Promise<string>,
       });
@@ -1067,6 +1315,9 @@ export class PluginsService implements OnModuleInit {
         file,
         kind: registration.assetKind,
         href: `/api/plugins/files/${pluginId}/${file.split('/').map(encodeURIComponent).join('/')}`,
+        ...(registration.assetOptions && typeof registration.assetOptions === 'object'
+          ? (registration.assetOptions as Record<string, unknown>)
+          : {}),
       });
     }
     return null;
@@ -1298,8 +1549,22 @@ export class PluginsService implements OnModuleInit {
       const values = (args[0] ?? {}) as Record<string, unknown>;
       const current = (await this.getSettings(manifest.id)) as Record<string, unknown>;
       const next = { ...current };
+      const declared = new Map(
+        this.registry
+          .adminPages()
+          .filter((page) => page.pluginId === manifest.id)
+          .flatMap((page) => page.fields.map((field) => [field.key, field] as const)),
+      );
       for (const [key, value] of Object.entries(values).slice(0, 100)) {
-        if (!/^[a-zA-Z0-9_-]{1,64}$/.test(key) || typeof value !== 'string' || value.length > 5000) continue;
+        if (!/^[a-zA-Z0-9_-]{1,64}$/.test(key)) continue;
+        const field = declared.get(key);
+        if (field) {
+          // Declared settings fields are type-validated even when the
+          // plugin writes them itself.
+          next[key] = validateAdminFieldValue(field, value);
+          continue;
+        }
+        if (typeof value !== 'string' || value.length > 5000) continue;
         next[key] = value;
       }
       if (JSON.stringify(next).length > MAX_STORAGE_VALUE_BYTES) throw new Error('Plugin settings are too large');
@@ -1427,9 +1692,70 @@ export class PluginsService implements OnModuleInit {
   }
 
   private assertInstalled(id: string) {
-    if (!ID_RE.test(id) || !this.installedIds().includes(id)) {
+    if (!ID_RE.test(id) || (!this.installedIds().includes(id) && !this.isMustUse(id))) {
       throw new NotFoundException(`Plugin "${id}" is not installed`);
     }
+  }
+
+  /** Ops-managed must-use directory (never admin-uploadable), if configured. */
+  private mustUseRoot(): string | null {
+    const dir = process.env.OPENPRESS_MUST_USE_DIR?.trim();
+    return dir ? resolve(dir) : null;
+  }
+
+  /** Must-use plugin ids: package directories under OPENPRESS_MUST_USE_DIR. */
+  mustUseIds(): string[] {
+    const root = this.mustUseRoot();
+    if (!root || !existsSync(root)) return [];
+    try {
+      return readdirSync(root, { withFileTypes: true })
+        .filter(
+          (d) =>
+            d.isDirectory() &&
+            !d.isSymbolicLink() &&
+            ID_RE.test(d.name) &&
+            !isReservedPluginId(d.name) &&
+            existsSync(join(root, d.name, 'plugin.json')),
+        )
+        .map((d) => d.name)
+        .sort()
+        .slice(0, 100);
+    } catch (error) {
+      this.logger.error(`Cannot read OPENPRESS_MUST_USE_DIR: ${error instanceof Error ? error.message : error}`);
+      return [];
+    }
+  }
+
+  isMustUse(id: string): boolean {
+    return ID_RE.test(id) && this.mustUseIds().includes(id);
+  }
+
+  private assertNotMustUse(id: string, verb: string) {
+    if (this.isMustUse(id)) {
+      const action =
+        verb === 'install'
+          ? 'installed or replaced via upload'
+          : verb === 'delete'
+            ? 'deleted via the API'
+            : verb === 'roll back'
+              ? 'rolled back via the API'
+              : 'activated or deactivated via the API';
+      throw new ForbiddenException(
+        `Plugin "${id}" is a must-use plugin managed via OPENPRESS_MUST_USE_DIR; it cannot be ${action}`,
+      );
+    }
+  }
+
+  /** Directory asset files are served from (must-use aware). */
+  assetRoot(id: string): string {
+    return this.pluginDir(id);
+  }
+
+  /** On-disk directory for a plugin: must-use dir wins over the plugins dir. */
+  private pluginDir(id: string): string {
+    const root = this.mustUseRoot();
+    if (root && this.isMustUse(id)) return join(root, id);
+    return join(PLUGINS_DIR, id);
   }
 
   private readManifest(dir: string): PluginManifest {
@@ -1465,7 +1791,7 @@ export class PluginsService implements OnModuleInit {
 
   isolatedDocument(id: string, relative: string) {
     this.assertInstalled(id);
-    const file = resolvePluginFile(join(PLUGINS_DIR, id), relative);
+    const file = resolvePluginFile(this.pluginDir(id), relative);
     if (!existsSync(file) || lstatSync(file).isSymbolicLink()) {
       throw new NotFoundException('Plugin bundle not found');
     }
@@ -1476,19 +1802,19 @@ export class PluginsService implements OnModuleInit {
 
   async records(id: string, name: string) {
     this.assertInstalled(id);
-    const manifest = this.readManifest(join(PLUGINS_DIR, id));
+    const manifest = this.readManifest(this.pluginDir(id));
     return this.bridge(manifest, 'data.find', [name, { limit: 50 }], { trustedAdmin: true });
   }
 
   async pluginContent(id: string, postType?: string) {
     this.assertInstalled(id);
-    const manifest = this.readManifest(join(PLUGINS_DIR, id));
+    const manifest = this.readManifest(this.pluginDir(id));
     return this.bridge(manifest, 'content.query', [{ postType: postType || '', limit: 50 }], { trustedAdmin: true });
   }
 
   async createPluginContent(id: string, body: { title?: string; postType?: string }) {
     this.assertInstalled(id);
-    const manifest = this.readManifest(join(PLUGINS_DIR, id));
+    const manifest = this.readManifest(this.pluginDir(id));
     return this.bridge(manifest, 'content.create', [{ title: body.title, postType: body.postType, type: body.postType === 'page' ? 'PAGE' : 'POST' }], { trustedAdmin: true });
   }
 
@@ -1505,15 +1831,17 @@ export class PluginsService implements OnModuleInit {
     this.assertInstalled(id);
     const page = this.registry.page(id, slug);
     if (!page) throw new NotFoundException('Plugin page not found');
-    const allowed = new Set(page.fields.map((field) => field.key));
     const current = (await this.getSettings(id)) as Record<string, unknown>;
     const next = { ...current };
-    for (const [key, value] of Object.entries(values)) {
-      if (!allowed.has(key)) continue;
-      if (typeof value !== 'string' || value.length > 5000) {
-        throw new BadRequestException(`Invalid value for ${key}`);
+    for (const field of page.fields) {
+      if (!(field.key in values)) continue;
+      let coerced;
+      try {
+        coerced = validateAdminFieldValue(field, values[field.key]);
+      } catch (error) {
+        throw new BadRequestException(error instanceof Error ? error.message : `Invalid value for ${field.key}`);
       }
-      next[key] = value;
+      next[field.key] = coerced;
     }
     await this.db.query(
       `INSERT INTO settings (key, value, "updatedAt")
@@ -1640,7 +1968,19 @@ export class PluginsService implements OnModuleInit {
     }
   }
 
+  /**
+   * Plugins enabled anywhere (any site row or the network row), unioned
+   * with the legacy global list for unmigrated installs. This is the
+   * process load set: a plugin process loads once and serves every site
+   * that has it on.
+   */
   private async enabledIds(): Promise<string[]> {
+    const legacy = await this.legacyEnabledIds();
+    const rows = await this.sitePluginRows();
+    return [...new Set([...legacy, ...rows.filter((row) => row.enabled).map((row) => row.pluginId)])];
+  }
+
+  private async legacyEnabledIds(): Promise<string[]> {
     const row = await this.db.one<{ value: unknown }>(
       'SELECT value FROM settings WHERE key = $1',
       [ENABLED_KEY],
@@ -1648,17 +1988,62 @@ export class PluginsService implements OnModuleInit {
     return Array.isArray(row?.value) ? (row.value as string[]) : [];
   }
 
-  private async setEnabled(id: string, enabled: boolean) {
-    const current = await this.enabledIds();
-    const next = enabled
-      ? Array.from(new Set([...current, id]))
-      : current.filter((x) => x !== id);
+  async enabledForSite(siteId: string): Promise<string[]> {
+    const rows = await this.sitePluginRows();
+    const network = rows.filter((row) => row.siteId === '*' && row.enabled).map((row) => row.pluginId);
+    const own = rows
+      .filter((row) => row.siteId === siteId && row.enabled)
+      .map((row) => row.pluginId);
+    // Pre-migration installs have no matrix rows yet: the legacy global
+    // list applied to the primary site.
+    const legacy = rows.length === 0 && siteId === 'site_main' ? await this.legacyEnabledIds() : [];
+    return [...new Set([...network, ...own, ...legacy])];
+  }
+
+  async networkEnabledIds(): Promise<string[]> {
+    const rows = await this.sitePluginRows();
+    return rows.filter((row) => row.siteId === '*' && row.enabled).map((row) => row.pluginId);
+  }
+
+  private async sitePluginRows(): Promise<{ siteId: string; pluginId: string; enabled: boolean }[]> {
+    try {
+      return await this.db.query<{ siteId: string; pluginId: string; enabled: boolean }>(
+        'SELECT "siteId", "pluginId", enabled FROM site_plugins',
+      );
+    } catch (error) {
+      if (isUndefinedTable(error)) return [];
+      throw error;
+    }
+  }
+
+  private async writeSitePlugin(siteId: string, id: string, enabled: boolean) {
+    this.invalidateSiteMatrix();
+    await this.db.query(
+      `INSERT INTO site_plugins ("siteId", "pluginId", enabled, "updatedAt")
+       VALUES ($1, $2, $3, now())
+       ON CONFLICT ("siteId", "pluginId") DO UPDATE
+       SET enabled = EXCLUDED.enabled, "updatedAt" = now()`,
+      [siteId, id, enabled],
+    );
+    this.invalidateSiteMatrix();
+  }
+
+  /** Keep the legacy enabledPlugins setting as the union load set. */
+  private async syncLegacyEnabled() {
+    const rows = await this.sitePluginRows();
+    const union = [...new Set(rows.filter((row) => row.enabled).map((row) => row.pluginId))];
     await this.db.query(
       `INSERT INTO settings (key, value, "updatedAt")
        VALUES ($1, $2::jsonb, now())
        ON CONFLICT (key) DO UPDATE
        SET value = EXCLUDED.value, "updatedAt" = now()`,
-      [ENABLED_KEY, JSON.stringify(next)],
+      [ENABLED_KEY, JSON.stringify(union)],
     );
   }
+
+  private async setEnabled(id: string, enabled: boolean) {
+    await this.writeSitePlugin(currentSiteId(), id, enabled);
+    await this.syncLegacyEnabled();
+  }
+
 }

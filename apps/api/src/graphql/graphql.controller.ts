@@ -12,7 +12,16 @@ import { ExtensionRegistry } from '../extensions/extension-registry';
 import { clampGraphqlValue, compilePluginGraphql } from '../extensions/plugin-graphql';
 import { ACCESS_COOKIE, readCookie } from '../auth/session-cookie';
 import { validateSessionToken } from '../auth/session-token';
+import { CapabilitiesService } from '../auth/capabilities.service';
+import { CommentsService } from '../comments/comments.service';
 import { graphqlCost } from './graphql-cost';
+import {
+  cptFieldName,
+  graphqlMutationError,
+  validateCreateCommentInput,
+  validateCreateContentInput,
+  validateUpdateContentInput,
+} from './graphql-mutations';
 
 class GraphqlDto {
   @IsString()
@@ -54,6 +63,18 @@ const CORE_TYPES = `
     parentId: String
     authorName: String
   }
+  type DeleteResult {
+    id: ID!
+    trashed: Boolean!
+    deleted: Boolean!
+  }
+`;
+
+const CORE_MUTATION = `
+  createContent(title: String!, type: String, postType: String, status: String, excerpt: String, slug: String, body: String, blocksJson: String): Post!
+  updateContent(id: ID!, title: String, status: String, excerpt: String, slug: String, body: String, blocksJson: String): Post!
+  deleteContent(id: ID!, force: Boolean): DeleteResult!
+  createComment(contentId: ID!, body: String!, parentId: String): Comment!
 `;
 
 const CORE_QUERY = `
@@ -74,6 +95,8 @@ export class GraphqlController {
     private hooks: HooksService,
     private registry: ExtensionRegistry,
     private jwt: JwtService,
+    private capabilities: CapabilitiesService,
+    private comments: CommentsService,
   ) {}
 
   @Post()
@@ -85,7 +108,7 @@ export class GraphqlController {
     if (cost.fields > 60 || cost.aliases > 20 || cost.rootFields > 12) {
       throw new BadRequestException('Query is too expensive');
     }
-    const root = {
+    const root: Record<string, (args: never) => unknown> = {
       posts: async (args: { page?: number; perPage?: number; search?: string }) => {
         const result = await this.content.findAll(
           {
@@ -136,9 +159,91 @@ export class GraphqlController {
         ),
     };
     const user = await this.sessionUser(req);
+    const caps = user ? await this.capabilities.list(user.sub).catch(() => [] as string[]) : [];
+    const guard = (
+      mutation: 'createContent' | 'updateContent' | 'deleteContent' | 'createComment',
+      input?: { type?: string; status?: string },
+    ) => {
+      const error = graphqlMutationError(user, caps, mutation, input);
+      if (error || !user) throw new Error(error ?? 'Sign in required');
+      return { sub: user.sub, email: user.email ?? '', role: user.role ?? '' };
+    };
+    root.createContent = async (args: Record<string, unknown>) => {
+      const input = validateCreateContentInput(args ?? {});
+      const actor = guard('createContent', input);
+      const created = await this.content.create(
+        { ...input, blocks: input.blocks ?? [] },
+        actor,
+      );
+      return mapPost(created);
+    };
+    root.updateContent = async (args: Record<string, unknown>) => {
+      const input = validateUpdateContentInput(args ?? {});
+      const actor = guard('updateContent', input);
+      const { id, ...rest } = input;
+      const dto = Object.fromEntries(
+        Object.entries(rest).filter(([, value]) => value !== undefined),
+      );
+      const updated = await this.content.update(id, dto as never, actor);
+      return mapPost(updated);
+    };
+    root.deleteContent = async (args: { id: string; force?: boolean }) => {
+      const actor = guard('deleteContent');
+      const id = String(args?.id ?? '');
+      if (!/^[a-zA-Z0-9][a-zA-Z0-9_-]{0,79}$/.test(id)) throw new Error('id is invalid');
+      const result = (await this.content.remove(id, actor, args?.force === true)) as {
+        id: string;
+        trashed?: boolean;
+        deleted?: boolean;
+      };
+      return { id: result.id, trashed: Boolean(result.trashed), deleted: Boolean(result.deleted) };
+    };
+    root.createComment = async (args: Record<string, unknown>) => {
+      const input = validateCreateCommentInput(args ?? {});
+      const actor = guard('createComment');
+      const trusted = caps.includes('moderate_comments') || caps.includes('edit_others_posts');
+      const comment = (await this.comments.create({
+        ...input,
+        authorId: actor.sub,
+        trusted,
+      })) as { id: string; body: string; parentId?: string | null; authorName?: string | null };
+      return {
+        id: comment.id,
+        body: comment.body,
+        parentId: comment.parentId ?? null,
+        authorName: comment.authorName ?? null,
+      };
+    };
+    // Auto query fields for public custom post types: slug "book" ->
+    // `books(page, perPage, search): PostList!`, published content only.
+    const cptFields: string[] = [];
+    try {
+      const postTypes = await this.db.query<{ slug: string }>(
+        'SELECT slug FROM post_types WHERE public = true AND builtin = false ORDER BY slug LIMIT 100',
+      );
+      for (const { slug } of postTypes) {
+        const field = cptFieldName(slug);
+        if (!field || field in root) continue;
+        cptFields.push(`${field}(page: Int, perPage: Int, search: String): PostList!`);
+        root[field] = async (args: { page?: number; perPage?: number; search?: string }) => {
+          const result = await this.content.findAll(
+            {
+              postType: slug,
+              page: String(args.page ?? 1),
+              perPage: String(args.perPage ?? 10),
+              search: args.search,
+            } as never,
+            true,
+          );
+          return { total: result.total, items: result.items.map(mapPost) };
+        };
+      }
+    } catch (error) {
+      this.logger.error(`CPT GraphQL fields unavailable: ${String(error)}`);
+    }
     const extensions = this.registry.graphqlExtensions();
     const compiled = compilePluginGraphql(extensions.types, extensions.fields);
-    const built = this.schemaFor(compiled);
+    const built = this.schemaFor(compiled, cptFields);
     for (const field of compiled.fields) {
       const resolver = extensions.fields.find((item) => item.role === field.role && item.name === field.name);
       if (!resolver) continue;
@@ -151,14 +256,19 @@ export class GraphqlController {
     return this.hooks.applyFilters('graphql_response', result);
   }
 
-  private schemaFor(compiled: ReturnType<typeof compilePluginGraphql>): GraphQLSchema {
-    const mutations = compiled.mutations.length ? `type Mutation { ${compiled.mutations.join('\n')} }` : '';
-    const source = `${schemaSource()}\n${compiled.types}\ntype Query { ${CORE_QUERY}\n${compiled.queries.join('\n')} }\n${mutations}`;
+  private schemaFor(
+    compiled: ReturnType<typeof compilePluginGraphql>,
+    cptFields: string[] = [],
+  ): GraphQLSchema {
+    const mutations = `type Mutation { ${CORE_MUTATION}\n${compiled.mutations.join('\n')} }`;
+    const source = `${schemaSource()}\n${compiled.types}\ntype Query { ${CORE_QUERY}\n${cptFields.join('\n')}\n${compiled.queries.join('\n')} }\n${mutations}`;
     try {
       return buildSchema(source);
     } catch (error) {
       this.logger.error(`Plugin GraphQL schema failed, serving core only: ${String(error)}`);
-      return buildSchema(`${schemaSource()}\ntype Query { ${CORE_QUERY} }`);
+      return buildSchema(
+        `${schemaSource()}\ntype Query { ${CORE_QUERY} }\ntype Mutation { ${CORE_MUTATION} }`,
+      );
     }
   }
 

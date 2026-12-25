@@ -1,7 +1,9 @@
 'use client';
 
-import { useState } from 'react';
-import { blockStyleObject, getBlockType } from '@openpress/shared';
+import { useEffect, useRef, useState } from 'react';
+import { blockStyleObject, embedIframeSrc, getBlockType, sanitizeHtml } from '@openpress/shared';
+import { api } from '@/lib/client-api';
+import { effectiveLocks, type BlockLocks } from './editor-helpers';
 import { BlockToolbar } from './block-toolbar';
 import { SlashMenu } from './inserter';
 import { textOf, type CanvasBlock } from './tree';
@@ -42,6 +44,7 @@ export function BlockCanvas({
   onInsert: (type: string) => void;
   onAddChild: (parentId: string, type: string) => void;
   onReorder: (fromId: string, toId: string) => void;
+  ancestors?: CanvasBlock[];
 }) {
   return (
     <>
@@ -87,8 +90,12 @@ function BlockFrame(props: {
   onInsert: (type: string) => void;
   onAddChild: (parentId: string, type: string) => void;
   onReorder: (fromId: string, toId: string) => void;
+  ancestors?: CanvasBlock[];
 }) {
   const { block, selected } = props;
+  const ancestors = props.ancestors ?? [];
+  const locks: BlockLocks = effectiveLocks(block.props, ancestors.map((item) => item.props));
+  const childAncestors = [...ancestors, block];
   const definition = getBlockType(block.type);
   const isSelected = selected === block.id;
   const [slash, setSlash] = useState('');
@@ -124,6 +131,7 @@ function BlockFrame(props: {
       {isSelected ? (
         <BlockToolbar
           block={block}
+          locks={locks}
           onMove={(direction) => props.onMove(block.id, direction)}
           onTransform={(type) => props.onTransform(block.id, type)}
           onAlign={(align) => props.onAlign(block.id, align)}
@@ -142,6 +150,7 @@ function BlockFrame(props: {
             aria-label={definition?.title ?? block.type}
             placeholder={block.type === 'paragraph' ? 'Type / to choose a block' : definition?.title}
             value={textOf(block)}
+            readOnly={locks.edit}
             onChange={(event) => changeText(event.target.value)}
             onKeyDown={(event) => {
               if (slash && event.key === 'Enter') {
@@ -174,6 +183,7 @@ function BlockFrame(props: {
             <label key={key} className="op-gb-field">
               {attributeLabel(key)}
               <input
+                disabled={locks.edit}
                 type={attribute.type === 'number' ? 'number' : 'text'}
                 value={String(block.props[key] ?? attribute.default ?? '')}
                 onChange={(event) =>
@@ -205,12 +215,18 @@ function BlockFrame(props: {
           className="op-gb-write is-code"
           rows={4}
           aria-label="Custom HTML"
+          readOnly={locks.edit}
           value={String(block.props.html ?? '')}
           onChange={(event) => props.onProps(block.id, { ...block.props, html: event.target.value })}
         />
       ) : null}
       {edit === 'table' ? <TableGrid block={block} onProps={(next) => props.onProps(block.id, next)} /> : null}
-      {edit === 'media' || edit === 'url' ? (
+      {(edit as string) === 'dynamic' || (definition as { dynamic?: boolean } | undefined)?.dynamic ? (
+        <DynamicPreview block={block} title={definition?.title ?? block.type} />
+      ) : null}
+      {block.type === 'embed' ? (
+        <EmbedPreview block={block} readOnly={locks.edit} onProps={(next) => props.onProps(block.id, next)} />
+      ) : edit === 'media' || edit === 'url' ? (
         <MediaPreview block={block} />
       ) : null}
       {definition?.supports.text && edit !== 'text' ? (
@@ -218,6 +234,7 @@ function BlockFrame(props: {
           className="op-gb-write"
           rows={2}
           aria-label={`${definition.title} text`}
+          readOnly={locks.edit}
           value={textOf(block)}
           onChange={(event) => props.onText(block.id, event.target.value)}
         />
@@ -227,7 +244,7 @@ function BlockFrame(props: {
           <summary>{String(block.props.summary ?? 'Details')}</summary>
           <div>
             {block.children.map((child) => (
-              <BlockFrame key={child.id} {...props} block={child} />
+              <BlockFrame key={child.id} {...props} block={child} ancestors={childAncestors} />
             ))}
           </div>
         </details>
@@ -236,12 +253,12 @@ function BlockFrame(props: {
         <div className={columns ? 'op-gb-columns' : undefined}>
           {block.children.map((child) => (
             <div key={child.id} className={columns ? 'op-gb-column' : undefined}>
-              <BlockFrame {...props} block={child} />
+              <BlockFrame {...props} block={child} ancestors={childAncestors} />
             </div>
           ))}
         </div>
       ) : null}
-      {isSelected && (block.type === 'columns' || block.type === 'group' || block.type === 'list' || block.type === 'gallery' || block.type === 'buttons' || block.type === 'details') ? (
+      {isSelected && !['all', 'insert', 'contentOnly'].includes(String(block.props.templateLock ?? '')) && (block.type === 'columns' || block.type === 'group' || block.type === 'list' || block.type === 'gallery' || block.type === 'buttons' || block.type === 'details') ? (
         <button
           type="button"
           className="op-gb-textbtn"
@@ -328,6 +345,165 @@ function TableGrid({ block, onProps }: { block: CanvasBlock; onProps: (props: Ca
         </tbody>
       </table>
       <button type="button" className="op-gb-textbtn" onClick={() => write([...rows, rows[0].map(() => '')])}>Add row</button>
+    </div>
+  );
+}
+
+/** Extract rendered HTML from expanded preview blocks (props.html / html / text). */
+function previewHtml(blocks: unknown): string {
+  if (!Array.isArray(blocks)) return '';
+  return blocks
+    .map((item) => {
+      if (!item || typeof item !== 'object') return '';
+      const record = item as { props?: Record<string, unknown>; html?: unknown; content?: { text?: string }[]; children?: unknown };
+      if (typeof record.props?.html === 'string') return record.props.html;
+      if (typeof record.html === 'string') return record.html;
+      const text = (record.content ?? []).map((part) => part.text ?? '').join('');
+      return text + previewHtml(record.children);
+    })
+    .join('');
+}
+
+/**
+ * Server-rendered (dynamic) blocks: ask the API to expand the block and
+ * show the sanitized HTML, debounced while attributes change. Falls back
+ * to a labelled placeholder when the preview is unavailable.
+ */
+function DynamicPreview({ block, title }: { block: CanvasBlock; title: string }) {
+  const [html, setHtml] = useState('');
+  const [failed, setFailed] = useState(false);
+  const blockRef = useRef(block);
+  useEffect(() => {
+    blockRef.current = block;
+  });
+  const signature = `${block.type}:${JSON.stringify(block.props)}`;
+
+  useEffect(() => {
+    let cancelled = false;
+    const timer = setTimeout(() => {
+      api<{ blocks?: unknown[] }>('/dynamic-blocks/preview', {
+        method: 'POST',
+        body: JSON.stringify({ blocks: [blockRef.current] }),
+      })
+        .then((data) => {
+          if (cancelled) return;
+          setHtml(sanitizeHtml(previewHtml(data.blocks)));
+          setFailed(false);
+        })
+        .catch((err: unknown) => {
+          console.error('Dynamic block preview failed', err);
+          if (!cancelled) setFailed(true);
+        });
+    }, 400);
+    return () => {
+      cancelled = true;
+      clearTimeout(timer);
+    };
+  }, [signature]);
+
+  if (html && !failed) {
+    return <div className="op-gb-dynamic" dangerouslySetInnerHTML={{ __html: html }} />;
+  }
+  return (
+    <div className="op-gb-dynamic op-gb-dynamic-fallback">
+      <p style={{ color: '#757575', margin: 0 }}>
+        {title} (dynamic block{failed ? ' — preview unavailable' : ' — loading preview…'})
+      </p>
+    </div>
+  );
+}
+
+interface OembedDescriptor {
+  title?: string;
+  providerName?: string;
+  iframeSrc?: string;
+  html?: string;
+}
+
+/**
+ * Embed block: on URL set/blur, resolve oEmbed discovery, store the
+ * provider/title on the block, and render only an allowlisted iframe
+ * (embedIframeSrc) or sanitized provider HTML; otherwise a plain link.
+ */
+function EmbedPreview({
+  block,
+  readOnly,
+  onProps,
+}: {
+  block: CanvasBlock;
+  readOnly: boolean;
+  onProps: (props: CanvasBlock['props']) => void;
+}) {
+  const url = String(block.props.url ?? '');
+  const [error, setError] = useState('');
+  const propsRef = useRef(block.props);
+  useEffect(() => {
+    propsRef.current = block.props;
+  });
+
+  async function discover(target: string) {
+    const trimmed = target.trim();
+    if (!trimmed || propsRef.current.providerUrl === trimmed) return;
+    try {
+      const data = await api<OembedDescriptor>(`/oembed/discover?url=${encodeURIComponent(trimmed)}`);
+      setError('');
+      onProps({
+        ...propsRef.current,
+        url: trimmed,
+        provider: data.providerName ?? '',
+        title: data.title ?? '',
+        providerUrl: trimmed,
+        ...(data.iframeSrc ? { iframeSrc: data.iframeSrc } : {}),
+        ...(data.html ? { embedHtml: data.html } : {}),
+      });
+    } catch (err) {
+      console.error('oEmbed discovery failed', err);
+      setError('Could not embed that URL.');
+    }
+  }
+
+  // Resolve when a URL arrives from elsewhere (inspector, paste, load).
+  useEffect(() => {
+    if (!url.trim() || block.props.providerUrl === url.trim()) return;
+    const timer = setTimeout(() => void discover(url), 600);
+    return () => clearTimeout(timer);
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [url]);
+
+  const iframeSrc = embedIframeSrc(url) ?? embedIframeSrc(String(block.props.iframeSrc ?? ''));
+  const providerHtml = typeof block.props.embedHtml === 'string' ? sanitizeHtml(block.props.embedHtml) : '';
+  return (
+    <div className="op-gb-embed">
+      <input
+        type="url"
+        className="op-gb-embed-url"
+        aria-label="Embed URL"
+        placeholder="Paste a URL to embed…"
+        value={url}
+        readOnly={readOnly}
+        onChange={(event) => onProps({ ...block.props, url: event.target.value, providerUrl: '' })}
+        onBlur={(event) => void discover(event.target.value)}
+      />
+      {error ? (
+        <p role="alert" style={{ color: '#b32d2e' }}>{error}</p>
+      ) : null}
+      {iframeSrc ? (
+        <iframe
+          className="op-gb-embed-frame"
+          src={iframeSrc}
+          title={String(block.props.title || block.props.provider || 'Embedded content')}
+          loading="lazy"
+          allowFullScreen
+          sandbox="allow-scripts allow-same-origin allow-presentation"
+        />
+      ) : providerHtml ? (
+        <div dangerouslySetInnerHTML={{ __html: providerHtml }} />
+      ) : url ? (
+        <p style={{ color: '#757575' }}>
+          {block.props.provider ? `${String(block.props.provider)}: ` : ''}
+          {block.props.title ? String(block.props.title) : url}
+        </p>
+      ) : null}
     </div>
   );
 }

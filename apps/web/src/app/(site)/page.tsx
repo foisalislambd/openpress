@@ -6,7 +6,7 @@ import {
   getSettings,
   isNotFoundError,
 } from '@/lib/api';
-import { resolveTheme } from '@/lib/themes';
+import { resolveThemeFor } from '@/lib/themes';
 import { renderTemplate } from '@/lib/templates';
 
 export async function generateMetadata(): Promise<Metadata> {
@@ -32,7 +32,7 @@ export default async function HomePage({
 }) {
   const { page } = await searchParams;
   const settings = await getSettings();
-  const theme = await resolveTheme(settings.activeTheme);
+  const theme = await resolveThemeFor(settings);
 
   // "Reading" setting: homepage can be a static page instead of latest posts
   let staticPage: { content: Awaited<ReturnType<typeof getPublicContentById>>; comments: Awaited<ReturnType<typeof getComments>> } | null = null;

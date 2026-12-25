@@ -5,6 +5,9 @@ import { newId } from '../db/ids';
 import { ExtensionRegistry } from '../extensions/extension-registry';
 import { CORE_WIDGETS, coreWidgetView, isCoreWidget, sanitizeWidgetSettings, widgetPlainText, WidgetView } from './widget-render';
 import { currentSiteId } from '../sites/site-context';
+import { validateBlocks } from '../blocks/block-document';
+import { blocksToHtml } from '../cms/publishing';
+import { effectiveBase } from '../settings/permalink-bases';
 
 @Injectable()
 export class WidgetsService {
@@ -27,7 +30,7 @@ export class WidgetsService {
     return { types: this.types(), areas };
   }
 
-  async create(input: { area: string; type: string; title?: string; text?: string }) {
+  async create(input: { area: string; type: string; title?: string; text?: string; blocks?: unknown[] }) {
     const area = areaOf(input.area);
     this.assertType(input.type);
     const position = await this.db.one<{ max: number }>(
@@ -35,7 +38,7 @@ export class WidgetsService {
       [area, currentSiteId()],
     );
     const id = newId();
-    const settings = sanitizeWidgetSettings(input.type, { title: input.title ?? '', text: input.text ?? '' });
+    const settings = sanitizeWidgetSettings(input.type, { title: input.title ?? '', text: input.text ?? '', blocks: this.validatedBlocks(input.type, input.blocks) });
     await this.db.query(
       `INSERT INTO widget_instances (id, area, type, position, settings, "siteId") VALUES ($1, $2, $3, $4, $5::jsonb, $6)`,
       [id, area, input.type, (position?.max ?? -1) + 1, JSON.stringify(settings), currentSiteId()],
@@ -44,7 +47,7 @@ export class WidgetsService {
     return { id };
   }
 
-  async update(id: string, input: { title?: string; text?: string; position?: number; area?: string }) {
+  async update(id: string, input: { title?: string; text?: string; blocks?: unknown[]; position?: number; area?: string }) {
     const current = await this.db.one<{ id: string; type: string; settings: Record<string, unknown>; area: string; position: number }>(
       'SELECT id, type, settings, area, position FROM widget_instances WHERE id = $1 AND "siteId" = $2',
       [id, currentSiteId()],
@@ -54,6 +57,9 @@ export class WidgetsService {
       ...current.settings,
       ...(input.title !== undefined ? { title: input.title } : {}),
       ...(input.text !== undefined ? { text: input.text } : {}),
+      ...(input.blocks !== undefined
+        ? { blocks: this.validatedBlocks(current.type, input.blocks) }
+        : {}),
     });
     const area = input.area ? areaOf(input.area) : current.area;
     await this.db.query(
@@ -87,10 +93,16 @@ export class WidgetsService {
       'SELECT name, slug FROM categories WHERE "siteId" = $1 ORDER BY name ASC LIMIT 20',
       [currentSiteId()],
     );
+    const categoryBase = await this.categoryBase();
     const render = async (area: string) => {
       const views: WidgetView[] = [];
       for (const row of source.filter((item) => item.area === area)) {
-        const core = coreWidgetView(row, { posts, categories });
+        const core = coreWidgetView(row, {
+          posts,
+          categories,
+          categoryBase,
+          blocksHtml: row.type === 'blocks' ? blocksToHtml(row.settings.blocks ?? []) : undefined,
+        });
         if (core) {
           views.push(core);
           continue;
@@ -128,7 +140,7 @@ export class WidgetsService {
         let position = 0;
         for (const item of raw) {
           if (!item || typeof item !== 'object') continue;
-          const row = item as { id?: string; type?: string; title?: string; text?: string };
+          const row = item as { id?: string; type?: string; title?: string; text?: string; blocks?: unknown[] };
           const type = String(row.type ?? 'text');
           if (!isCoreWidget(type) && !type.includes('/')) continue;
           let id = typeof row.id === 'string' && /^[0-9a-f-]{36}$/i.test(row.id) ? row.id : newId();
@@ -136,7 +148,7 @@ export class WidgetsService {
           used.add(id);
           await sql.query(
             `INSERT INTO widget_instances (id, area, type, position, settings, "siteId") VALUES ($1, $2, $3, $4, $5::jsonb, $6)`,
-            [id, area, type, position, JSON.stringify(sanitizeWidgetSettings(type, { title: row.title ?? '', text: row.text ?? '' })), currentSiteId()],
+            [id, area, type, position, JSON.stringify(sanitizeWidgetSettings(type, { title: row.title ?? '', text: row.text ?? '', blocks: this.validatedBlocks(type, row.blocks, true) })), currentSiteId()],
           );
           position += 1;
         }
@@ -157,6 +169,29 @@ export class WidgetsService {
       if (isUndefinedTable(error)) return current;
       throw error;
     }
+  }
+
+  /**
+   * Block widgets store a validated block list. Invalid documents are
+   * rejected on the widget endpoints; the settings-import path drops
+   * them to an empty list instead of failing the whole save.
+   */
+  private validatedBlocks(type: string, blocks: unknown, lenient = false) {
+    if (type !== 'blocks') return undefined;
+    if (blocks === undefined) return [];
+    const validated = validateBlocks(blocks);
+    if (!validated.ok) {
+      if (lenient) return [];
+      throw new BadRequestException(validated.errors[0] ?? 'Invalid widget blocks');
+    }
+    return validated.blocks;
+  }
+
+  private async categoryBase() {
+    const row = await this.db
+      .one<{ value: unknown }>('SELECT value FROM settings WHERE key = $1', ['categoryBase'])
+      .catch(() => null);
+    return effectiveBase(row?.value, 'category');
   }
 
   private assertType(type: string) {
@@ -188,13 +223,13 @@ export class WidgetsService {
     const map = (area: 'sidebar' | 'footer', items: unknown[] | undefined) =>
       (items ?? []).flatMap((item, index) => {
         if (!item || typeof item !== 'object') return [];
-        const record = item as { id?: string; type?: string; title?: string; text?: string };
+        const record = item as { id?: string; type?: string; title?: string; text?: string; blocks?: unknown[] };
         return [{
           id: record.id || `${area}-${index}`,
           area,
           type: String(record.type ?? 'text'),
           position: index,
-          settings: { title: record.title ?? '', text: record.text ?? '' },
+          settings: { title: record.title ?? '', text: record.text ?? '', blocks: Array.isArray(record.blocks) ? record.blocks : [] },
         }];
       });
     return [...map('sidebar', value.sidebar), ...map('footer', value.footer)];
@@ -232,6 +267,9 @@ function project(areas: Record<string, { id: string; type: string; settings: Rec
       type: item.type,
       title: String(item.settings.title ?? ''),
       text: String(item.settings.text ?? ''),
+      ...(item.type === 'blocks'
+        ? { blocks: Array.isArray(item.settings.blocks) ? item.settings.blocks : [] }
+        : {}),
     }));
   const projected: Record<string, { id: string; type: string; title: string; text: string }[]> = {};
   for (const [area, items] of Object.entries(areas)) projected[area] = map(items);

@@ -2,11 +2,13 @@
 
 import { useState } from 'react';
 import { getBlockType } from '@openpress/shared';
+import { blockLocks, type BlockLocks } from './editor-helpers';
 import type { CanvasBlock } from './tree';
 import { WpIcon } from './wp-icons';
 
 export function BlockToolbar({
   block,
+  locks: locksProp,
   onMove,
   onTransform,
   onAlign,
@@ -17,6 +19,7 @@ export function BlockToolbar({
   onLevel,
 }: {
   block: CanvasBlock;
+  locks?: BlockLocks;
   onMove: (direction: -1 | 1) => void;
   onTransform: (type: string) => void;
   onAlign: (align: string) => void;
@@ -28,6 +31,7 @@ export function BlockToolbar({
 }) {
   const [more, setMore] = useState(false);
   const [transform, setTransform] = useState(false);
+  const locks = locksProp ?? blockLocks(block.props);
   const definition = getBlockType(block.type);
   const targets = (definition?.transforms ?? [])
     .map((name) => getBlockType(name))
@@ -35,6 +39,8 @@ export function BlockToolbar({
 
   return (
     <div className="op-gb-toolbar" role="toolbar" aria-label={`${definition?.title ?? block.type} toolbar`} onClick={(event) => event.stopPropagation()}>
+      {!locks.move ? (
+        <>
       <button
         type="button"
         draggable
@@ -53,7 +59,9 @@ export function BlockToolbar({
       <button type="button" aria-label="Move down" onClick={() => onMove(1)}>
         <WpIcon name="chevron-down" />
       </button>
-      {targets.length ? (
+        </>
+      ) : null}
+      {targets.length && !locks.edit ? (
         <span style={{ position: 'relative' }}>
           <button type="button" aria-label="Transform" onClick={() => { setTransform((value) => !value); setMore(false); }}>
             <WpIcon name="block-default" />
@@ -69,7 +77,7 @@ export function BlockToolbar({
           ) : null}
         </span>
       ) : null}
-      {definition?.supports.align ? (
+      {definition?.supports.align && !locks.edit ? (
         <>
           {(['left', 'center', 'right'] as const).map((align) => (
             <button key={align} type="button" aria-label={`Align ${align}`} aria-pressed={String(block.props.align ?? 'left') === align} onClick={() => onAlign(align)}>
@@ -78,7 +86,7 @@ export function BlockToolbar({
           ))}
         </>
       ) : null}
-      {block.type === 'heading' ? (
+      {block.type === 'heading' && !locks.edit ? (
         <span>
           {[1, 2, 3, 4, 5, 6].map((level) => (
             <button key={level} type="button" aria-label={`Heading ${level}`} onClick={() => onLevel(level)}>
@@ -93,10 +101,16 @@ export function BlockToolbar({
         </button>
         {more ? (
           <div className="op-gb-menu" role="menu">
-            <button type="button" onClick={() => { onDuplicate(); setMore(false); }}>Duplicate</button>
+            {!locks.remove ? (
+              <button type="button" onClick={() => { onDuplicate(); setMore(false); }}>Duplicate</button>
+            ) : null}
             <button type="button" onClick={() => { onCopy(); setMore(false); }}>Copy</button>
-            <button type="button" onClick={() => { onGroup(); setMore(false); }}>Group</button>
-            <button type="button" onClick={() => { onRemove(); setMore(false); }}>Remove</button>
+            {!locks.move ? (
+              <button type="button" onClick={() => { onGroup(); setMore(false); }}>Group</button>
+            ) : null}
+            {!locks.remove ? (
+              <button type="button" onClick={() => { onRemove(); setMore(false); }}>Remove</button>
+            ) : null}
           </div>
         ) : null}
       </span>

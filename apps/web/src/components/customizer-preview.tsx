@@ -2,7 +2,13 @@
 
 import { useEffect } from 'react';
 import { safeCss } from '@/lib/safe-html';
-import { sanitizeThemeColor, sanitizeThemeFont, themeFontStack } from '@openpress/shared';
+import {
+  designCss,
+  sanitizeThemeColor,
+  sanitizeThemeFont,
+  themeFontStack,
+  type ThemeDesign,
+} from '@openpress/shared';
 
 export const CUSTOMIZER_PREVIEW = 'openpress-customizer-preview';
 
@@ -14,6 +20,10 @@ export type CustomizerPreviewMessage = {
   additionalCss?: string;
   siteTitle?: string;
   siteDescription?: string;
+  /** Resolved design (theme + variation + overrides) for live preview. */
+  design?: ThemeDesign;
+  /** Prebuilt @font-face rules for uploaded fonts. */
+  fontFaceCss?: string;
 };
 
 function applyPreview(data: CustomizerPreviewMessage) {
@@ -21,6 +31,15 @@ function applyPreview(data: CustomizerPreviewMessage) {
   const background = sanitizeThemeColor(data.background);
   const font = sanitizeThemeFont(data.font);
   const css = [
+    // Only well-formed @font-face rules may ride the preview message.
+    typeof data.fontFaceCss === 'string'
+      ? data.fontFaceCss
+          .slice(0, 20000)
+          .split('\n')
+          .filter((rule) => /^@font-face \{[^}<>]*\}$/.test(rule.trim()))
+          .join('\n')
+      : '',
+    data.design ? designCss(data.design) : '',
     accent ? `:root { --op-accent: ${accent}; }` : '',
     background ? `:root { --op-background: ${background}; } body, .op-site { background: ${background}; }` : '',
     font ? `:root { --op-font: ${themeFontStack(font)}; } body, .op-site { font-family: ${themeFontStack(font)}; }` : '',

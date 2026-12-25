@@ -1,12 +1,19 @@
 import { Injectable } from '@nestjs/common';
 import { kses } from '../html/kses';
+import { AdminField } from './admin-fields';
 import { CollectionSchema } from './collections';
+import {
+  AssetOptions,
+  EnqueuedAsset,
+  assetHref,
+  assetTags,
+  localizeScript,
+  normalizeAssetOptions,
+  sortAssetsByDeps,
+} from './plugin-assets';
 
-export interface AdminField {
-  key: string;
-  label: string;
-  type: 'text' | 'textarea';
-}
+export type { AdminField, AdminFieldOption, AdminFieldType } from './admin-fields';
+export { normalizeAdminFields, validateAdminFieldValue, validateAdminFieldValues } from './admin-fields';
 
 export interface AdminColumn {
   key: string;
@@ -60,7 +67,12 @@ export interface WidgetType {
 export interface Shortcode {
   pluginId: string;
   tag: string;
-  render: (attrs: Record<string, string>) => string | Promise<string>;
+  /**
+   * `innerContent` is the already-expanded content between
+   * `[tag]...[/tag]`, or undefined for a self-closing `[tag]` / `[tag /]`.
+   * Output is escaped as plain text (except the {{form:id}} marker).
+   */
+  render: (attrs: Record<string, string>, innerContent?: string) => string | Promise<string>;
 }
 
 export interface PluginForm {
@@ -68,7 +80,25 @@ export interface PluginForm {
   id: string;
   title: string;
   fields: AdminField[];
-  submit: (values: Record<string, string>) => unknown | Promise<unknown>;
+  submit: (values: Record<string, unknown>) => unknown | Promise<unknown>;
+}
+
+export interface BlockTemplateNode {
+  name: string;
+  attributes?: Record<string, string | number | boolean>;
+  innerBlocks?: BlockTemplateNode[];
+}
+
+/** Inserter variation preset for a plugin block (mirrors shared BlockVariation). */
+export interface BlockVariation {
+  name: string;
+  title: string;
+  description: string;
+  icon: string;
+  keywords: string[];
+  attributes: Record<string, string | number | boolean>;
+  innerBlocks?: BlockTemplateNode[];
+  isDefault?: boolean;
 }
 
 export interface EditorBlock {
@@ -77,9 +107,91 @@ export interface EditorBlock {
   title: string;
   description?: string;
   attributes?: { key: string; type: 'string' | 'number' | 'boolean'; label?: string }[];
+  variations?: BlockVariation[];
   /** Plugin-relative HTML file for the isolated block editor. */
   editor?: string;
   render?: (props: Record<string, unknown>) => string | Promise<string>;
+}
+
+const VARIATION_NAME_RE = /^[a-z0-9][a-z0-9/_-]{0,80}$/;
+const TEMPLATE_BLOCK_RE = /^[a-z][a-z0-9-]*(?:\/[a-z][a-z0-9-]*)?$/;
+const ATTRIBUTE_KEY_RE = /^[a-zA-Z][a-zA-Z0-9_-]{0,63}$/;
+
+function scalarAttributes(raw: unknown): Record<string, string | number | boolean> {
+  const out: Record<string, string | number | boolean> = {};
+  if (!raw || typeof raw !== 'object' || Array.isArray(raw)) return out;
+  for (const [key, value] of Object.entries(raw as Record<string, unknown>).slice(0, 30)) {
+    if (!ATTRIBUTE_KEY_RE.test(key)) continue;
+    if (typeof value === 'string') out[key] = value.slice(0, 500);
+    else if (typeof value === 'number' && Number.isFinite(value)) out[key] = value;
+    else if (typeof value === 'boolean') out[key] = value;
+  }
+  return out;
+}
+
+function templateNodes(raw: unknown, depth: number, budget: { left: number }): BlockTemplateNode[] {
+  if (!Array.isArray(raw) || depth > 4) return [];
+  const out: BlockTemplateNode[] = [];
+  for (const item of raw.slice(0, 20)) {
+    if (budget.left <= 0) break;
+    if (!item || typeof item !== 'object' || Array.isArray(item)) continue;
+    const record = item as Record<string, unknown>;
+    if (typeof record.name !== 'string' || !TEMPLATE_BLOCK_RE.test(record.name)) continue;
+    budget.left -= 1;
+    const node: BlockTemplateNode = { name: record.name };
+    const attributes = scalarAttributes(record.attributes);
+    if (Object.keys(attributes).length) node.attributes = attributes;
+    const inner = templateNodes(record.innerBlocks, depth + 1, budget);
+    if (inner.length) node.innerBlocks = inner;
+    out.push(node);
+  }
+  return out;
+}
+
+/**
+ * Sanitize block variations arriving from a plugin process (untrusted IPC)
+ * before they reach chrome.blocks[].variations and the editor inserter.
+ * Invalid entries are dropped, strings capped, attribute values kept
+ * scalar-only, inner-block templates depth/node capped, names deduped,
+ * and at most one variation stays marked default.
+ */
+export function normalizeBlockVariations(raw: unknown): BlockVariation[] {
+  if (!Array.isArray(raw)) return [];
+  const out: BlockVariation[] = [];
+  const seen = new Set<string>();
+  let defaultSeen = false;
+  for (const item of raw.slice(0, 20)) {
+    if (!item || typeof item !== 'object' || Array.isArray(item)) continue;
+    const record = item as Record<string, unknown>;
+    const name = typeof record.name === 'string' ? record.name : '';
+    const title = typeof record.title === 'string' ? record.title.trim() : '';
+    if (!VARIATION_NAME_RE.test(name) || !title || seen.has(name)) continue;
+    seen.add(name);
+    const variation: BlockVariation = {
+      name,
+      title: title.slice(0, 120),
+      description: typeof record.description === 'string' ? record.description.slice(0, 300) : '',
+      icon:
+        typeof record.icon === 'string' && /^[a-z0-9][a-z0-9-]{0,40}$/.test(record.icon)
+          ? record.icon
+          : 'plugins',
+      keywords: Array.isArray(record.keywords)
+        ? record.keywords
+            .filter((word): word is string => typeof word === 'string')
+            .map((word) => word.slice(0, 40))
+            .slice(0, 10)
+        : [],
+      attributes: scalarAttributes(record.attributes),
+    };
+    const inner = templateNodes(record.innerBlocks, 0, { left: 50 });
+    if (inner.length) variation.innerBlocks = inner;
+    if (record.isDefault === true && !defaultSeen) {
+      variation.isDefault = true;
+      defaultSeen = true;
+    }
+    out.push(variation);
+  }
+  return out;
 }
 
 export interface GraphqlTypeDef {
@@ -118,13 +230,9 @@ export interface PluginRoute {
   }) => unknown | Promise<unknown>;
 }
 
-export interface PluginAsset {
-  pluginId: string;
-  handle: string;
-  href: string;
-  kind: 'style' | 'script';
-  file: string;
-}
+export interface PluginAsset extends EnqueuedAsset {}
+
+export type { AssetOptions };
 
 const SLUG_RE = /^[a-z0-9][a-z0-9-]*$/;
 
@@ -154,8 +262,11 @@ export const RESERVED_BLOCK_NAMES = new Set([
   'spacer', 'buttons', 'columns', 'group', 'cover', 'gallery', 'embed', 'pluginBlock',
   'core/paragraph', 'core/heading', 'core/image', 'core/list', 'core/quote',
 ]);
-const RESERVED_GRAPHQL_FIELDS = new Set(['posts', 'post', 'media', 'categories', 'tags', 'comments']);
-const RESERVED_GRAPHQL_TYPES = new Set(['Post', 'PostList', 'MediaItem', 'Term', 'Comment', 'Query', 'Mutation']);
+const RESERVED_GRAPHQL_FIELDS = new Set([
+  'posts', 'post', 'media', 'categories', 'tags', 'comments',
+  'createContent', 'updateContent', 'deleteContent', 'createComment',
+]);
+const RESERVED_GRAPHQL_TYPES = new Set(['Post', 'PostList', 'MediaItem', 'Term', 'Comment', 'DeleteResult', 'Query', 'Mutation']);
 
 function assertCap(rows: { pluginId: string }[], pluginId: string, kind: string) {
   const cap = REGISTRATION_CAPS[kind] ?? 50;
@@ -180,15 +291,125 @@ export function escapePluginText(value: string) {
     .replace(/"/g, '&quot;');
 }
 
-export function expandShortcodes(input: string, render: (tag: string, attrs: Record<string, string>) => string) {
-  return input.replace(/\[([a-zA-Z][\w-]*)(\s+[^\]]+)?\]/g, (full, tag: string, raw: string | undefined) => {
-    const attrs: Record<string, string> = {};
-    if (raw) {
-      for (const match of raw.matchAll(/([\w-]+)="([^"]*)"/g)) attrs[match[1]] = match[2];
+export interface ShortcodeNode {
+  tag: string;
+  attrs: Record<string, string>;
+  /** Raw inner text for `[tag]inner[/tag]`, null for self-closing. */
+  inner: string | null;
+  raw: string;
+}
+
+const SHORTCODE_RE = /\[(\/?)([a-zA-Z][\w-]*)((?:\s+[^\]]*?)?)(\/?)\]/g;
+
+function parseShortcodeAttrs(raw: string | undefined): Record<string, string> {
+  const attrs: Record<string, string> = {};
+  if (!raw) return attrs;
+  for (const match of raw.matchAll(/([\w-]+)(?:\s*=\s*(?:"([^"]*)"|'([^']*)'|([^\s\]]+)))?/g)) {
+    attrs[match[1]] = match[2] ?? match[3] ?? match[4] ?? 'true';
+  }
+  return attrs;
+}
+
+/**
+ * Split text into literal strings and registered shortcode nodes.
+ * Enclosing shortcodes match their closing tag with same-tag nesting
+ * counted, so `[box][box]x[/box][/box]` pairs correctly. Unregistered
+ * tags and stray closing tags stay literal (registered shortcodes nested
+ * inside them still expand). A registered open tag with no closing tag
+ * is treated as self-closing, preserving the original behaviour.
+ */
+export function parseShortcodes(
+  input: string,
+  isRegistered: (tag: string) => boolean,
+): (string | ShortcodeNode)[] {
+  const nodes: (string | ShortcodeNode)[] = [];
+  const matches = [...input.matchAll(SHORTCODE_RE)];
+  let cursor = 0;
+  let index = 0;
+  const pushText = (text: string) => {
+    if (text) nodes.push(text);
+  };
+  while (index < matches.length) {
+    const match = matches[index];
+    const start = match.index ?? 0;
+    const [, closing, tag, rawAttrs, selfClosing] = match;
+    if (closing || !isRegistered(tag)) {
+      index += 1;
+      continue;
     }
-    const next = render(tag, attrs);
-    return next === full ? full : next;
-  });
+    pushText(input.slice(cursor, start));
+    const attrs = parseShortcodeAttrs(rawAttrs);
+    if (selfClosing) {
+      nodes.push({ tag, attrs, inner: null, raw: match[0] });
+      cursor = start + match[0].length;
+      index += 1;
+      continue;
+    }
+    // Find the matching [/tag], counting nested opens of the same tag.
+    let depth = 1;
+    let closeIndex = -1;
+    for (let scan = index + 1; scan < matches.length; scan += 1) {
+      const candidate = matches[scan];
+      if (candidate[2] !== tag) continue;
+      if (candidate[1]) {
+        depth -= 1;
+        if (depth === 0) {
+          closeIndex = scan;
+          break;
+        }
+      } else if (!candidate[4]) {
+        depth += 1;
+      }
+    }
+    if (closeIndex === -1) {
+      nodes.push({ tag, attrs, inner: null, raw: match[0] });
+      cursor = start + match[0].length;
+      index += 1;
+    } else {
+      const close = matches[closeIndex];
+      const innerStart = start + match[0].length;
+      const innerEnd = close.index ?? innerStart;
+      nodes.push({
+        tag,
+        attrs,
+        inner: input.slice(innerStart, innerEnd),
+        raw: input.slice(start, innerEnd + close[0].length),
+      });
+      cursor = innerEnd + close[0].length;
+      index = closeIndex + 1;
+    }
+  }
+  pushText(input.slice(cursor));
+  return nodes;
+}
+
+const MAX_SHORTCODE_DEPTH = 5;
+const MAX_SHORTCODE_RENDERS = 50;
+
+/**
+ * Synchronous expansion. Inner content is expanded first and passed to
+ * render as the second argument; returning the raw match leaves it literal.
+ */
+export function expandShortcodes(
+  input: string,
+  render: (tag: string, attrs: Record<string, string>, innerContent?: string) => string,
+  isRegistered: (tag: string) => boolean = () => true,
+) {
+  let budget = MAX_SHORTCODE_RENDERS;
+  const expand = (text: string, depth: number): string => {
+    if (depth > MAX_SHORTCODE_DEPTH) return text;
+    return parseShortcodes(text, isRegistered)
+      .map((node) => {
+        if (typeof node === 'string') return node;
+        if (budget <= 0) return node.raw;
+        budget -= 1;
+        const inner = node.inner === null ? undefined : expand(node.inner, depth + 1);
+        const next = render(node.tag, node.attrs, inner);
+        return next === node.raw ? node.raw : next;
+      })
+      .join('');
+  };
+  return expand(input, 0);
 }
 
 @Injectable()
@@ -270,11 +491,44 @@ export class ExtensionRegistry {
     if (!form) return '';
     const inputs = form.fields
       .map((field) => {
-        const control =
-          field.type === 'textarea'
-            ? `<textarea name="${escapePluginText(field.key)}"></textarea>`
-            : `<input name="${escapePluginText(field.key)}">`;
-        return `<p><label>${escapePluginText(field.label)} ${control}</label></p>`;
+        const name = escapePluginText(field.key);
+        const placeholder = field.placeholder
+          ? ` placeholder="${escapePluginText(field.placeholder)}"`
+          : '';
+        const required = field.required ? ' required' : '';
+        let control: string;
+        switch (field.type) {
+          case 'textarea':
+          case 'code':
+            control = `<textarea name="${name}"${placeholder}${required}></textarea>`;
+            break;
+          case 'select':
+            control = `<select name="${name}"${required}>${(field.options ?? [])
+              .map(
+                (option) =>
+                  `<option value="${escapePluginText(option.value)}">${escapePluginText(option.label)}</option>`,
+              )
+              .join('')}</select>`;
+            break;
+          case 'checkbox':
+            control = `<input type="checkbox" name="${name}" value="true">`;
+            break;
+          case 'number': {
+            const min = field.min != null ? ` min="${field.min}"` : '';
+            const max = field.max != null ? ` max="${field.max}"` : '';
+            control = `<input type="number" name="${name}"${min}${max}${placeholder}${required}>`;
+            break;
+          }
+          case 'url':
+          case 'email':
+          case 'color':
+            control = `<input type="${field.type}" name="${name}"${placeholder}${required}>`;
+            break;
+          default:
+            control = `<input name="${name}"${placeholder}${required}>`;
+        }
+        const help = field.help ? ` <small>${escapePluginText(field.help)}</small>` : '';
+        return `<p><label>${escapePluginText(field.label)} ${control}</label>${help}</p>`;
       })
       .join('');
     return `<form method="post" action="/api/plugins/${escapePluginText(pluginId)}/forms/${escapePluginText(id)}">${inputs}<p><button type="submit">Send</button></p></form>`;
@@ -323,7 +577,7 @@ export class ExtensionRegistry {
       assertCap(this.blocks, block.pluginId, 'blocks');
     }
     this.blocks = this.blocks.filter((row) => !(row.pluginId === block.pluginId && row.name === block.name));
-    this.blocks.push(block);
+    this.blocks.push({ ...block, variations: normalizeBlockVariations(block.variations) });
   }
 
   addRoute(route: PluginRoute) {
@@ -407,7 +661,19 @@ export class ExtensionRegistry {
     this.assets = this.assets.filter(
       (row) => !(row.pluginId === asset.pluginId && row.handle === asset.handle && row.kind === asset.kind),
     );
-    this.assets.push(asset);
+    const { deps, version, media, placement, data } = normalizeAssetOptions(asset);
+    this.assets.push({
+      pluginId: asset.pluginId,
+      handle: asset.handle,
+      href: asset.href,
+      kind: asset.kind,
+      file,
+      ...(deps ? { deps } : {}),
+      ...(version ? { version } : {}),
+      ...(media ? { media } : {}),
+      placement: placement ?? 'head',
+      ...(data !== undefined ? { data } : {}),
+    });
   }
 
   adminPages() {
@@ -420,6 +686,24 @@ export class ExtensionRegistry {
 
   listMetaBoxes() {
     return this.metaBoxes.map(({ pluginId, id, title, postTypes, fields }) => ({ pluginId, id, title, postTypes, fields }));
+  }
+
+  /**
+   * Metabox field definitions applying to any of the given post types,
+   * keyed by field key (first registration wins on a key clash). Content
+   * saves validate/coerce submitted values against these, so a metabox
+   * value is never trusted from the browser as-is.
+   */
+  metaboxFieldsFor(postTypes: string[]): Map<string, AdminField> {
+    const wanted = new Set(postTypes);
+    const fields = new Map<string, AdminField>();
+    for (const box of this.metaBoxes) {
+      if (!box.postTypes.some((postType) => wanted.has(postType))) continue;
+      for (const field of box.fields) {
+        if (!fields.has(field.key)) fields.set(field.key, field);
+      }
+    }
+    return fields;
   }
 
   listNotices() {
@@ -445,12 +729,13 @@ export class ExtensionRegistry {
   }
 
   blocksForEditor() {
-    return this.blocks.map(({ pluginId, name, title, description, attributes, editor }) => ({
+    return this.blocks.map(({ pluginId, name, title, description, attributes, variations, editor }) => ({
       pluginId,
       name,
       title,
       description,
       attributes: attributes ?? [],
+      variations: variations ?? [],
       editor: Boolean(editor),
     }));
   }
@@ -459,8 +744,32 @@ export class ExtensionRegistry {
     return this.blocks.find((block) => block.name === name) ?? null;
   }
 
+  /**
+   * Enqueued assets in dependency order. The original fields
+   * (pluginId/href/kind/handle) are unchanged; href carries the version
+   * cache-buster, and deps/version/media/placement/data are additive.
+   */
   assetsForSite() {
-    return this.assets.map(({ pluginId, href, kind, handle }) => ({ pluginId, href, kind, handle }));
+    return sortAssetsByDeps(this.assets).map((asset) => ({
+      pluginId: asset.pluginId,
+      href: assetHref(asset),
+      kind: asset.kind,
+      handle: asset.handle,
+      deps: asset.deps ?? [],
+      version: asset.version ?? null,
+      media: asset.media ?? null,
+      placement: asset.placement ?? 'head',
+      data: asset.data ?? null,
+      dataScript: localizeScript(asset),
+    }));
+  }
+
+  /** Rendered <link>/<script> tags (incl. localize data) per placement. */
+  assetTagsForSite() {
+    return {
+      head: assetTags(this.assets, 'head'),
+      footer: assetTags(this.assets, 'footer'),
+    };
   }
 
   assetFile(pluginId: string, file: string) {
@@ -503,20 +812,38 @@ export class ExtensionRegistry {
   }
 
   async expandBlocks(blocks: unknown[]): Promise<unknown[]> {
-    const apply = async (input: string) => {
-      const matches = [...input.matchAll(/\[([a-zA-Z][\w-]*)(\s+[^\]]+)?\]/g)].slice(0, 50);
-      let next = input;
-      for (const match of matches) {
-        const shortcode = this.shortcodes.find((row) => row.tag === match[1]);
-        if (!shortcode) continue;
-        const attrs: Record<string, string> = {};
-        if (match[2]) {
-          for (const attr of match[2].matchAll(/([\w-]+)="([^"]*)"/g)) attrs[attr[1]] = attr[2];
+    let budget = MAX_SHORTCODE_RENDERS;
+    const apply = async (input: string, depth = 0): Promise<string> => {
+      if (depth > MAX_SHORTCODE_DEPTH) return input;
+      const nodes = parseShortcodes(input, (tag) =>
+        this.shortcodes.some((row) => row.tag === tag),
+      );
+      let next = '';
+      for (const node of nodes) {
+        if (typeof node === 'string') {
+          next += node;
+          continue;
         }
-        const raw = String(await shortcode.render(attrs));
+        const shortcode = this.shortcodes.find((row) => row.tag === node.tag);
+        if (!shortcode || budget <= 0) {
+          next += node.raw;
+          continue;
+        }
+        budget -= 1;
+        // Inner content expands first (nested shortcodes compose), then
+        // the enclosing render receives it; escaping happens once, on the
+        // outermost output, exactly as for self-closing shortcodes.
+        const inner = node.inner === null ? undefined : await apply(node.inner, depth + 1);
+        const raw = String(await shortcode.render(node.attrs, inner));
         const marker = /^\{\{form:([a-z0-9-]+)\}\}$/.exec(raw.trim());
-        const rendered = marker ? this.renderForm(shortcode.pluginId, marker[1]) : escapePluginText(raw);
-        next = next.replace(match[0], rendered);
+        // Escape once at the outermost level; inner renders pass through
+        // raw so nested output is not double-escaped.
+        next +=
+          marker && depth === 0
+            ? this.renderForm(shortcode.pluginId, marker[1])
+            : depth === 0
+              ? escapePluginText(raw)
+              : raw;
       }
       return next;
     };

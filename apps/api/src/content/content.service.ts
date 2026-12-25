@@ -5,6 +5,7 @@ import {
   Injectable,
   Logger,
   NotFoundException,
+  Optional,
   UnauthorizedException,
 } from '@nestjs/common';
 import { ConfigService } from '@nestjs/config';
@@ -22,9 +23,10 @@ import { Db, DbService } from '../db/db.service';
 import { isUndefinedTable, isUniqueViolation } from '../db/errors';
 import { newId } from '../db/ids';
 import { buildPermalink, buildSeoDocument, templateCandidates } from '../cms/publishing';
-import { ExtensionRegistry } from '../extensions/extension-registry';
+import { ExtensionRegistry, validateAdminFieldValue } from '../extensions/extension-registry';
 import { HooksService } from '../hooks/hooks.service';
 import { ModelingService } from '../modeling/modeling.service';
+import { DynamicBlocksService } from '../dynamic-blocks/dynamic-blocks.service';
 import { SettingsService } from '../settings/settings.service';
 import {
   AutosaveDto,
@@ -33,13 +35,17 @@ import {
   UpdateContentDto,
 } from './content.dto';
 import { categoryIdsForPost } from './default-category';
+import { normalizePostFormat, postFormatClass } from './post-formats';
+import { termArchivePath } from '../settings/permalink-bases';
 import { ContentViewer, canReadFull, canReadInLibrary, needsBodyRedaction } from './content-access';
 import { assertFieldValue, canWriteMetaKey, metaValueTooLarge } from './meta-policy';
 import { findUniqueSlug, slugBase } from '../db/slug';
 import { normalizeSchedule, redactPasswordContent, signUnlock, unlockSecret, verifyUnlock } from './visibility';
+import { bumpPublicCacheVersion } from '../core/public-cache';
 
 const CONTENT_COLUMNS = `c.id, c.type, c.status, c.visibility, c.sticky, c."commentStatus",
   c.title, c.slug, c.excerpt, c.blocks, c.seo, c."postType", c.locale, c."translationGroup",
+  c."parentId", c."menuOrder", c."pageTemplate", c.format,
   c."coverImage", c."publishedAt", c."scheduledAt", c."authorId", c."createdAt", c."updatedAt"`;
 
 const META_KEY = /^[a-zA-Z][a-zA-Z0-9_]{0,63}$/;
@@ -64,6 +70,10 @@ type ContentRow = {
   coverImage: string | null;
   publishedAt: Date | null;
   scheduledAt: Date | null;
+  parentId: string | null;
+  menuOrder: number;
+  pageTemplate: string | null;
+  format: string;
   authorId: string;
   createdAt: Date;
   updatedAt: Date;
@@ -101,6 +111,7 @@ export class ContentService {
     private modeling: ModelingService,
     private caps: CapabilitiesService,
     config: ConfigService,
+    @Optional() private dynamicBlocks?: DynamicBlocksService,
   ) {
     // Never a known fallback: without JWT_SECRET, unlock tokens use an
     // ephemeral per-process secret (unforgeable, invalid after restart).
@@ -212,6 +223,7 @@ export class ContentService {
       shaped.metaQuery = undefined;
       shaped.taxQuery = undefined;
       shaped.authorId = query.authorId;
+      shaped.format = query.format;
       shaped.visibility = undefined;
       shaped.status = undefined;
     }
@@ -239,7 +251,7 @@ export class ContentService {
     const [rows, totalRow] = await Promise.all([
       this.db.query<ContentRow>(
         `SELECT ${CONTENT_COLUMNS},
-                json_build_object('id', u.id, 'name', u.name, 'avatarUrl', u."avatarUrl") AS author
+                json_build_object('id', u.id, 'name', u.name, 'avatarUrl', u."avatarUrl", 'slug', u.slug) AS author
          FROM contents c
          JOIN users u ON u.id = c."authorId"
          ${where}
@@ -339,10 +351,10 @@ export class ContentService {
   async create(dto: CreateContentDto, user: JwtPayload) {
     const resolved = await this.resolvedPostType(dto.type ?? 'POST', dto.postType);
     const type = resolved.type;
-    await this.assertCanCreate(user, type);
+    await this.assertCanCreate(user, type, resolved.postType);
     const scheduled = normalizeSchedule(dto.status ?? 'DRAFT', dto.scheduledAt);
     const status = scheduled.status;
-    await this.assertCanSetStatus(user, status, type);
+    await this.assertCanSetStatus(user, status, type, undefined, resolved.postType);
     if (status === 'SCHEDULED' && !scheduled.scheduledAt) {
       throw new BadRequestException('scheduledAt is required to schedule');
     }
@@ -356,6 +368,10 @@ export class ContentService {
     const blocks = await this.filterBlocks(dto.blocks ?? [], user);
     const fields = await this.validatedFields(dto.fields, resolved.postType, user);
     const categoryIds = await this.categoriesFor(type, dto.categoryIds, true);
+    const authorId = await this.validatedAuthorId(dto.authorId, user, type, user.sub);
+    const format = await this.formatForCreate(dto.format, type);
+    const parentId = await this.validatedParentId(dto.parentId, type, null);
+    const pageTemplate = this.validatedPageTemplate(dto.pageTemplate);
     const id = newId();
     // Slug allocation races another create: retry with the next suffix
     // instead of surfacing a spurious 409. Terms/fields are written inside
@@ -369,10 +385,10 @@ export class ContentService {
             `INSERT INTO contents (
                id, type, "postType", locale, "translationGroup", status, visibility, sticky, "commentStatus", title, slug, excerpt,
                blocks, seo, "coverImage", "passwordHash", "publishedAt", "scheduledAt",
-               "authorId", "updatedAt", "siteId"
+               "authorId", "updatedAt", "siteId", "parentId", "menuOrder", "pageTemplate", format
              ) VALUES (
                $1, $2::"ContentType", $3, $4, $5, $6::"ContentStatus", $7, $8, $9, $10, $11, $12,
-               $13::jsonb, $14::jsonb, $15, $16, $17, $18, $19, now(), $20
+               $13::jsonb, $14::jsonb, $15, $16, $17, $18, $19, now(), $20, $21, $22, $23, $24
              )`,
             [
               id,
@@ -393,8 +409,12 @@ export class ContentService {
               passwordHash,
               status === 'PUBLISHED' ? (scheduled.scheduledAt ?? new Date()) : null,
               scheduled.scheduledAt,
-              user.sub,
+              authorId,
               currentSiteId(),
+              parentId,
+              dto.menuOrder ?? 0,
+              pageTemplate,
+              format,
             ],
           );
           await this.linkTerms(sql, id, categoryIds, dto.tagIds, false);
@@ -410,6 +430,7 @@ export class ContentService {
     }
     if (lastError) throw new ConflictException('Slug already in use');
     const content = await this.findOne(id);
+    bumpPublicCacheVersion();
     await this.hooks.doAction('content.created', content);
     await this.hooks.doAction('save_post', content);
     if (status === 'PUBLISHED') await this.hooks.doAction('content.published', content);
@@ -437,12 +458,16 @@ export class ContentService {
     if (structuralChange && !await this.caps.allows(user.sub, 'edit_others_posts')) {
       throw new ForbiddenException('Only editors and admins can change type, post type, locale, or translation group');
     }
+    const nextAuthorId =
+      dto.authorId !== undefined && dto.authorId !== existing.authorId
+        ? await this.validatedAuthorId(dto.authorId, user, dto.type ?? existing.type, existing.authorId)
+        : undefined;
     const translationGroup =
       dto.translationGroup !== undefined
         ? await this.assertTranslationGroup(dto.translationGroup ?? undefined, user, id)
         : undefined;
     const nextStatusRaw = dto.status ?? existing.status;
-    if (dto.status) await this.assertCanSetStatus(user, dto.status, dto.type ?? existing.type, existing.status);
+    if (dto.status) await this.assertCanSetStatus(user, dto.status, dto.type ?? existing.type, existing.status, existing.postType);
     const scheduled = normalizeSchedule(
       nextStatusRaw,
       dto.scheduledAt ?? (existing.scheduledAt ? new Date(existing.scheduledAt) : null),
@@ -452,7 +477,7 @@ export class ContentService {
       throw new BadRequestException('scheduledAt is required to schedule');
     }
     if (nextStatus !== nextStatusRaw) {
-      await this.assertCanSetStatus(user, nextStatus, dto.type ?? existing.type, existing.status);
+      await this.assertCanSetStatus(user, nextStatus, dto.type ?? existing.type, existing.status, existing.postType);
     }
     const nextVisibility = dto.visibility ?? existing.visibility;
     const currentHash = await this.passwordHashOf(id);
@@ -473,6 +498,12 @@ export class ContentService {
       dto.categoryIds !== undefined,
     );
     const blocks = dto.blocks !== undefined ? await this.filterBlocks(dto.blocks, user, id) : undefined;
+    const nextParentId =
+      dto.parentId !== undefined
+        ? await this.validatedParentId(dto.parentId, dto.type ?? existing.type, id)
+        : undefined;
+    const nextPageTemplate =
+      dto.pageTemplate !== undefined ? this.validatedPageTemplate(dto.pageTemplate) : undefined;
 
     let lastError: unknown = null;
     for (let attempt = 0; attempt < 5; attempt += 1) {
@@ -511,6 +542,11 @@ export class ContentService {
           if (dto.visibility != null) add('visibility', dto.visibility);
           if (dto.sticky != null) add('sticky', dto.sticky);
           if (dto.commentStatus != null) add('"commentStatus"', dto.commentStatus);
+          if (nextParentId !== undefined) add('"parentId"', nextParentId);
+          if (dto.menuOrder != null) add('"menuOrder"', dto.menuOrder);
+          if (nextPageTemplate !== undefined) add('"pageTemplate"', nextPageTemplate);
+          if (dto.format !== undefined) add('format', normalizePostFormat(dto.format));
+          if (nextAuthorId !== undefined) add('"authorId"', nextAuthorId);
           if (dto.excerpt != null) add('excerpt', dto.excerpt);
           if (blocks !== undefined) add('blocks', JSON.stringify(blocks), '::jsonb');
           if (dto.seo !== undefined) add('seo', JSON.stringify(dto.seo), '::jsonb');
@@ -552,6 +588,7 @@ export class ContentService {
     if (lastError) throw new ConflictException('Slug already in use');
 
     const content = await this.findOne(id);
+    bumpPublicCacheVersion();
     await this.hooks.doAction('content.updated', content);
     await this.hooks.doAction('save_post', content);
     if (becomingPublished) await this.hooks.doAction('content.published', content);
@@ -571,6 +608,7 @@ export class ContentService {
         [id, currentSiteId()],
       );
       const trashed = { id, type: existing.type, status: 'TRASHED', title: existing.title, slug: existing.slug };
+      bumpPublicCacheVersion();
       await this.hooks.doAction('content.trashed', trashed);
       return { id, trashed: true };
     }
@@ -580,6 +618,7 @@ export class ContentService {
       [id, currentSiteId()],
     );
     if (!removed) throw new NotFoundException('Content not found');
+    bumpPublicCacheVersion();
     await this.hooks.doAction('content.deleted', removed);
     await this.hooks.doAction('delete_post', removed);
     return { id, deleted: true };
@@ -591,7 +630,7 @@ export class ContentService {
     if (viewer && !canReadFull(viewer, existing)) throw new NotFoundException('Content not found');
     return this.db.query(
       `SELECT r.id, r."contentId", r.title, r.blocks, r."authorId", r."createdAt",
-              json_build_object('id', u.id, 'name', u.name) AS author
+              json_build_object('id', u.id, 'name', u.name, 'slug', u.slug) AS author
        FROM revisions r
        JOIN users u ON u.id = r."authorId"
        WHERE r."contentId" = $1
@@ -674,6 +713,7 @@ export class ContentService {
        ON CONFLICT ("contentId", "metaKey") DO UPDATE SET "metaValue" = EXCLUDED."metaValue"`,
       [newId(), contentId, key, json],
     );
+    bumpPublicCacheVersion();
     return this.listMeta(contentId);
   }
 
@@ -687,6 +727,7 @@ export class ContentService {
       'DELETE FROM content_meta WHERE "contentId" = $1 AND "metaKey" = $2',
       [contentId, key],
     );
+    bumpPublicCacheVersion();
     return this.listMeta(contentId);
   }
 
@@ -701,6 +742,7 @@ export class ContentService {
          AND "scheduledAt" <= now()
        RETURNING id, "siteId"`,
     );
+    for (const row of rows) bumpPublicCacheVersion(row.siteId);
     for (const row of rows) {
       try {
         await runWithSite(row.siteId, async () => {
@@ -800,7 +842,32 @@ export class ContentService {
 
   private async decoratePublic<T extends { title: string; excerpt: string | null; blocks: unknown }>(view: T, settings?: Record<string, unknown>) {
     const withPatterns = await this.modeling.expandSyncedPatterns(Array.isArray(view.blocks) ? view.blocks : []);
-    const expanded = await this.registry.expandBlocks(withPatterns);
+    const withPlugins = await this.registry.expandBlocks(withPatterns);
+    // Dynamic blocks expand last, after patterns and plugin blocks,
+    // with this content as their post context.
+    const source = view as unknown as {
+      id?: string;
+      slug?: string;
+      coverImage?: string | null;
+      publishedAt?: string | Date | null;
+      author?: { name?: string } | string | null;
+    };
+    const expanded = this.dynamicBlocks
+      ? await this.dynamicBlocks.expand(withPlugins, {
+          id: source.id,
+          title: view.title,
+          slug: source.slug,
+          excerpt: view.excerpt,
+          coverImage: source.coverImage,
+          publishedAt: source.publishedAt,
+          author: source.author,
+          // Body context so a postContent block (in the body or a
+          // template bound to this post) renders the current post.
+          // withPlugins derives from the (possibly password-redacted)
+          // view blocks, so locked content never leaks through it.
+          blocks: withPlugins,
+        })
+      : withPlugins;
     const filteredRaw = await this.hooks.applyFilters('content.public', { ...view, blocks: expanded });
     const filtered =
       filteredRaw && typeof filteredRaw === 'object'
@@ -821,6 +888,8 @@ export class ContentService {
       : incomingTemplates;
     const viewOut = {
       ...filtered,
+      format: normalizePostFormat((filtered as { format?: unknown }).format),
+      formatClass: postFormatClass((filtered as { format?: unknown }).format),
       ...(templates ? { templates } : {}),
       title: typeof title === 'string' ? title : filtered.title,
       excerpt: typeof excerpt === 'string' ? excerpt : filtered.excerpt,
@@ -888,6 +957,8 @@ export class ContentService {
         status: 'DRAFT',
         excerpt: existing.excerpt ?? undefined,
         blocks: existing.blocks,
+        format: normalizePostFormat((existing as { format?: unknown }).format),
+        authorId: existing.authorId,
       },
       user,
     );
@@ -952,14 +1023,35 @@ export class ContentService {
         ).catch(() => [])
       : [];
     const byKey = new Map(definitions.map((row) => [row.fieldKey, row]));
+    // Plugin metabox definitions for this post type (the editor also
+    // shows generic post/page boxes on custom types, so mirror that).
+    const metaboxFields = this.registry.metaboxFieldsFor?.([
+      postType,
+      postType === 'page' ? 'page' : 'post',
+    ]) ?? new Map();
+    const validated: [string, unknown][] = [];
     for (const [key, value] of entries) {
       if (!META_KEY.test(key)) throw new BadRequestException(`Invalid field key ${key}`);
       if (!canWriteMetaKey(key, privileged)) throw new ForbiddenException('That field key is reserved');
       if (metaValueTooLarge(value)) throw new BadRequestException('Field value is too large');
       const definition = byKey.get(key);
-      if (definition) assertFieldValue(key, definition.fieldType, definition.settings, value);
+      if (definition) {
+        assertFieldValue(key, definition.fieldType, definition.settings, value);
+        validated.push([key, value]);
+        continue;
+      }
+      const metaboxField = metaboxFields.get(key);
+      if (metaboxField) {
+        try {
+          validated.push([key, validateAdminFieldValue(metaboxField, value)]);
+        } catch (error) {
+          throw new BadRequestException(error instanceof Error ? error.message : `Invalid field ${key}`);
+        }
+        continue;
+      }
+      validated.push([key, value]);
     }
-    return entries;
+    return validated;
   }
 
   private async writeFieldsInTx(sql: Db, contentId: string, entries: [string, unknown][]) {
@@ -1006,7 +1098,84 @@ export class ContentService {
     });
   }
 
-  private async assertCanCreate(user: JwtPayload, type: string) {
+  /**
+   * Per-post-type capability map (post_types.capabilities, migration 020):
+   * { edit, editOthers, publish, delete, deleteOthers }. Empty/absent keys
+   * fall back to the built-in post/page capabilities. manage_options
+   * holders always pass a custom capability (admins must not lock
+   * themselves out by registering a capability no role carries yet).
+   */
+  private async postTypeCaps(postType?: string): Promise<Record<string, string>> {
+    if (!postType || postType === 'post' || postType === 'page') return {};
+    try {
+      const row = await this.db.one<{ capabilities: unknown }>(
+        'SELECT capabilities FROM post_types WHERE slug = $1',
+        [postType],
+      );
+      const caps = row?.capabilities;
+      if (!caps || typeof caps !== 'object' || Array.isArray(caps)) return {};
+      const out: Record<string, string> = {};
+      for (const [key, value] of Object.entries(caps as Record<string, unknown>)) {
+        if (typeof value === 'string' && /^[a-z][a-z0-9_]{0,63}$/.test(value)) out[key] = value;
+      }
+      return out;
+    } catch (error) {
+      if (isUndefinedTable(error)) return {};
+      throw error;
+    }
+  }
+
+  private async hasCap(user: JwtPayload, capability: string, custom = false) {
+    if (await this.caps.allows(user.sub, capability)) return true;
+    return custom && (await this.caps.allows(user.sub, 'manage_options'));
+  }
+
+  /** Page parent: same-site page, never self or a descendant (cycle-safe). */
+  private async validatedParentId(
+    parentId: string | null | undefined,
+    type: string,
+    selfId: string | null,
+  ): Promise<string | null> {
+    if (!parentId) return null;
+    if (type !== 'PAGE') throw new BadRequestException('Only pages can have a parent page');
+    if (selfId && parentId === selfId) throw new BadRequestException('A page cannot be its own parent');
+    const parent = await this.db.one<{ id: string; type: string }>(
+      'SELECT id, type FROM contents WHERE id = $1 AND "siteId" = $2',
+      [parentId, currentSiteId()],
+    );
+    if (!parent || parent.type !== 'PAGE') throw new BadRequestException('Parent page was not found');
+    // Walk up from the proposed parent; reaching self means a cycle.
+    let cursor: string | null = parentId;
+    for (let depth = 0; depth < 50 && cursor; depth += 1) {
+      if (selfId && cursor === selfId) {
+        throw new BadRequestException('A page cannot be moved under its own descendant');
+      }
+      const row: { parentId: string | null } | null = await this.db.one(
+        'SELECT "parentId" FROM contents WHERE id = $1 AND "siteId" = $2',
+        [cursor, currentSiteId()],
+      );
+      cursor = row?.parentId ?? null;
+    }
+    return parentId;
+  }
+
+  private validatedPageTemplate(value: string | null | undefined): string | null {
+    if (!value) return null;
+    const name = value.trim().toLowerCase();
+    if (!/^[a-z0-9][a-z0-9-]{0,60}$/.test(name)) {
+      throw new BadRequestException('Invalid page template name');
+    }
+    return name;
+  }
+
+  private async assertCanCreate(user: JwtPayload, type: string, postType?: string) {
+    const caps = await this.postTypeCaps(postType);
+    if (caps.edit) {
+      if (!await this.hasCap(user, caps.edit, true)) {
+        throw new ForbiddenException('You cannot create content of this type');
+      }
+      return;
+    }
     if (type === 'PAGE') {
       if (!await this.caps.allows(user.sub, 'edit_pages')) {
         throw new ForbiddenException('Only editors and admins can create pages');
@@ -1018,7 +1187,19 @@ export class ContentService {
     }
   }
 
-  private async assertCanEdit(user: JwtPayload, existing: { type: string; authorId: string }) {
+  private async assertCanEdit(
+    user: JwtPayload,
+    existing: { type: string; authorId: string; postType?: string },
+  ) {
+    const caps = await this.postTypeCaps(existing.postType);
+    if (caps.edit || caps.editOthers) {
+      const own = existing.authorId === user.sub;
+      const needed = own ? caps.edit : (caps.editOthers ?? caps.edit);
+      if (needed && !await this.hasCap(user, needed, true)) {
+        throw new ForbiddenException('You cannot edit this content');
+      }
+      if (needed) return;
+    }
     if (existing.type === 'PAGE') {
       if (!await this.caps.allows(user.sub, 'edit_pages')) {
         throw new ForbiddenException('Only editors and admins can edit pages');
@@ -1033,7 +1214,19 @@ export class ContentService {
     }
   }
 
-  private async assertCanDelete(user: JwtPayload, existing: { type: string; authorId: string }) {
+  private async assertCanDelete(
+    user: JwtPayload,
+    existing: { type: string; authorId: string; postType?: string },
+  ) {
+    const caps = await this.postTypeCaps(existing.postType);
+    if (caps.delete || caps.deleteOthers) {
+      const own = existing.authorId === user.sub;
+      const needed = own ? caps.delete : (caps.deleteOthers ?? caps.delete);
+      if (needed && !await this.hasCap(user, needed, true)) {
+        throw new ForbiddenException('You cannot delete this content');
+      }
+      if (needed) return;
+    }
     if (existing.type === 'PAGE') {
       if (!await this.caps.allows(user.sub, 'delete_pages')) {
         throw new ForbiddenException('Only editors and admins can delete pages');
@@ -1048,16 +1241,30 @@ export class ContentService {
     }
   }
 
-  private async assertCanSetStatus(user: JwtPayload, status: string, type: string, fromStatus?: string) {
+  private async assertCanSetStatus(
+    user: JwtPayload,
+    status: string,
+    type: string,
+    fromStatus?: string,
+    postType?: string,
+  ) {
+    const caps = await this.postTypeCaps(postType);
     if (status === 'PUBLISHED' || status === 'SCHEDULED') {
-      if (!await this.caps.allows(user.sub, publishCapability(type))) {
+      const publishCap = caps.publish ?? publishCapability(type);
+      if (!await this.hasCap(user, publishCap, Boolean(caps.publish))) {
         throw new ForbiddenException('You do not have permission to publish');
       }
     }
     if (status === 'TRASHED' || fromStatus === 'TRASHED') {
-      const deleteCap = type === 'PAGE' ? 'delete_pages' : 'delete_posts';
-      if (!await this.caps.allowsAny(user.sub, [deleteCap, 'delete_others_posts', 'edit_others_posts'])) {
-        throw new ForbiddenException('You cannot trash or restore content');
+      if (caps.delete) {
+        if (!await this.hasCap(user, caps.delete, true)) {
+          throw new ForbiddenException('You cannot trash or restore content');
+        }
+      } else {
+        const deleteCap = type === 'PAGE' ? 'delete_pages' : 'delete_posts';
+        if (!await this.caps.allowsAny(user.sub, [deleteCap, 'delete_others_posts', 'edit_others_posts'])) {
+          throw new ForbiddenException('You cannot trash or restore content');
+        }
       }
     }
   }
@@ -1077,15 +1284,24 @@ export class ContentService {
       locale: query.locale,
       status: query.status,
       authorId: query.authorId,
+      format: query.format,
+      parentId: query.parentId,
       search: query.search,
       category: query.category,
       tag: query.tag,
       after: query.after,
       before: query.before,
-      month: query.month,
+      // `month` is the legacy YYYYMM library filter; a 1-2 digit month is
+      // the date-archive month and pairs with year/day instead.
+      month: query.month && query.month.length === 6 ? query.month : undefined,
+      year: query.year,
+      archiveMonth: query.month && query.month.length !== 6 ? query.month : undefined,
+      day: query.day,
+      m: query.m,
       visibility: query.visibility?.includes(',') ? query.visibility.split(',') : query.visibility,
-      orderBy: query.orderBy as ContentQueryInput['orderBy'],
-      order: query.order === 'ASC' ? 'ASC' : query.order === 'DESC' ? 'DESC' : undefined,
+      orderBy: query.orderBy,
+      orderby: query.orderby,
+      order: query.order,
       sticky: query.sticky === 'only' || query.sticky === 'exclude' ? query.sticky : undefined,
       publicOnly,
       page: query.page,
@@ -1114,7 +1330,7 @@ export class ContentService {
   private async findRow(column: 'id' | 'slug', value: string, publicOnly = false) {
     const row = await this.db.one<ContentRow>(
       `SELECT ${CONTENT_COLUMNS},
-              json_build_object('id', u.id, 'name', u.name, 'avatarUrl', u."avatarUrl") AS author
+              json_build_object('id', u.id, 'name', u.name, 'avatarUrl', u."avatarUrl", 'slug', u.slug) AS author
        FROM contents c
        JOIN users u ON u.id = c."authorId"
        WHERE c."${column}" = $1 AND c."siteId" = $2`,
@@ -1160,6 +1376,7 @@ export class ContentService {
     const countsByContent = new Map(counts.map((row) => [row.contentId, row.count]));
     const settings = await this.settings.getAll();
     const structure = String(settings.permalinkStructure ?? '/%postname%/');
+    const bases = { categoryBase: settings.categoryBase, tagBase: settings.tagBase };
     const groups = rows.map((row) => row.translationGroup).filter((group): group is string => Boolean(group));
     const translations = groups.length
       ? await this.db.query<{ id: string; slug: string; locale: string; translationGroup: string; publishedAt: Date | null; postType: string }>(
@@ -1197,16 +1414,102 @@ export class ContentService {
         }));
       return {
         ...row,
+        format: normalizePostFormat(row.format),
+        formatClass: postFormatClass(row.format),
         passwordProtected: row.visibility === 'PASSWORD',
-        categories: rowCategories,
-        tags: tagsByContent.get(row.id) ?? [],
+        categories: rowCategories.map((category) => ({
+          ...category,
+          link: termArchivePath('category', category.slug, bases),
+        })),
+        tags: (tagsByContent.get(row.id) ?? []).map((tag) => ({
+          ...tag,
+          link: termArchivePath('tag', tag.slug, bases),
+        })),
         terms: customTerms.filter((term) => term.contentId === row.id),
         translations: siblings,
         permalink,
-        templates: templateCandidates({ kind: 'single', postType: row.postType, slug: row.slug }),
+        templates: [
+          ...(row.pageTemplate ? [row.pageTemplate] : []),
+          ...templateCandidates({ kind: 'single', postType: row.postType, slug: row.slug }),
+        ],
         _count: { comments: countsByContent.get(row.id) ?? 0 },
       };
     });
+  }
+
+  /**
+   * Author list for quick/bulk edit + editor author select: site members
+   * who can edit posts (or pages). Requires the same capability as
+   * changing an author, so the list never leaks to plain authors.
+   */
+  async listAuthors(user: JwtPayload, type: 'POST' | 'PAGE' = 'POST') {
+    await this.assertCanChangeAuthor(user, type);
+    const needed = type === 'PAGE' ? 'edit_pages' : 'edit_posts';
+    const rows = await this.db.query<{
+      id: string;
+      name: string;
+      displayName: string | null;
+      role: string;
+    }>(
+      `SELECT u.id, u.name, u."displayName", COALESCE(su.role, u.role) AS role
+       FROM users u
+       LEFT JOIN site_users su ON su."userId" = u.id AND su."siteId" = $1
+       WHERE ($1 = 'site_main' OR su."userId" IS NOT NULL)
+       ORDER BY lower(u.name) ASC
+       LIMIT 500`,
+      [currentSiteId()],
+    );
+    const authors: { id: string; name: string; role: string }[] = [];
+    for (const row of rows) {
+      const caps = await this.caps.roleCapabilities(row.role);
+      if (caps.includes(needed) || caps.includes('manage_options')) {
+        authors.push({
+          id: row.id,
+          name: row.displayName || row.name,
+          role: row.role,
+        });
+      }
+    }
+    return authors;
+  }
+
+  private async assertCanChangeAuthor(user: JwtPayload, type: string) {
+    const allowed =
+      type === 'PAGE'
+        ? await this.caps.allowsAny(user.sub, ['edit_others_pages', 'edit_pages'])
+        : await this.caps.allows(user.sub, 'edit_others_posts');
+    if (!allowed) {
+      throw new ForbiddenException('You cannot change the author of this content');
+    }
+  }
+
+  /**
+   * Resolve a requested author change. Unchanged/self assignment needs
+   * no extra capability; assigning someone else needs edit_others_*
+   * (legacy edit_pages accepted for pages) and the target must be a
+   * site member who can edit that content type.
+   */
+  private async validatedAuthorId(
+    requested: string | undefined,
+    user: JwtPayload,
+    type: string,
+    currentAuthorId: string,
+  ): Promise<string> {
+    if (!requested || requested === currentAuthorId) return currentAuthorId;
+    await this.assertCanChangeAuthor(user, type);
+    const authors = await this.listAuthors(user, type === 'PAGE' ? 'PAGE' : 'POST');
+    if (!authors.some((author) => author.id === requested)) {
+      throw new BadRequestException('Author was not found or cannot edit this content type');
+    }
+    return requested;
+  }
+
+  /** Explicit format wins; new posts fall back to the writing default. */
+  private async formatForCreate(requested: string | undefined, type: string) {
+    if (requested !== undefined) return normalizePostFormat(requested);
+    if (type !== 'POST') return 'standard';
+    const settings = await this.settings.getAll();
+    return normalizePostFormat(settings.defaultPostFormat);
   }
 
   private async categoriesFor(type: string, explicit: string[] | undefined, applyDefault: boolean) {

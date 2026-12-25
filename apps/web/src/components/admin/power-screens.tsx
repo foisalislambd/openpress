@@ -855,6 +855,9 @@ export function MediaEditScreen({ id }: { id: string }) {
             <Button type="button" variant="secondary" onClick={() => transform(`/media/${encodeURIComponent(id)}/transform`, { flip: 'horizontal' }, 'Could not flip the image')}>Flip horizontal</Button>
             <Button type="button" variant="secondary" onClick={() => transform(`/media/${encodeURIComponent(id)}/transform`, { width: 1200 }, 'Could not resize the image')}>Resize to 1200px</Button>
             <Button type="button" variant="secondary" onClick={() => transform(`/media/${encodeURIComponent(id)}/regenerate`, {}, 'Could not regenerate sizes')}>Regenerate sizes</Button>
+            {media.hasOriginal ? (
+              <Button type="button" variant="secondary" onClick={() => transform(`/media/${encodeURIComponent(id)}/restore-original`, {}, 'Could not restore the original')}>Restore original</Button>
+            ) : null}
             <Button type="button" variant="secondary" onClick={() => router.push('/admin/media')}>Back</Button>
           </div>
           <Label>Attachment terms</Label>
@@ -881,6 +884,32 @@ export function MediaEditScreen({ id }: { id: string }) {
             ))}
             {terms.length === 0 ? <span className="text-[#646970]">No taxonomy terms yet.</span> : null}
           </div>
+          {media.exif ? (
+            <div className="text-[13px]">
+              <Label>EXIF (admin only)</Label>
+              <dl className="space-y-0.5">
+                {(
+                  [
+                    ['Camera', [media.exif.make, media.exif.model].filter(Boolean).join(' ')],
+                    ['Taken', media.exif.dateTimeOriginal ?? media.exif.dateTime],
+                    ['Exposure', media.exif.exposureTime],
+                    ['Aperture', media.exif.fNumber ? `f/${media.exif.fNumber}` : undefined],
+                    ['ISO', media.exif.iso],
+                    ['Focal length', media.exif.focalLengthMm ? `${media.exif.focalLengthMm}mm` : undefined],
+                    ['Software', media.exif.software],
+                    ['GPS in file', media.exif.gpsPresent ? 'Yes (coordinates never stored or shown)' : undefined],
+                  ] as [string, string | number | undefined][]
+                )
+                  .filter(([, value]) => value !== undefined && value !== '')
+                  .map(([label, value]) => (
+                    <div key={label} className="flex justify-between gap-2">
+                      <dt className="text-[#646970]">{label}</dt>
+                      <dd>{value}</dd>
+                    </div>
+                  ))}
+              </dl>
+            </div>
+          ) : null}
           {media.srcset ? <p className="break-all text-xs text-[#646970]">srcset: {media.srcset}</p> : null}
         </form>
       </div>

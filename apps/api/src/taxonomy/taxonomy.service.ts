@@ -10,6 +10,7 @@ import { newId } from '../db/ids';
 import { currentSiteId } from '../sites/site-context';
 import { findUniqueSlug } from '../db/slug';
 import { metaValueTooLarge } from '../content/meta-policy';
+import { HooksService, NOOP_HOOKS } from '../hooks/hooks.service';
 
 type TermRow = {
   id: string;
@@ -28,7 +29,14 @@ function presentTerm(row: TermRow) {
 
 @Injectable()
 export class TaxonomyService {
-  constructor(private db: DbService) {}
+  private readonly hooks: HooksService;
+
+  constructor(
+    private db: DbService,
+    hooks?: HooksService,
+  ) {
+    this.hooks = hooks ?? NOOP_HOOKS;
+  }
 
   async categories() {
     const rows = await this.db.query<TermRow>(
@@ -47,7 +55,7 @@ export class TaxonomyService {
   }
 
   async createCategory(name: string, description?: string, parentId?: string) {
-    name = name.trim().slice(0, 120);
+    name = String(await this.hooks.applyFilters('term.name', name, { taxonomy: 'category' }) ?? name).trim().slice(0, 120);
     if (!name) throw new BadRequestException('Name is required');
     description = description?.slice(0, 1000);
     if (parentId) {
@@ -58,7 +66,7 @@ export class TaxonomyService {
       if (!parent) throw new BadRequestException('Parent category was not found');
     }
     try {
-      return await this.db.one(
+      const created = await this.db.one(
         `INSERT INTO categories (id, name, slug, description, "parentId", "siteId")
          VALUES ($1, $2, $3, $4, $5, $6)
          RETURNING id, name, slug, description, "parentId", "createdAt"`,
@@ -71,6 +79,8 @@ export class TaxonomyService {
           currentSiteId(),
         ],
       );
+      await this.hooks.doAction('term.created', { taxonomy: 'category', term: created });
+      return created;
     } catch (error) {
       if (isUniqueViolation(error)) {
         throw new ConflictException('A category with this slug already exists');
@@ -121,6 +131,7 @@ export class TaxonomyService {
         params,
       );
       if (!row) throw new NotFoundException('Category not found');
+      await this.hooks.doAction('term.updated', { taxonomy: 'category', term: row });
       return row;
     } catch (error) {
       if (isUniqueViolation(error)) {
@@ -136,6 +147,7 @@ export class TaxonomyService {
       [id, currentSiteId()],
     );
     if (!row) throw new NotFoundException('Category not found');
+    await this.hooks.doAction('term.deleted', { taxonomy: 'category', id });
     return row;
   }
 
@@ -156,15 +168,17 @@ export class TaxonomyService {
   }
 
   async createTag(name: string) {
-    name = name.trim().slice(0, 120);
+    name = String(await this.hooks.applyFilters('term.name', name, { taxonomy: 'tag' }) ?? name).trim().slice(0, 120);
     if (!name) throw new BadRequestException('Name is required');
     try {
-      return await this.db.one(
+      const created = await this.db.one(
         `INSERT INTO tags (id, name, slug, "siteId")
          VALUES ($1, $2, $3, $4)
          RETURNING id, name, slug, "createdAt"`,
         [newId(), name, await this.uniqueSlug('tag', name), currentSiteId()],
       );
+      await this.hooks.doAction('term.created', { taxonomy: 'tag', term: created });
+      return created;
     } catch (error) {
       if (isUniqueViolation(error)) {
         throw new ConflictException('A tag with this slug already exists');
@@ -194,6 +208,7 @@ export class TaxonomyService {
         params,
       );
       if (!row) throw new NotFoundException('Tag not found');
+      await this.hooks.doAction('term.updated', { taxonomy: 'tag', term: row });
       return row;
     } catch (error) {
       if (isUniqueViolation(error)) throw new ConflictException('A tag with this slug already exists');
@@ -207,6 +222,7 @@ export class TaxonomyService {
       [id, currentSiteId()],
     );
     if (!row) throw new NotFoundException('Tag not found');
+    await this.hooks.doAction('term.deleted', { taxonomy: 'tag', id });
     return row;
   }
 

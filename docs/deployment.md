@@ -7,8 +7,8 @@ Production checklist for OpenPress.
 Released versions are on GHCR. Pin the version from `VERSION.md` (see [releasing.md](releasing.md)):
 
 ```bash
-docker pull ghcr.io/foisalislambd/openpress-api:1.1.0
-docker pull ghcr.io/foisalislambd/openpress-web:1.1.0
+docker pull ghcr.io/foisalislambd/openpress-api:1.2.0
+docker pull ghcr.io/foisalislambd/openpress-web:1.2.0
 ```
 
 From a GitHub checkout, `node packages/create-openpress/bin/create-openpress.mjs compose <version>` prints a Compose file that pins those images (postgres, redis, one-shot migrate, api, worker, web, with persistent volumes). It does not pull them. `npx create-openpress` is not published. A normal project scaffold (`create-openpress <directory>`) copies this source tree instead, and `docker-compose.prod.yml` builds images from that source. Image tags for a version exist after that version is merged to `main` and the Release workflow finishes. See [releasing.md](releasing.md).
@@ -97,6 +97,10 @@ Set `WEB_ORIGIN` to your public site URL for CORS.
 ## File storage
 
 `UPLOAD_DIR` must be **persistent** across deploys. Both Compose files mount named volumes for uploads, plugins, and themes, shared by the API and worker. For multi-instance APIs, use shared storage: NFS, or the built-in S3-compatible driver (`STORAGE_DRIVER=s3` plus the `S3_*` variables in `apps/api/.env.example`).
+
+## Backups
+
+Stored and scheduled backups are written under `BACKUP_DIR` (default `backups/` next to the API process). Like uploads, it must be **persistent**: both Compose files (production build and the GHCR file from `create-openpress compose`) set `BACKUP_DIR=/app/apps/api/backups` and mount a named `backups` volume there, shared by the API and worker, so backups survive image updates and container recreates. Without a persistent volume, stored backups vanish with the container while their database rows remain. For a non-Compose deploy, point `BACKUP_DIR` at a durable directory (and include it in your own off-site backup rotation — a volume on the same host is not disaster recovery).
 
 Themes and plugins:
 

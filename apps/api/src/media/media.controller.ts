@@ -152,6 +152,10 @@ export class MediaController {
     @Query('month') month?: string,
     @Query('mime') mime?: string,
     @Query('author') author?: string,
+    @Query('orderby') orderby?: string,
+    @Query('orderBy') orderBy?: string,
+    @Query('order') order?: string,
+    @Query('status') status?: string,
     @CurrentUser() user?: JwtPayload,
   ) {
     if (!user) throw new ForbiddenException('You cannot access the media library');
@@ -162,14 +166,29 @@ export class MediaController {
       search,
       month,
       mime,
+      orderby,
+      orderBy,
+      order,
+      status,
       authorId: author === 'me' ? user?.sub : undefined,
       viewerId: user?.sub,
     });
   }
 
+  /** Bulk move-to-trash (kept as bulk-delete for existing clients). */
   @Post('bulk-delete')
   async bulkDelete(@Body() body: { ids?: string[] }, @CurrentUser() user: JwtPayload) {
-    return this.media.removeMany(Array.isArray(body.ids) ? body.ids.slice(0, 100) : [], await this.actor(user));
+    return this.media.removeMany(Array.isArray(body.ids) ? body.ids.slice(0, 100) : [], await this.actor(user), 'trash');
+  }
+
+  @Post('bulk-restore')
+  async bulkRestore(@Body() body: { ids?: string[] }, @CurrentUser() user: JwtPayload) {
+    return this.media.removeMany(Array.isArray(body.ids) ? body.ids.slice(0, 100) : [], await this.actor(user), 'restore');
+  }
+
+  @Post('bulk-delete-permanent')
+  async bulkDeletePermanent(@Body() body: { ids?: string[] }, @CurrentUser() user: JwtPayload) {
+    return this.media.removeMany(Array.isArray(body.ids) ? body.ids.slice(0, 100) : [], await this.actor(user), 'permanent');
   }
 
   @Post('upload')
@@ -177,7 +196,10 @@ export class MediaController {
   @UseInterceptors(
     FileInterceptor('file', {
       storage,
-      limits: { fileSize: 25 * 1024 * 1024 },
+      // Hard ceiling = max configurable network limit (512 MB). The
+      // effective per-site limit is enforced in MediaService.create with
+      // a clear error naming that site's limit.
+      limits: { fileSize: 512 * 1024 * 1024 },
       fileFilter: (_req, file, cb) => {
         const allowed = [
           'image/jpeg',
@@ -246,8 +268,38 @@ export class MediaController {
     return this.media.crop(id, dto, await this.actor(user));
   }
 
+  @Post(':id/restore-original')
+  async restoreOriginal(@Param('id') id: string, @CurrentUser() user: JwtPayload) {
+    return this.media.restoreOriginal(id, await this.actor(user));
+  }
+
+  @Post(':id/restore')
+  async restore(@Param('id') id: string, @CurrentUser() user: JwtPayload) {
+    return this.media.restore(id, await this.actor(user));
+  }
+
+  /** Soft delete (move to trash). Permanent delete is DELETE :id/permanent. */
   @Delete(':id')
   async remove(@Param('id') id: string, @CurrentUser() user: JwtPayload) {
     return this.media.remove(id, await this.actor(user));
+  }
+
+  @Delete(':id/permanent')
+  async removePermanent(@Param('id') id: string, @CurrentUser() user: JwtPayload) {
+    return this.media.removePermanent(id, await this.actor(user));
+  }
+}
+
+/**
+ * Public attachment page data: GET /media/public/attachment/<slug-or-id>.
+ * No auth; trashed media 404s and EXIF/metadata never leaves the API here.
+ */
+@Controller('media/public')
+export class PublicAttachmentController {
+  constructor(private media: MediaService) {}
+
+  @Get('attachment/:slugOrId')
+  async attachment(@Param('slugOrId') slugOrId: string) {
+    return this.media.findPublicAttachment(slugOrId);
   }
 }

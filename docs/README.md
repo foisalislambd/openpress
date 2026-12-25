@@ -17,6 +17,7 @@ Welcome to the OpenPress docs. Pick a guide below.
 - [Plugins](plugins.md) — server plugins, collections, and admin screens
 - [Hooks](hooks.md) — actions and filters core fires
 - [Roles & permissions](roles-and-permissions.md) — who can do what
+- [WordPress parity](wordpress-parity.md) — feature matrix and deliberate non-goals
 
 ## Operations
 

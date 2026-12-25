@@ -1,6 +1,6 @@
 import type { Metadata } from 'next';
 import { getPublicPosts, getSettings } from '@/lib/api';
-import { resolveTheme } from '@/lib/themes';
+import { resolveThemeFor } from '@/lib/themes';
 import { renderTemplate } from '@/lib/templates';
 
 export const metadata: Metadata = {
@@ -16,7 +16,7 @@ export default async function SearchPage({
 }) {
   const { q = '', page = '1' } = await searchParams;
   const settings = await getSettings();
-  const theme = await resolveTheme(settings.activeTheme);
+  const theme = await resolveThemeFor(settings);
   const query = q.trim();
   // No catch: API-down throws to the error boundary instead of a soft-404
   // 200 page that looks like "no results".

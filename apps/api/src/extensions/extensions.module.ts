@@ -8,11 +8,14 @@ import {
 } from './extensions.controller';
 import { PluginsService } from './plugins.service';
 import { InstalledThemesService } from './themes.service';
+import { SiteEditorController } from './site-editor.controller';
+import { SiteEditorService } from './site-editor.service';
+import { DirectoryService } from './directory.service';
 
 @Module({
   imports: [AuthModule, WidgetsModule, CronModule],
-  controllers: [PluginsController, InstalledThemesController],
-  providers: [PluginsService, InstalledThemesService],
-  exports: [InstalledThemesService],
+  controllers: [PluginsController, InstalledThemesController, SiteEditorController],
+  providers: [PluginsService, InstalledThemesService, DirectoryService, SiteEditorService],
+  exports: [InstalledThemesService, PluginsService, DirectoryService, SiteEditorService],
 })
 export class ExtensionsModule {}

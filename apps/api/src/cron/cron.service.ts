@@ -9,6 +9,7 @@ const DEFAULTS: { hook: string; intervalSeconds: number }[] = [
   { hook: 'openpress.publish_due', intervalSeconds: 30 },
   { hook: 'openpress.purge_stale', intervalSeconds: 3600 },
   { hook: 'openpress.health_beat', intervalSeconds: 300 },
+  { hook: 'openpress.retention', intervalSeconds: 86400 },
 ];
 
 @Injectable()

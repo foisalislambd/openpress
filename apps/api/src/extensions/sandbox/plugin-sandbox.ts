@@ -16,7 +16,7 @@ export interface PluginRegistration {
   slug?: string;
   title?: string;
   menuTitle?: string;
-  fields?: { key: string; label: string; type?: string }[];
+  fields?: unknown;
   widgetId?: string;
   name?: string;
   tag?: string;
@@ -26,6 +26,7 @@ export interface PluginRegistration {
   handle?: string;
   file?: string;
   assetKind?: 'style' | 'script';
+  assetOptions?: unknown;
   screen?: string;
   entry?: string;
   editor?: string;
@@ -40,6 +41,8 @@ export interface PluginRegistration {
   html?: string;
   postTypes?: string[];
   attributes?: { key: string; type?: string; label?: string }[];
+  /** Block variations (untrusted; sanitized parent-side). */
+  variations?: unknown;
   schema?: unknown;
   version?: string;
   noticeType?: string;

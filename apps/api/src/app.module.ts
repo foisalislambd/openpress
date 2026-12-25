@@ -11,6 +11,7 @@ import { TaxonomyModule } from './taxonomy/taxonomy.module';
 import { MediaModule } from './media/media.module';
 import { CommentsModule } from './comments/comments.module';
 import { SettingsModule } from './settings/settings.module';
+import { OpsModule } from './ops/ops.module';
 import { ExtensionsModule } from './extensions/extensions.module';
 import { HooksModule } from './hooks/hooks.module';
 import { FeedsModule } from './feeds/feeds.module';
@@ -22,6 +23,7 @@ import { I18nModule } from './i18n/i18n.module';
 import { JobsModule } from './jobs/jobs.module';
 import { McpModule } from './mcp/mcp.module';
 import { ModelingModule } from './modeling/modeling.module';
+import { DynamicBlocksModule } from './dynamic-blocks/dynamic-blocks.module';
 import { PlatformModule } from './platform/platform.module';
 import { WpModule } from './rest/wp.module';
 import { CapabilitiesModule } from './auth/capabilities.module';
@@ -31,6 +33,8 @@ import { RewriteModule } from './rewrite/rewrite.module';
 import { WidgetsModule } from './widgets/widgets.module';
 import { SitesModule } from './sites/sites.module';
 import { CsrfGuard } from './auth/csrf.guard';
+import { DesignModule } from './themes/design.module';
+import { P10Module } from './p10/p10.module';
 
 @Module({
   imports: [
@@ -54,6 +58,7 @@ import { CsrfGuard } from './auth/csrf.guard';
     FeedsModule,
     ToolsModule,
     ModelingModule,
+    DynamicBlocksModule,
     JobsModule,
     I18nModule,
     WpModule,
@@ -63,6 +68,9 @@ import { CsrfGuard } from './auth/csrf.guard';
     WidgetsModule,
     RewriteModule,
     CronModule,
+    OpsModule,
+    DesignModule,
+    P10Module,
   ],
   providers: [
     AppPasswordMiddleware,

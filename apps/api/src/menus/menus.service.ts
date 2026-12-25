@@ -5,10 +5,18 @@ import { newId } from '../db/ids';
 import { FlatMenuItem, menuParentError, nestMenuItems, safeMenuUrl } from './menu-tree';
 import { currentSiteId } from '../sites/site-context';
 import { findUniqueSlug, slugBase } from '../db/slug';
+import { HooksService, NOOP_HOOKS } from '../hooks/hooks.service';
 
 @Injectable()
 export class MenusService {
-  constructor(private db: DbService) {}
+  private readonly hooks: HooksService;
+
+  constructor(
+    private db: DbService,
+    hooks?: HooksService,
+  ) {
+    this.hooks = hooks ?? NOOP_HOOKS;
+  }
 
   async list() {
     const menus = await this.db.query<{ id: string; name: string; slug: string }>(
@@ -56,6 +64,7 @@ export class MenusService {
   async remove(id: string) {
     const removed = await this.db.one('DELETE FROM nav_menus WHERE id = $1 AND "siteId" = $2 RETURNING id', [id, currentSiteId()]);
     if (!removed) throw new NotFoundException('Menu not found');
+    await this.hooks.doAction('menu.deleted', { id });
     await this.syncSettings();
     return removed;
   }
@@ -153,6 +162,7 @@ export class MenusService {
       [id, currentSiteId()],
     );
     if (!removed) throw new NotFoundException('Menu item not found');
+    await this.hooks.doAction('menu.deleted', { itemId: id });
     await this.syncSettings();
     return removed;
   }
@@ -269,6 +279,7 @@ export class MenusService {
     const menuLocations = locationNames(listed.locations, byId);
     await this.writeSetting('menus', menus);
     await this.writeSetting('menuLocations', menuLocations);
+    await this.hooks.doAction('menu.saved', { menus: listed.menus.map((menu) => menu.id) });
   }
 
   private async writeSetting(key: string, value: unknown) {

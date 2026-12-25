@@ -1,6 +1,6 @@
 {
   "name": "@openpress/plugin-sdk",
-  "version": "1.1.0",
+  "version": "1.2.0",
   "description": "TypeScript types and helpers for OpenPress server plugins",
   "license": "MIT",
   "type": "module",
@@ -10,6 +10,10 @@
     ".": {
       "types": "./dist/index.d.ts",
       "import": "./dist/index.js"
+    },
+    "./testing": {
+      "types": "./dist/testing.d.ts",
+      "import": "./dist/testing.js"
     }
   },
   "files": [

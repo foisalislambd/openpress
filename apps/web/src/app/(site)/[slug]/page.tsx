@@ -2,13 +2,22 @@ import { cookies } from 'next/headers';
 import { notFound } from 'next/navigation';
 import type { Metadata } from 'next';
 import { PasswordGate } from '@/components/password-gate';
-import { getComments, getPublicContentBySlug, getSettings, isNotFoundError } from '@/lib/api';
-import { resolveTheme } from '@/lib/themes';
+import {
+  getCommentsPage,
+  getPublicContentBySlug,
+  getPublicPosts,
+  getSettings,
+  isNotFoundError,
+} from '@/lib/api';
+import { resolveThemeFor } from '@/lib/themes';
 import { renderTemplate } from '@/lib/templates';
 import { jsonForScript } from '@/lib/safe-html';
+import { commentPageSize, parsePageParam } from '../archive-helpers';
+import type { ThemeSingleProps } from '@openpress/shared';
 
 interface Props {
   params: Promise<{ slug: string }>;
+  searchParams?: Promise<{ cpage?: string; page?: string }>;
 }
 
 /**
@@ -87,10 +96,11 @@ export async function generateMetadata({ params }: Props): Promise<Metadata> {
   };
 }
 
-export default async function ContentPage({ params }: Props) {
+export default async function ContentPage({ params, searchParams }: Props) {
   const { slug } = await params;
+  const { cpage, page } = (await searchParams) ?? {};
   const settings = await getSettings();
-  const theme = await resolveTheme(settings.activeTheme);
+  const theme = await resolveThemeFor(settings);
   const unlock = await readUnlockToken(slug);
 
   let content;
@@ -107,14 +117,54 @@ export default async function ContentPage({ params }: Props) {
     return <PasswordGate slug={slug} title={content.title} excerpt={content.excerpt} />;
   }
 
-  const comments = await getComments(content.id);
+  // Reading settings: the designated posts page lists latest posts
+  // instead of rendering its own content (static homepage companion).
+  if (
+    content.type === 'PAGE' &&
+    settings.homepageType === 'static-page' &&
+    settings.postsPageId &&
+    settings.postsPageId === content.id
+  ) {
+    const posts = await getPublicPosts({
+      page: page ?? 1,
+      perPage: settings.postsPerPage ?? 10,
+    });
+    return renderTemplate(theme, ['home', 'index'], theme.Archive, {
+      settings,
+      title: content.title,
+      posts,
+      paginationBasePath: `/${encodeURIComponent(slug)}`,
+    });
+  }
+
+  // Comment pagination: ?cpage=N over threaded top-level comments, page
+  // size from the discussion setting (default 20). Themes receive the page
+  // slice as `comments` plus a `commentPagination` extra prop (the default
+  // theme renders prev/next + page numbers from it; other themes ignore it
+  // and simply show the requested page).
+  const perPage = commentPageSize(settings);
+  let commentsPage = await getCommentsPage(content.id, parsePageParam(cpage), perPage);
+  if (commentsPage.total > 0 && commentsPage.page > commentsPage.totalPages) {
+    commentsPage = await getCommentsPage(content.id, commentsPage.totalPages, perPage);
+  }
   const fallback = content.type === 'PAGE' ? theme.Page : theme.Post;
+  const props = {
+    settings,
+    content,
+    comments: commentsPage.items,
+    commentPagination: {
+      page: commentsPage.page,
+      totalPages: commentsPage.totalPages,
+      total: commentsPage.total,
+      basePath: `/${encodeURIComponent(slug)}`,
+    },
+  } as ThemeSingleProps;
   return (
     <>
       {content.seoHead ? (
         <script type="application/ld+json" dangerouslySetInnerHTML={{ __html: jsonForScript(content.seoHead.jsonLd) }} />
       ) : null}
-      {renderTemplate(theme, content.templates ?? [], fallback, { settings, content, comments })}
+      {renderTemplate(theme, content.templates ?? [], fallback, props)}
     </>
   );
 }

@@ -29,6 +29,12 @@ import { isUndefinedTable } from '../db/errors';
 import { currentSiteId } from '../sites/site-context';
 import { mergeThemeManifest } from './theme-merge';
 import {
+  sanitizeStyleVariations,
+  sanitizeThemeDesign,
+  type StyleVariation,
+  type ThemeDesign,
+} from '../themes/design';
+import {
   hashPackageFiles,
   SIGNATURE_FILE,
   verifyPackageHash,
@@ -77,6 +83,8 @@ export interface ThemeManifestFile {
   settings?: { key: string; type?: string; label?: string; default?: string }[];
   patterns?: { name: string; title: string; blocks?: unknown[] }[];
   styles?: { block: string; name: string; label: string }[];
+  design?: ThemeDesign;
+  variations?: StyleVariation[];
 }
 
 export const THEMES_STORE_DIR = resolve(process.cwd(), 'themes-store');
@@ -107,9 +115,9 @@ export function codeThemesEnabled(env: NodeJS.ProcessEnv = process.env): boolean
 /* --- Manifest validation -------------------------------------------------- */
 
 const MANIFEST_KEYS = new Set([
-  'author', 'dependencies', 'description', 'engine', 'entry', 'id',
+  'author', 'dependencies', 'description', 'design', 'engine', 'entry', 'id',
   'menuLocations', 'name', 'parent', 'patterns', 'settings', 'styles',
-  'templateParts', 'templates', 'tokens', 'version', 'widgetAreas',
+  'templateParts', 'templates', 'tokens', 'variations', 'version', 'widgetAreas',
 ]);
 
 function isPlainObject(value: unknown): value is Record<string, unknown> {
@@ -291,6 +299,18 @@ export function validateThemeManifest(manifest: unknown): string | null {
         return 'Each style needs a block, a name and a label';
       }
     }
+  }
+  // Design/variations are allowlist-sanitized when served (themes/design.ts);
+  // install only checks shape and size so a bad value drops, not breaks.
+  if (manifest.design !== undefined) {
+    if (!isPlainObject(manifest.design)) return 'design must be an object';
+    if (JSON.stringify(manifest.design).length > MANIFEST_MAX_BYTES) return 'design is too large';
+  }
+  if (manifest.variations !== undefined) {
+    if (!Array.isArray(manifest.variations) || manifest.variations.length > 12) {
+      return 'variations must be an array of at most 12 entries';
+    }
+    if (JSON.stringify(manifest.variations).length > MANIFEST_MAX_BYTES) return 'variations are too large';
   }
   if (manifest.engine === 'runtime-v1' && manifest.tokens === undefined) {
     return 'runtime-v1 themes need a "tokens" object in theme.json';
@@ -476,6 +496,79 @@ export class InstalledThemesService implements OnModuleInit {
       }
     }
     return themes;
+  }
+
+  /** Per-site + network theme enable matrix (site_themes, migration 021). */
+  async themeMatrix() {
+    if (!this.db) return [];
+    try {
+      return await this.db.query<{ siteId: string; themeId: string; enabled: boolean }>(
+        'SELECT "siteId", "themeId", enabled FROM site_themes',
+      );
+    } catch (error) {
+      if (isUndefinedTable(error)) return [];
+      throw error;
+    }
+  }
+
+  async listWithMatrix() {
+    const rows = await this.themeMatrix();
+    const siteId = currentSiteId();
+    return this.list().map((theme) => ({
+      ...theme,
+      networkEnabled: rows.some((row) => row.siteId === '*' && row.themeId === theme.id && row.enabled),
+      siteEnabled: rows.some((row) => row.siteId === siteId && row.themeId === theme.id && row.enabled),
+      // No matrix rows at all = legacy install: every theme is allowed.
+      allowedForSite:
+        rows.length === 0 ||
+        rows.some(
+          (row) =>
+            row.themeId === theme.id && row.enabled && (row.siteId === '*' || row.siteId === siteId),
+        ),
+    }));
+  }
+
+  async setThemeEnabled(siteId: string, themeId: string, enabled: boolean) {
+    if (!this.db) throw new BadRequestException('Database unavailable');
+    this.manifest(themeId);
+    await this.db.query(
+      `INSERT INTO site_themes ("siteId", "themeId", enabled, "updatedAt")
+       VALUES ($1, $2, $3, now())
+       ON CONFLICT ("siteId", "themeId") DO UPDATE
+       SET enabled = EXCLUDED.enabled, "updatedAt" = now()`,
+      [siteId, themeId, enabled],
+    );
+    return { siteId, themeId, enabled };
+  }
+
+  /**
+   * Assign a theme to a site (per-site activeTheme in site_options).
+   * Once a network matrix exists, only network-enabled or site-enabled
+   * themes may be assigned; 'default' is always allowed.
+   */
+  async assignThemeToSite(siteId: string, themeId: string) {
+    if (!this.db) throw new BadRequestException('Database unavailable');
+    if (themeId !== 'default') {
+      this.manifest(themeId);
+      const rows = await this.themeMatrix();
+      const allowed =
+        rows.length === 0 ||
+        rows.some(
+          (row) =>
+            row.themeId === themeId && row.enabled && (row.siteId === '*' || row.siteId === siteId),
+        );
+      if (!allowed) {
+        throw new BadRequestException(
+          `Theme "${themeId}" is not enabled for this site by the network admin`,
+        );
+      }
+    }
+    await this.db.query(
+      `INSERT INTO site_options ("siteId", key, value) VALUES ($1, 'activeTheme', $2::jsonb)
+       ON CONFLICT ("siteId", key) DO UPDATE SET value = EXCLUDED.value`,
+      [siteId, JSON.stringify(themeId)],
+    );
+    return { siteId, activeTheme: themeId };
   }
 
   resolved(id: string): ThemeManifestFile & { updatedAt: number } {
@@ -832,6 +925,26 @@ export class InstalledThemesService implements OnModuleInit {
     }
   }
 
+  /** Bulk delete with per-item results; active/parent protections apply per item. */
+  async bulkRemove(action: unknown, ids: unknown) {
+    if (action !== 'delete') {
+      throw new BadRequestException('Bulk theme action must be delete');
+    }
+    if (!Array.isArray(ids) || ids.length === 0 || ids.length > 100) {
+      throw new BadRequestException('Bulk ids must be a list of 1 to 100 theme ids');
+    }
+    const results: { id: string; ok: boolean; error?: string }[] = [];
+    for (const id of [...new Set(ids.map((item) => String(item)))]) {
+      try {
+        await this.remove(id);
+        results.push({ id, ok: true });
+      } catch (error) {
+        results.push({ id, ok: false, error: error instanceof Error ? error.message : String(error) });
+      }
+    }
+    return { action: 'delete', results };
+  }
+
   async remove(id: string): Promise<{ id: string }> {
     try {
       this.manifest(id);
@@ -876,11 +989,42 @@ export class InstalledThemesService implements OnModuleInit {
     return css;
   }
 
-  readTemplate(id: string, name: string) {
+  /**
+   * Serve a template-v1 template: a site-editor DB override for the
+   * current site wins over the theme file (and its parent chain), so
+   * public routes render the edited template with no renderer change.
+   */
+  async readTemplate(id: string, name: string) {
+    if (!NAME_RE.test(name)) throw new BadRequestException('Invalid template name');
+    const override = await this.templateOverrideHtml(id, name);
+    if (override != null) return { name, html: override, overridden: true };
+    const html = this.lookupTemplate(id, name, 0);
+    if (html == null) throw new NotFoundException('Template not found');
+    return { name, html: sanitizeThemeHtml(html), overridden: false };
+  }
+
+  /** Raw theme-file template (no override), for the site editor original. */
+  readThemeTemplateFile(id: string, name: string): string {
     if (!NAME_RE.test(name)) throw new BadRequestException('Invalid template name');
     const html = this.lookupTemplate(id, name, 0);
     if (html == null) throw new NotFoundException('Template not found');
-    return { name, html: sanitizeThemeHtml(html) };
+    return sanitizeThemeHtml(html);
+  }
+
+  private async templateOverrideHtml(id: string, name: string): Promise<string | null> {
+    if (!this.db) return null;
+    try {
+      const row = await this.db.one<{ html: string | null }>(
+        `SELECT html FROM template_overrides
+         WHERE "siteId" = $1 AND "themeId" = $2 AND format = 'html' AND name = $3
+         ORDER BY kind ASC LIMIT 1`,
+        [currentSiteId(), id, name],
+      );
+      return row?.html ? sanitizeThemeHtml(row.html) : null;
+    } catch (error) {
+      if (isUndefinedTable(error)) return null;
+      throw error;
+    }
   }
 
   bundle(id: string): string {
@@ -903,6 +1047,8 @@ export class InstalledThemesService implements OnModuleInit {
     return {
       ...rest,
       tokens: manifest.tokens ? sanitizeThemeTokens(manifest.tokens) : undefined,
+      design: sanitizeThemeDesign((manifest as { design?: unknown }).design),
+      variations: sanitizeStyleVariations((manifest as { variations?: unknown }).variations),
     };
   }
 

@@ -50,6 +50,8 @@ export interface PluginManifest {
   allowedHosts?: string[];
   /** Delete this plugin's collections and storage when the plugin is deleted. */
   removeData?: boolean;
+  /** Must-use plugin: always active, cannot be deactivated or deleted in the admin. */
+  mustUse?: boolean;
 }
 
 export type FieldType = 'string' | 'text' | 'number' | 'boolean';
@@ -107,11 +109,70 @@ export interface PluginHooks {
   applyFilters: <T>(hook: string, value: T, ...args: unknown[]) => Promise<T>;
 }
 
+export type AdminFieldType =
+  | 'text'
+  | 'textarea'
+  | 'select'
+  | 'checkbox'
+  | 'number'
+  | 'url'
+  | 'email'
+  | 'color'
+  | 'media'
+  | 'code';
+
+export interface AdminFieldOption {
+  value: string;
+  label: string;
+}
+
+/**
+ * One field in a plugin settings form, meta box, form or theme customizer.
+ * Saved values are coerced to the declared type: `checkbox` saves a boolean,
+ * `number` saves a number (or null when empty), the rest save strings
+ * (`media` and `color` save a URL / hex string).
+ */
 export interface AdminField {
   key: string;
   label: string;
-  type?: 'text' | 'textarea';
+  /** Defaults to `text`. */
+  type?: AdminFieldType;
+  /** Choices for `select`. Plain strings use themselves as the label. */
+  options?: (AdminFieldOption | string)[];
+  /** Bounds for `number`; out-of-range input is clamped. */
+  min?: number;
+  max?: number;
+  step?: number;
+  placeholder?: string;
+  /** Help text shown under the field. */
+  help?: string;
+  default?: unknown;
 }
+
+/** Options for `ctx.assets.enqueueStyle` / `enqueueScript`. */
+export interface AssetOptions {
+  /** Cache-busting version string appended to the asset URL. */
+  version?: string;
+  /** Handles of other assets that must load first. */
+  deps?: string[];
+  /** Styles only: the `media` attribute, e.g. `print`. */
+  media?: string;
+  /** Load in the footer instead of the head (scripts and styles). */
+  placement?: 'head' | 'footer';
+  /** @deprecated Use placement: 'footer'. Still accepted by core. */
+  inFooter?: boolean;
+  /** JSON-serializable data exposed to the script as window.OpenPressAssetData["<plugin>:<handle>"]. */
+  data?: unknown;
+}
+
+/**
+ * Renders a shortcode. `content` is the enclosed content for
+ * `[tag]...[/tag]`, or null for a self-closing `[tag /]` / `[tag]`.
+ */
+export type ShortcodeRender = (
+  attrs: Record<string, string>,
+  content: string | null,
+) => unknown;
 
 export interface BlockAttribute {
   key: string;
@@ -138,11 +199,26 @@ export const CORE_HOOKS = {
     'delete_post',
     'comment.created',
     'comment.status_changed',
+    'comment.updated',
+    'comment.moderated',
     'settings.updated',
     'user_register',
     'wp_login',
     'wp_login_failed',
     'wp_logout',
+    'comment.deleted',
+    'content.trashed',
+    'media.uploaded',
+    'media.updated',
+    'media.deleted',
+    'term.created',
+    'term.updated',
+    'term.deleted',
+    'user.registered',
+    'user.updated',
+    'user.deleted',
+    'menu.saved',
+    'menu.deleted',
     'template_redirect',
   ],
   filters: [
@@ -161,9 +237,12 @@ export const CORE_HOOKS = {
     'user_has_cap',
     'wp_mail',
     'comment_text',
+    'comment.spam_check',
     'rest_post_dispatch',
     'graphql_response',
     'assistant.complete',
+    'term.name',
+    'media.filename',
   ],
 } as const;
 
@@ -266,9 +345,9 @@ export interface PluginContext {
     notice: (notice: { type?: 'info' | 'success' | 'warning' | 'error'; message: string }) => void;
   };
   widgets: { register: (widget: { id: string; name: string; render?: (instance: Record<string, unknown>) => unknown }) => void };
-  shortcodes: { add: (tag: string, render: (attrs: Record<string, string>) => unknown) => void };
+  shortcodes: { add: (tag: string, render: ShortcodeRender) => void };
   forms: {
-    register: (form: { id: string; title?: string; fields: AdminField[]; onSubmit: (values: Record<string, string>) => unknown }) => void;
+    register: (form: { id: string; title?: string; fields: AdminField[]; onSubmit: (values: Record<string, unknown>) => unknown }) => void;
   };
   blocks: {
     register: (block: {
@@ -276,6 +355,17 @@ export interface PluginContext {
       title: string;
       description?: string;
       attributes?: BlockAttribute[];
+      /** Inserter variations: preset attributes/inner blocks for this block. */
+      variations?: {
+        name: string;
+        title: string;
+        description?: string;
+        icon?: string;
+        keywords?: string[];
+        attributes?: Record<string, string | number | boolean>;
+        innerBlocks?: { name: string; attributes?: Record<string, string | number | boolean>; innerBlocks?: unknown[] }[];
+        isDefault?: boolean;
+      }[];
       /** HTML file for the isolated block editor. */
       editor?: string;
       render?: (props: Record<string, unknown>) => unknown;
@@ -295,8 +385,8 @@ export interface PluginContext {
     ) => void;
   };
   assets: {
-    enqueueStyle: (handle: string, file: string) => void;
-    enqueueScript: (handle: string, file: string) => void;
+    enqueueStyle: (handle: string, file: string, options?: AssetOptions) => void;
+    enqueueScript: (handle: string, file: string, options?: AssetOptions) => void;
   };
 }
 
