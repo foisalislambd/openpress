@@ -86,7 +86,7 @@ services:
     volumes:
       - pgdata:/var/lib/postgresql/data
   redis:
-    image: redis:7-alpine
+    image: redis:8-alpine
     restart: unless-stopped
     # Internal-only (no published port, no auth): job queue for imports and
     # image derivatives. AOF persistence so queued jobs survive a restart.
