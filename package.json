@@ -23,9 +23,9 @@
     "audit": "pnpm audit --prod --audit-level high"
   },
   "devDependencies": {
-    "@playwright/test": "^1.59.1",
-    "embedded-postgres": "^17.5.0-beta.15",
-    "turbo": "^2.5.0"
+    "@playwright/test": "^1.66.1",
+    "embedded-postgres": "^18.0.0-beta.15",
+    "turbo": "^2.11.17"
   },
   "packageManager": "pnpm@10.34.1",
   "pnpm": {
