@@ -1145,10 +1145,10 @@ export class PluginsService implements OnModuleInit {
          FROM contents
          WHERE "siteId" = $2
            AND ($1 = '' OR title ILIKE '%' || $1 || '%')
-           AND ($3 OR (status = 'PUBLISHED' AND visibility = 'PUBLIC'))
+           AND ($3 OR (status = 'PUBLISHED' AND visibility = 'PUBLIC') OR "authorId" = $4)
          ORDER BY "updatedAt" DESC
          LIMIT 20`,
-        [search, currentSiteId(), readPrivate],
+        [search, currentSiteId(), readPrivate, pluginAuthorId(manifest.id)],
       );
     }
     if (method === 'content.get') {

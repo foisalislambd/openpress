@@ -360,8 +360,9 @@ function hasPermission(manifest: PluginManifest, permission: PluginPermission) {
 }
 
 /**
- * Site-scoped content query. content:read alone sees published+public only;
- * drafts/private/password content needs content:read_private.
+ * Site-scoped content query. content:read alone sees published+public plus
+ * the plugin's own content; other drafts/private/password content needs
+ * content:read_private.
  */
 async function contentQuery(db: Db, manifest: PluginManifest, raw: unknown) {
   const query = raw && typeof raw === 'object' ? (raw as Record<string, unknown>) : {};
@@ -379,10 +380,10 @@ async function contentQuery(db: Db, manifest: PluginManifest, raw: unknown) {
        AND ($3 = '' OR type = $3::"ContentType")
        AND ($4 = '' OR status = $4::"ContentStatus")
        AND ($5 = '' OR title ILIKE '%' || $5 || '%')
-       AND ($7 OR (status = 'PUBLISHED' AND visibility = 'PUBLIC'))
+       AND ($7 OR (status = 'PUBLISHED' AND visibility = 'PUBLIC') OR "authorId" = $8)
      ORDER BY "updatedAt" DESC
      LIMIT $6`,
-    [currentSiteId(), postType, type, status, search, limit, readPrivate],
+    [currentSiteId(), postType, type, status, search, limit, readPrivate, pluginAuthorId(manifest.id)],
   );
 }
 
