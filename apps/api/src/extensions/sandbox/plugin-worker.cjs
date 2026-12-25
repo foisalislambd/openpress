@@ -2,39 +2,84 @@
  * Plugin process. Started with Node's permission model so filesystem access
  * outside the plugin directory is denied. Network builtins are sealed here
  * because Node 22 does not enforce the "net" permission on http.get.
- * The parent is the only path to content, storage, email, and HTTP.
+ * The parent is the only path to content, storage, email, and HTTP, and the
+ * parent re-checks every declared permission before dispatch; the allow()
+ * calls below are UX only.
+ *
+ * Residual limits, honestly: this process runs as the SAME uid as the API.
+ * The require/global blocklist plus Node's permission model are
+ * defense-in-depth, not a security boundary against determined code (Node
+ * internals, native addons, or same-uid OS access may still escape). Real
+ * isolation needs a different uid, container, or seccomp profile.
  */
 const Module = require('module');
 const path = require('path');
 const { registerHooks } = require('node:module');
+
+const pluginDir = process.env.OPENPRESS_PLUGIN_DIR;
+const mainFile = process.env.OPENPRESS_PLUGIN_MAIN;
+const manifest = JSON.parse(process.env.OPENPRESS_PLUGIN_MANIFEST || '{}');
+const permissions = new Set(manifest.permissions || []);
+const pluginRoot = pluginDir ? path.resolve(pluginDir) : '';
 
 const BLOCKED = new Set([
   'fs',
   'fs/promises',
   'http',
   'https',
+  'http2',
   'net',
   'tls',
   'dgram',
   'dns',
+  'dns/promises',
   'child_process',
   'cluster',
   'worker_threads',
   'vm',
   'inspector',
+  'inspector/promises',
   'module',
   'repl',
+  'wasi',
+  'node:sea',
 ]);
 
 function blocked(id) {
   const name = String(id).replace(/^node:/, '');
-  return BLOCKED.has(name) || name.startsWith('fs/') || name.startsWith('node:fs');
+  return (
+    BLOCKED.has(name) ||
+    BLOCKED.has(String(id)) ||
+    name.startsWith('fs/') ||
+    name.startsWith('_http_') ||
+    name.startsWith('_tls_') ||
+    name.startsWith('_stream_') ||
+    name.startsWith('internal/') ||
+    name === 'internalBinding'
+  );
+}
+
+function insidePluginDir(file) {
+  const resolved = path.resolve(file);
+  return resolved === pluginRoot || resolved.startsWith(pluginRoot + path.sep);
 }
 
 const originalLoad = Module._load;
-Module._load = function sandboxLoad(request) {
+Module._load = function sandboxLoad(request, parent) {
   if (blocked(request)) {
     throw new Error(`Sandbox blocked require("${request}")`);
+  }
+  // Relative/absolute requires must stay inside the plugin directory
+  // (bundled node_modules inside it are fine); native addons are refused.
+  if (typeof request === 'string' && (request.startsWith('.') || path.isAbsolute(request))) {
+    const base = parent && parent.filename ? path.dirname(parent.filename) : pluginRoot;
+    const target = path.resolve(base, request);
+    if (!insidePluginDir(target)) {
+      throw new Error(`Sandbox blocked require outside the plugin directory ("${request}")`);
+    }
+    if (target.endsWith('.node')) {
+      throw new Error('Sandbox blocked native addons');
+    }
   }
   return originalLoad.apply(this, arguments);
 };
@@ -51,16 +96,38 @@ registerHooks({
     if (url.startsWith('node:') && blocked(url.slice('node:'.length))) {
       throw new Error(`Sandbox blocked import("${url}")`);
     }
+    if (url.startsWith('file:')) {
+      let file = '';
+      try {
+        file = decodeURIComponent(new URL(url).pathname);
+      } catch {
+        throw new Error(`Sandbox blocked import("${url}")`);
+      }
+      if (!insidePluginDir(file) || file.endsWith('.node')) {
+        throw new Error(`Sandbox blocked import outside the plugin directory ("${url}")`);
+      }
+    }
     return nextLoad(url, context);
   },
 });
 
-for (const name of ['binding', 'dlopen', '_linkedBinding']) {
+for (const name of ['binding', 'dlopen', '_linkedBinding', 'abort']) {
   if (typeof process[name] === 'function') {
     process[name] = () => {
       throw new Error(`Sandbox blocked process.${name}`);
     };
   }
+}
+// Same uid as the API: process.kill(process.ppid) would kill the host.
+// Neutered here as defense-in-depth (the realm is shared, so this is not a
+// boundary on its own).
+process.kill = () => {
+  throw new Error('Sandbox blocked process.kill');
+};
+if (process.report && typeof process.report.writeReport === 'function') {
+  process.report.writeReport = () => {
+    throw new Error('Sandbox blocked process.report.writeReport');
+  };
 }
 
 if (typeof process.getBuiltinModule === 'function') {
@@ -71,14 +138,32 @@ if (typeof process.getBuiltinModule === 'function') {
   };
 }
 
-globalThis.fetch = () => {
-  throw new Error('Sandbox blocked fetch. Declare network:request and call ctx.http.fetch.');
-};
-
-const pluginDir = process.env.OPENPRESS_PLUGIN_DIR;
-const mainFile = process.env.OPENPRESS_PLUGIN_MAIN;
-const manifest = JSON.parse(process.env.OPENPRESS_PLUGIN_MANIFEST || '{}');
-const permissions = new Set(manifest.permissions || []);
+// No direct network globals: ctx.http.fetch (parent-checked, allowlisted
+// hosts) is the only network path. WebSocket/EventSource/XHR are deleted;
+// fetch is a throwing stub so plugins get a clear error instead of a
+// confusing ReferenceError (it cannot perform any request).
+for (const name of ['WebSocket', 'EventSource', 'XMLHttpRequest']) {
+  try {
+    Object.defineProperty(globalThis, name, {
+      value: undefined,
+      writable: false,
+      configurable: false,
+    });
+  } catch {
+    delete globalThis[name];
+  }
+}
+try {
+  Object.defineProperty(globalThis, 'fetch', {
+    value: () => {
+      throw new Error('Sandbox blocked fetch. Declare network:request and call ctx.http.fetch.');
+    },
+    writable: false,
+    configurable: false,
+  });
+} catch {
+  delete globalThis.fetch;
+}
 
 const pending = new Map();
 let seq = 0;
@@ -455,7 +540,16 @@ const ctx = {
     route: (method, routePath, handler, options) => {
       allow('rest');
       const normalized = routePath.startsWith('/') ? routePath : `/${routePath}`;
-      track('rest', { method, path: normalized, auth: Boolean(options && options.auth) }, handler);
+      track(
+        'rest',
+        {
+          method,
+          path: normalized,
+          auth: Boolean(options && (options.auth || options.capability)),
+          capability: options && typeof options.capability === 'string' ? options.capability : undefined,
+        },
+        handler,
+      );
     },
   },
   graphql: {
@@ -491,7 +585,7 @@ const ctx = {
 
 async function main() {
   const mainPath = path.resolve(pluginDir, mainFile);
-  if (!mainPath.startsWith(path.resolve(pluginDir))) {
+  if (!insidePluginDir(mainPath) || mainPath === pluginRoot) {
     throw new Error('Plugin main path escapes the plugin directory');
   }
   const loaded = originalRequire(mainPath);

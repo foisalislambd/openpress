@@ -59,7 +59,7 @@ export function parsePo(source: string): PoMessage[] {
         msgidPlural = [decoded];
       } else if (key.startsWith('msgstr')) {
         mode = 'str';
-        index = Number(/\[(\d+)\]/.exec(key)?.[1] ?? 0);
+        index = Math.min(10, Number(/\[(\d+)\]/.exec(key)?.[1] ?? 0));
         msgstr[index] = [decoded];
       }
     } else if (continuation && mode !== 'none') {
@@ -156,5 +156,21 @@ export function readMoHeader(buffer: Buffer) {
 }
 
 function unescapePo(value: string) {
-  return value.replace(/\\n/g, '\n').replace(/\\t/g, '\t').replace(/\\"/g, '"').replace(/\\\\/g, '\\');
+  // Single pass: \\n in the file is a literal backslash + n, not a newline.
+  return value.replace(/\\(.)/g, (match, char: string) => {
+    switch (char) {
+      case 'n':
+        return '\n';
+      case 't':
+        return '\t';
+      case 'r':
+        return '\r';
+      case '"':
+        return '"';
+      case '\\':
+        return '\\';
+      default:
+        return match;
+    }
+  });
 }

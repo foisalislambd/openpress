@@ -29,10 +29,27 @@ export function threadComments<T extends ThreadRow>(rows: readonly T[], maxDepth
     list.push(row);
     children.set(parent, list);
   }
-  const walk = (parentId: string | null, depth: number): Array<T & { replies: ReturnType<typeof walk> }> =>
-    (children.get(parentId) ?? []).map((row) => ({
-      ...row,
-      replies: depth >= maxDepth ? [] : walk(row.id, depth + 1),
+  // Replies deeper than maxDepth are flattened under their deepest shown
+  // ancestor instead of being dropped (imported threads can exceed the cap).
+  type Node = T & { replies: Node[] };
+  const build = (row: T, depth: number): Node => {
+    const node: Node = { ...row, replies: [] };
+    const queue: Array<{ row: T; depth: number }> = (children.get(row.id) ?? []).map((child) => ({
+      row: child,
+      depth: depth + 1,
     }));
-  return walk(null, 1);
+    const seen = new Set<string>([row.id]);
+    while (queue.length) {
+      const next = queue.shift()!;
+      if (seen.has(next.row.id)) continue;
+      seen.add(next.row.id);
+      if (next.depth <= maxDepth) node.replies.push(build(next.row, next.depth));
+      else {
+        node.replies.push({ ...next.row, replies: [] });
+        for (const child of children.get(next.row.id) ?? []) queue.push({ row: child, depth: next.depth + 1 });
+      }
+    }
+    return node;
+  };
+  return (children.get(null) ?? []).map((row) => build(row, 1));
 }

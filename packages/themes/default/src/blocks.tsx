@@ -1,5 +1,5 @@
 import React from 'react';
-import { blockStyleObject } from '@openpress/shared';
+import { blockStyleObject, embedIframeSrc, safeMediaUrl, safeUrl, sanitizeHtml } from '@openpress/shared';
 
 // Renders BlockNote-style block JSON into semantic HTML.
 // Themes can override this to style blocks differently.
@@ -25,8 +25,10 @@ function renderInline(nodes: InlineNode[] | undefined, keyPrefix: string) {
   return nodes.map((node, i) => {
     const key = `${keyPrefix}-${i}`;
     if (node.type === 'link') {
+      const href = safeUrl(node.href);
+      if (!href) return <React.Fragment key={key}>{renderInline(node.content, key)}</React.Fragment>;
       return (
-        <a key={key} href={node.href} className="op-link">
+        <a key={key} href={href} className="op-link">
           {renderInline(node.content, key)}
         </a>
       );
@@ -50,6 +52,22 @@ function tableRows(block: Block): string[][] {
   } catch {
     return [];
   }
+}
+
+function safeSrcSet(value: unknown): string {
+  if (typeof value !== 'string' || !value) return '';
+  return value
+    .split(',')
+    .map((candidate) => candidate.trim())
+    .filter(Boolean)
+    .map((candidate) => {
+      const [url, descriptor] = candidate.split(/\s+/, 2);
+      const safe = safeMediaUrl(url, { allowDataImage: true });
+      if (!safe) return '';
+      return descriptor && /^[0-9]+(w|x)$/.test(descriptor) ? `${safe} ${descriptor}` : safe;
+    })
+    .filter(Boolean)
+    .join(', ');
 }
 
 function BlockView({ block }: { block: Block }) {
@@ -128,9 +146,9 @@ function BlockView({ block }: { block: Block }) {
         </pre>,
       );
     case 'image': {
-      const src = String(block.props?.url ?? '');
-      const srcSet = String(block.props?.srcset ?? block.props?.srcSet ?? '');
-      const webp = String(block.props?.webpSrcset ?? '');
+      const src = safeMediaUrl(block.props?.url, { allowDataImage: true }) ?? '';
+      const srcSet = safeSrcSet(block.props?.srcset ?? block.props?.srcSet);
+      const webp = safeSrcSet(block.props?.webpSrcset);
       const focalX = Number(block.props?.focalX ?? 0.5);
       const focalY = Number(block.props?.focalY ?? 0.5);
       const img = (
@@ -162,7 +180,7 @@ function BlockView({ block }: { block: Block }) {
     case 'gallery':
       return wrap(<figure className="op-gallery">{children}</figure>);
     case 'cover': {
-      const url = String(block.props?.url ?? '');
+      const url = safeMediaUrl(block.props?.url, { allowDataImage: true }) ?? '';
       const dim = Math.min(100, Math.max(0, Number(block.props?.dim ?? 50))) / 100;
       return wrap(
         <div
@@ -170,7 +188,7 @@ function BlockView({ block }: { block: Block }) {
           style={{
             position: 'relative',
             minHeight: 180,
-            backgroundImage: url ? `url(${url})` : undefined,
+            backgroundImage: url ? `url("${url.replace(/"/g, '%22')}")` : undefined,
             backgroundSize: 'cover',
             color: '#fff',
           }}
@@ -226,18 +244,105 @@ function BlockView({ block }: { block: Block }) {
       return wrap(<div style={{ height }} aria-hidden="true" />);
     }
     case 'button': {
-      const href = String(block.props?.url ?? '');
+      const href = safeUrl(block.props?.url) ?? '';
       const label = String(block.props?.label ?? 'Button');
       return wrap(href ? <a className="op-button" href={href}>{label}</a> : <span className="op-button">{label}</span>);
     }
     case 'buttons':
       return wrap(<div className="op-buttons">{children}</div>);
-    case 'pluginBlock':
+    case 'video': {
+      const src = safeMediaUrl(block.props?.url);
+      const poster = safeMediaUrl(block.props?.poster, { allowDataImage: true });
+      if (!src) return wrap(<p>{String(block.props?.caption ?? '')}</p>);
+      return wrap(
+        <figure className="op-video">
+          <video controls preload="metadata" src={src} poster={poster} style={{ maxWidth: '100%' }} />
+          {block.props?.caption ? <figcaption>{String(block.props.caption)}</figcaption> : null}
+        </figure>,
+      );
+    }
+    case 'audio': {
+      const src = safeMediaUrl(block.props?.url);
+      if (!src) return wrap(<p>{String(block.props?.caption ?? '')}</p>);
+      return wrap(
+        <figure className="op-audio">
+          <audio controls preload="metadata" src={src} style={{ width: '100%' }} />
+          {block.props?.caption ? <figcaption>{String(block.props.caption)}</figcaption> : null}
+        </figure>,
+      );
+    }
+    case 'file': {
+      const href = safeMediaUrl(block.props?.url) ?? safeUrl(block.props?.url);
+      const label = String(block.props?.label ?? block.props?.fileName ?? 'Download');
+      if (!href) return wrap(<p>{label}</p>);
+      return wrap(
+        <p className="op-file">
+          <a href={href} download>{label}</a>
+        </p>,
+      );
+    }
+    case 'embed': {
+      const url = String(block.props?.url ?? '');
+      const iframeSrc = embedIframeSrc(url);
+      if (iframeSrc) {
+        return wrap(
+          <figure className="op-embed" style={{ aspectRatio: '16 / 9', maxWidth: '100%' }}>
+            <iframe
+              src={iframeSrc}
+              title={String(block.props?.title ?? 'Embedded content')}
+              loading="lazy"
+              allow="accelerometer; autoplay; clipboard-write; encrypted-media; gyroscope; picture-in-picture"
+              allowFullScreen
+              referrerPolicy="strict-origin-when-cross-origin"
+              style={{ width: '100%', height: '100%', border: 0 }}
+            />
+          </figure>,
+        );
+      }
+      const href = safeUrl(url);
+      if (!href) return wrap(<p>{url}</p>);
+      return wrap(
+        <p className="op-embed-link">
+          <a href={href} target="_blank" rel="noreferrer noopener">{href}</a>
+        </p>,
+      );
+    }
+    case 'html': {
+      // Custom HTML is allowlist-sanitized here (same policy class as the
+      // API's kses) so contributors never get unfiltered HTML on the site.
+      const html = sanitizeHtml(block.props?.html);
+      if (!html) return null;
+      return wrap(<div className="op-html" dangerouslySetInnerHTML={{ __html: html }} />);
+    }
+    case 'toggleListItem':
+      return wrap(
+        <details className="op-toggle" open={Boolean(block.props?.open)}>
+          <summary>{inline}</summary>
+          {children}
+        </details>,
+      );
+    case 'reusable':
+      return wrap(
+        <>
+          {inline}
+          {children}
+        </>,
+      );
+    case 'pluginBlock': {
+      if (typeof block.props?.html === 'string' && block.props.html) {
+        return wrap(
+          <div
+            className={`op-plugin-block${styleClass(block.props)}`}
+            dangerouslySetInnerHTML={{ __html: sanitizeHtml(block.props.html) }}
+          />,
+        );
+      }
       return wrap(
         <aside className={`my-4 rounded border border-zinc-200 px-3 py-2 text-sm${styleClass(block.props)}`}>
           {String(block.props?.text || block.props?.title || block.props?.name || 'Plugin block')}
         </aside>,
       );
+    }
     case 'paragraph':
     default:
       if (block.type.includes('/')) {

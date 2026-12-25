@@ -198,6 +198,11 @@
   outline: none;
 }
 
+.op-gb-title:focus-visible {
+  outline: 2px solid #3858e9;
+  outline-offset: 2px;
+}
+
 .op-gb-title::placeholder {
   color: #949494;
 }
@@ -280,6 +285,11 @@
   font-size: 18px;
   line-height: 1.6;
   outline: none;
+}
+
+.op-gb-write:focus-visible {
+  outline: 2px solid #3858e9;
+  outline-offset: 1px;
 }
 
 .op-gb-write.is-heading {

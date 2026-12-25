@@ -1,6 +1,7 @@
-import { BadRequestException, Injectable, Logger, NotFoundException } from '@nestjs/common';
+import { BadRequestException, ForbiddenException, Injectable, Logger, NotFoundException } from '@nestjs/common';
 import { execFile } from 'child_process';
-import { open, rename, unlink } from 'fs/promises';
+import { access, copyFile, open, rename, unlink } from 'fs/promises';
+import { randomBytes } from 'crypto';
 import { promisify } from 'util';
 import { basename, extname, join, resolve, sep } from 'path';
 import sharp from 'sharp';
@@ -9,7 +10,7 @@ import { newId } from '../db/ids';
 import { buildSrcSet } from '../cms/publishing';
 import { enqueue } from '../jobs/queue';
 import { clampCrop, plannedSizes, SizeSpec } from './image-sizes';
-import { publishObject, publicUrlFor, removeObject, storageDriver } from './storage';
+import { downloadObject, publishObject, publicUrlFor, removeObject, storageDriver } from './storage';
 import { currentSiteId } from '../sites/site-context';
 import { buildMediaQuery, MediaQueryInput } from './media-query';
 import { pdfPreviewArgs } from './pdf-preview';
@@ -21,6 +22,11 @@ const MEDIA_COLUMNS = `m.id, m.filename, m.url, m."mimeType", m.size, m.width, m
   m.alt, m.caption, m.sizes, m."focalX", m."focalY", m."storageKey", m."uploaderId", m."createdAt"`;
 
 const RASTER = new Set(['image/jpeg', 'image/png', 'image/webp', 'image/avif', 'image/gif']);
+
+export interface MediaActor {
+  userId: string;
+  editOthers: boolean;
+}
 
 type SizeFile = {
   url: string;
@@ -35,6 +41,22 @@ export class MediaService {
   private readonly logger = new Logger('Media');
 
   constructor(private db: DbService) {}
+
+  private assertCanModify(actor: MediaActor | undefined, uploaderId: string) {
+    if (!actor) return; // internal/system call (worker, import)
+    if (actor.userId !== uploaderId && !actor.editOthers) {
+      throw new ForbiddenException('You can only edit your own media');
+    }
+  }
+
+  private async ensureLocalFile(filename: string) {
+    const path = this.filePath(filename);
+    const exists = await access(path).then(() => true).catch(() => false);
+    if (!exists && !(await downloadObject(filename, path))) {
+      throw new BadRequestException('Media file is not available on this server');
+    }
+    return path;
+  }
 
   async findAll(input: Omit<MediaQueryInput, 'siteId'> & { viewerId?: string } = {}) {
     const siteId = currentSiteId();
@@ -99,10 +121,10 @@ export class MediaService {
     };
   }
 
-  async findOne(id: string) {
+  async findOne(id: string, siteId = currentSiteId()) {
     const media = await this.db.one<Record<string, unknown>>(
       `SELECT ${MEDIA_COLUMNS} FROM media m WHERE m.id = $1 AND m."siteId" = $2`,
-      [id, currentSiteId()],
+      [id, siteId],
     );
     if (!media) throw new NotFoundException('Media not found');
     return this.present(media);
@@ -111,22 +133,39 @@ export class MediaService {
   async create(file: Express.Multer.File, uploaderId: string, alt?: string) {
     await this.acceptUpload(file);
     const id = newId();
-    await this.db.query(
-      `INSERT INTO media (
-         id, filename, url, "mimeType", size, alt, sizes, "storageKey", "uploaderId", "siteId"
-       ) VALUES ($1, $2, $3, $4, $5, $6, '{}'::jsonb, $2, $7, $8)`,
-      [id, file.filename, publicUrlFor(file.filename), file.mimetype, file.size, alt ?? null, uploaderId, currentSiteId()],
-    );
-    const queued = await enqueue('media', { mediaId: id });
-    if (!queued) await this.regenerate(id);
-    else if (storageDriver() === 's3') {
-      const url = await publishObject(file.filename, file.path, file.mimetype);
-      await this.db.query('UPDATE media SET url = $2 WHERE id = $1 AND "siteId" = $3', [id, url, currentSiteId()]);
+    // Publish before the row exists: a storage failure leaves no orphan row.
+    let url = publicUrlFor(file.filename);
+    if (storageDriver() === 's3') {
+      url = await publishObject(file.filename, file.path, file.mimetype);
+    }
+    try {
+      await this.db.query(
+        `INSERT INTO media (
+           id, filename, url, "mimeType", size, alt, sizes, "storageKey", "uploaderId", "siteId"
+         ) VALUES ($1, $2, $3, $4, $5, $6, '{}'::jsonb, $2, $7, $8)`,
+        [id, file.filename, url, file.mimetype, file.size, alt?.slice(0, 500) ?? null, uploaderId, currentSiteId()],
+      );
+    } catch (error) {
+      await removeObject(file.filename);
+      throw error;
+    }
+    try {
+      const queued = await enqueue('media', { mediaId: id, siteId: currentSiteId() }, { jobId: `media-${id}`, attempts: 3, backoffMs: 5000 });
+      if (!queued) await this.regenerate(id);
+    } catch (error) {
+      // Row + original are valid; sizes can be regenerated later.
+      this.logger.warn(`Could not queue media sizes for ${id}: ${String(error)}`);
     }
     return this.findOne(id);
   }
 
-  async update(id: string, input: { alt?: string; caption?: string; focalX?: number; focalY?: number }) {
+  async update(id: string, input: { alt?: string; caption?: string; focalX?: number; focalY?: number }, actor?: MediaActor) {
+    const owner = await this.db.one<{ uploaderId: string }>(
+      'SELECT "uploaderId" FROM media WHERE id = $1 AND "siteId" = $2',
+      [id, currentSiteId()],
+    );
+    if (!owner) throw new NotFoundException('Media not found');
+    this.assertCanModify(actor, owner.uploaderId);
     const sets: string[] = [];
     const params: unknown[] = [];
     if (input.alt !== undefined) {
@@ -157,14 +196,15 @@ export class MediaService {
     return this.findOne(id);
   }
 
-  async transform(id: string, input: { rotate?: number; flip?: 'horizontal' | 'vertical'; width?: number; height?: number }) {
-    const media = await this.db.one<{ filename: string; mimeType: string; sizes: Record<string, SizeFile> }>(
-      'SELECT filename, "mimeType", sizes FROM media WHERE id = $1 AND "siteId" = $2',
+  async transform(id: string, input: { rotate?: number; flip?: 'horizontal' | 'vertical'; width?: number; height?: number }, actor?: MediaActor) {
+    const media = await this.db.one<{ filename: string; mimeType: string; sizes: Record<string, SizeFile>; uploaderId: string }>(
+      'SELECT filename, "mimeType", sizes, "uploaderId" FROM media WHERE id = $1 AND "siteId" = $2',
       [id, currentSiteId()],
     );
     if (!media) throw new NotFoundException('Media not found');
+    this.assertCanModify(actor, media.uploaderId);
     if (!RASTER.has(media.mimeType)) throw new BadRequestException('Only raster images can be edited');
-    const path = this.filePath(media.filename);
+    const path = await this.ensureLocalFile(media.filename);
     let pipeline = sharp(path, { animated: false });
     if (input.rotate) pipeline = pipeline.rotate(input.rotate);
     if (input.flip === 'horizontal') pipeline = pipeline.flop();
@@ -177,22 +217,33 @@ export class MediaService {
         withoutEnlargement: false,
       });
     }
-    await this.removeSizeFiles(media.sizes);
-    await pipeline.toFile(`${path}.edit`);
-    const { rename } = await import('fs/promises');
-    await rename(`${path}.edit`, path);
-    return this.regenerate(id);
+    const temp = `${path}.edit-${randomBytes(6).toString('hex')}`;
+    await pipeline.toFile(temp);
+    await copyFile(path, `${path}.orig`);
+    try {
+      await rename(temp, path);
+      const result = await this.regenerate(id, actor);
+      await unlink(`${path}.orig`).catch(() => undefined);
+      return result;
+    } catch (error) {
+      await rename(`${path}.orig`, path).catch(() => undefined);
+      await unlink(temp).catch(() => undefined);
+      throw error;
+    }
   }
 
-  async regenerate(id: string) {
-    const media = await this.db.one<{ filename: string; mimeType: string; sizes: Record<string, SizeFile> }>(
-      'SELECT filename, "mimeType", sizes FROM media WHERE id = $1 AND "siteId" = $2',
-      [id, currentSiteId()],
+  async regenerate(id: string, actor?: MediaActor) {
+    // Worker calls have no site context: resolve the site from the row.
+    const media = await this.db.one<{ filename: string; mimeType: string; sizes: Record<string, SizeFile>; uploaderId: string; siteId: string }>(
+      'SELECT filename, "mimeType", sizes, "uploaderId", "siteId" FROM media WHERE id = $1',
+      [id],
     );
     if (!media) throw new NotFoundException('Media not found');
-    const path = this.filePath(media.filename);
-    await this.removeSizeFiles(media.sizes);
+    if (actor && media.siteId !== currentSiteId()) throw new NotFoundException('Media not found');
+    this.assertCanModify(actor, media.uploaderId);
+    const path = await this.ensureLocalFile(media.filename);
     const derived = await this.derivatives(path, media.filename, media.mimeType);
+    await this.removeStaleSizeFiles(media.sizes, derived.sizes);
     const { stat } = await import('fs/promises');
     const fileStat = await stat(path).catch(() => null);
     await this.db.query(
@@ -206,13 +257,13 @@ export class MediaService {
         JSON.stringify(derived.sizes),
         fileStat?.size ?? null,
         media.filename,
-        currentSiteId(),
+        media.siteId,
       ],
     );
-    return this.findOne(id);
+    return this.findOne(id, media.siteId);
   }
 
-  async crop(id: string, box: { x: number; y: number; width: number; height: number }) {
+  async crop(id: string, box: { x: number; y: number; width: number; height: number }, actor?: MediaActor) {
     const media = await this.db.one<{
       id: string;
       filename: string;
@@ -220,22 +271,34 @@ export class MediaService {
       width: number | null;
       height: number | null;
       sizes: Record<string, SizeFile>;
+      uploaderId: string;
     }>(
-      'SELECT id, filename, "mimeType", width, height, sizes FROM media WHERE id = $1 AND "siteId" = $2',
+      'SELECT id, filename, "mimeType", width, height, sizes, "uploaderId" FROM media WHERE id = $1 AND "siteId" = $2',
       [id, currentSiteId()],
     );
     if (!media) throw new NotFoundException('Media not found');
+    this.assertCanModify(actor, media.uploaderId);
     if (!RASTER.has(media.mimeType) || !media.width || !media.height) {
       throw new BadRequestException('Only raster images can be cropped');
     }
     const region = clampCrop({ width: media.width, height: media.height }, box);
     if (!region) throw new BadRequestException('Crop is outside the image');
-    const path = this.filePath(media.filename);
-    await this.removeSizeFiles(media.sizes);
-    await sharp(path).extract(region).toFile(`${path}.crop`);
-    const { rename, stat } = await import('fs/promises');
-    await rename(`${path}.crop`, path);
-    const derived = await this.derivatives(path, media.filename, media.mimeType);
+    const path = await this.ensureLocalFile(media.filename);
+    const temp = `${path}.crop-${randomBytes(6).toString('hex')}`;
+    await sharp(path).extract(region).toFile(temp);
+    await copyFile(path, `${path}.orig`);
+    let derived;
+    try {
+      await rename(temp, path);
+      derived = await this.derivatives(path, media.filename, media.mimeType);
+    } catch (error) {
+      await rename(`${path}.orig`, path).catch(() => undefined);
+      await unlink(temp).catch(() => undefined);
+      throw error;
+    }
+    await unlink(`${path}.orig`).catch(() => undefined);
+    await this.removeStaleSizeFiles(media.sizes, derived.sizes);
+    const { stat } = await import('fs/promises');
     const fileStat = await stat(path);
     const updated = await this.db.one(
       `UPDATE media
@@ -247,32 +310,44 @@ export class MediaService {
     return updated;
   }
 
-  async remove(id: string) {
-    const media = await this.db.one<{ id: string; filename: string; sizes: Record<string, SizeFile> }>(
-      'DELETE FROM media WHERE id = $1 AND "siteId" = $2 RETURNING id, filename, sizes',
+  async remove(id: string, actor?: MediaActor) {
+    const existing = await this.db.one<{ uploaderId: string }>(
+      'SELECT "uploaderId" FROM media WHERE id = $1 AND "siteId" = $2',
+      [id, currentSiteId()],
+    );
+    if (!existing) throw new NotFoundException('Media not found');
+    this.assertCanModify(actor, existing.uploaderId);
+    const media = await this.db.one<{ id: string; filename: string; sizes: Record<string, SizeFile>; storageKey: string | null }>(
+      'DELETE FROM media WHERE id = $1 AND "siteId" = $2 RETURNING id, filename, sizes, "storageKey"',
       [id, currentSiteId()],
     );
     if (!media) throw new NotFoundException('Media not found');
     await unlink(this.filePath(media.filename)).catch(() => {});
+    await removeObject(media.storageKey || media.filename);
+    if (media.storageKey && media.storageKey !== media.filename) await removeObject(media.filename);
     await this.removeSizeFiles(media.sizes);
     return { id: media.id };
   }
 
-  async removeMany(ids: string[]) {
+  async removeMany(ids: string[], actor?: MediaActor) {
     const unique = [...new Set(ids.filter((id) => typeof id === 'string' && id.length > 0))].slice(0, 100);
     const removed: string[] = [];
     for (const id of unique) {
       try {
-        await this.remove(id);
+        await this.remove(id, actor);
         removed.push(id);
       } catch (error) {
-        if (!(error instanceof NotFoundException)) throw error;
+        if (!(error instanceof NotFoundException) && !(error instanceof ForbiddenException)) throw error;
       }
     }
     return { removed };
   }
 
-  private async derivatives(path: string, filename: string, mimeType: string) {
+  private async derivatives(
+    path: string,
+    filename: string,
+    mimeType: string,
+  ): Promise<{ width: number | null; height: number | null; sizes: Record<string, SizeFile>; url: string }> {
     const originalUrl = await publishObject(filename, path, mimeType).catch(() => publicUrlFor(filename));
     if (mimeType === 'application/pdf') return this.pdfThumbnail(path, filename, originalUrl);
     if (!RASTER.has(mimeType)) return { width: null as number | null, height: null as number | null, sizes: {}, url: originalUrl };
@@ -290,9 +365,11 @@ export class MediaService {
         const variantExt = ext === '.gif' ? '.png' : ext;
         const variant = `${stem}-${planned.name}${variantExt}`;
         const out = this.filePath(variant);
+        const tempOut = `${out}.tmp-${randomBytes(6).toString('hex')}`;
         const info = await sharp(path)
           .resize({ width: planned.width, withoutEnlargement: true })
-          .toFile(out);
+          .toFile(tempOut);
+        await rename(tempOut, out);
         const formats = await this.writeFormats(path, stem, planned.name, planned.width);
         sizes[planned.name] = {
           url: await publishObject(variant, out, mimeType),
@@ -309,7 +386,11 @@ export class MediaService {
     }
   }
 
-  private async pdfThumbnail(path: string, filename: string, originalUrl: string) {
+  private async pdfThumbnail(
+    path: string,
+    filename: string,
+    originalUrl: string,
+  ): Promise<{ width: number | null; height: number | null; sizes: Record<string, SizeFile>; url: string }> {
     const stem = basename(filename, extname(filename));
     const prefix = this.filePath(`${stem}-pdf`);
     try {
@@ -343,7 +424,9 @@ export class MediaService {
     for (const format of ['webp', 'avif'] as const) {
       const filename = `${stem}-${name}.${format}`;
       const out = this.filePath(filename);
-      await sharp(path).resize({ width, withoutEnlargement: true }).toFormat(format).toFile(out);
+      const tempOut = `${out}.tmp-${randomBytes(6).toString('hex')}`;
+      await sharp(path).resize({ width, withoutEnlargement: true }).toFormat(format).toFile(tempOut);
+      await rename(tempOut, out);
       formats[format] = { filename, url: await publishObject(filename, out, `image/${format}`) };
     }
     return formats;
@@ -352,8 +435,9 @@ export class MediaService {
   private present(media: Record<string, unknown>) {
     const sizes = (media.sizes ?? {}) as Record<string, SizeFile>;
     const full = { url: String(media.url ?? ''), width: Number(media.width) || null };
+    const { storageKey: _storageKey, ...rest } = media;
     return {
-      ...media,
+      ...rest,
       srcset: buildSrcSet(full, sizes, 'original'),
       webpSrcset: buildSrcSet(full, sizes, 'webp'),
       avifSrcset: buildSrcSet(full, sizes, 'avif'),
@@ -362,8 +446,16 @@ export class MediaService {
 
   private async sizeSpec(): Promise<SizeSpec> {
     const rows = await this.db.query<{ key: string; value: unknown }>(
-      `SELECT key, value FROM settings WHERE key = ANY($1::text[])`,
-      [['thumbnailSize', 'mediumSize', 'largeSize']],
+      `SELECT key, value FROM site_options WHERE "siteId" = $2 AND key = ANY($1::text[])
+       UNION ALL
+       SELECT key, value FROM settings WHERE key = ANY($1::text[])
+         AND NOT EXISTS (SELECT 1 FROM site_options so WHERE so."siteId" = $2 AND so.key = settings.key)`,
+      [['thumbnailSize', 'mediumSize', 'largeSize'], currentSiteId()],
+    ).catch(() =>
+      this.db.query<{ key: string; value: unknown }>(
+        `SELECT key, value FROM settings WHERE key = ANY($1::text[])`,
+        [['thumbnailSize', 'mediumSize', 'largeSize']],
+      ),
     );
     const stored = Object.fromEntries(rows.map((row) => [row.key, Number(row.value)]));
     return {
@@ -385,9 +477,13 @@ export class MediaService {
     );
   }
 
-  async setTerms(mediaId: string, termIds: string[]) {
-    const media = await this.db.one('SELECT id FROM media WHERE id = $1 AND "siteId" = $2', [mediaId, currentSiteId()]);
+  async setTerms(mediaId: string, termIds: string[], actor?: MediaActor) {
+    const media = await this.db.one<{ uploaderId: string }>(
+      'SELECT "uploaderId" FROM media WHERE id = $1 AND "siteId" = $2',
+      [mediaId, currentSiteId()],
+    );
     if (!media) throw new NotFoundException('Media not found');
+    this.assertCanModify(actor, media.uploaderId);
     const unique = [...new Set(termIds.filter((id) => typeof id === 'string' && id.length > 0))].slice(0, 40);
     await this.db.tx(async (sql) => {
       await sql.query('DELETE FROM media_terms WHERE "mediaId" = $1', [mediaId]);
@@ -398,6 +494,25 @@ export class MediaService {
       }
     });
     return this.terms(mediaId);
+  }
+
+  /** Delete only derivatives that the new size set no longer references. */
+  private async removeStaleSizeFiles(
+    oldSizes: Record<string, SizeFile> | null,
+    newSizes: Record<string, SizeFile>,
+  ) {
+    if (!oldSizes) return;
+    const keep = new Set<string>();
+    for (const size of Object.values(newSizes)) {
+      if (size?.filename) keep.add(size.filename);
+      if (size?.formats?.webp?.filename) keep.add(size.formats.webp.filename);
+      if (size?.formats?.avif?.filename) keep.add(size.formats.avif.filename);
+    }
+    const stale: Record<string, SizeFile> = {};
+    for (const [name, size] of Object.entries(oldSizes)) {
+      if (size?.filename && !keep.has(size.filename)) stale[name] = size;
+    }
+    await this.removeSizeFiles(stale);
   }
 
   private async removeSizeFiles(sizes: Record<string, SizeFile> | null) {

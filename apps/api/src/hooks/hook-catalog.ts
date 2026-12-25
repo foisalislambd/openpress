@@ -45,3 +45,61 @@ export const CORE_HOOKS: HookCatalogEntry[] = [
   { name: 'graphql_response', kind: 'filter', summary: 'GraphQL result after POST /api/graphql' },
   { name: 'assistant.complete', kind: 'filter', summary: 'Assistant input before the assistant returns' },
 ];
+
+export const CORE_HOOK_NAMES = new Set(CORE_HOOKS.map((hook) => hook.name));
+
+/**
+ * Hooks a plugin may never listen to, whatever it declares: they can deny
+ * every login or every capability check (admin lockout).
+ */
+export const EXCLUDED_PLUGIN_HOOKS = new Set(['authenticate', 'user_has_cap']);
+
+/**
+ * Sensitive hooks and the manifest permission a plugin must declare to
+ * listen to them. Listening covers both actions (payload disclosure, e.g.
+ * wp_login carries email+role) and filters (payload rewriting).
+ */
+export const SENSITIVE_HOOK_PERMISSIONS: Record<string, string> = {
+  wp_mail: 'hooks:mail',
+  'assistant.complete': 'hooks:assistant',
+  graphql_response: 'graphql',
+  'content.public': 'content:write',
+  the_content: 'content:write',
+  rest_post_dispatch: 'content:write',
+  comment_text: 'comments',
+  wp_head: 'assets',
+  wp_footer: 'assets',
+  'content.blocks': 'content:write',
+  'content.query': 'content:write',
+  pre_get_posts: 'content:write',
+  'comment.created': 'comments',
+  'comment.status_changed': 'comments',
+  wp_login: 'users:read',
+  wp_login_failed: 'users:read',
+  wp_logout: 'users:read',
+  user_register: 'users:read',
+  'settings.updated': 'settings',
+  'content.created': 'content:read',
+  'content.updated': 'content:read',
+  'content.published': 'content:read',
+  'content.deleted': 'content:read',
+  save_post: 'content:read',
+  delete_post: 'content:read',
+};
+
+const CORE_HOOK_PREFIXES = [
+  'content.',
+  'comment.',
+  'plugin.',
+  'openpress.',
+  'wp_',
+  'settings.',
+  'user_',
+  'cron.',
+];
+
+/** True for core-owned hook names a plugin must not fire or spoof. */
+export function isCoreHookName(name: string) {
+  if (CORE_HOOK_NAMES.has(name)) return true;
+  return CORE_HOOK_PREFIXES.some((prefix) => name.startsWith(prefix));
+}

@@ -1,6 +1,9 @@
+import { createHash, randomBytes } from 'node:crypto';
 import {
   BadRequestException,
+  ConflictException,
   Injectable,
+  NotFoundException,
   UnauthorizedException,
 } from '@nestjs/common';
 import { ConfigService } from '@nestjs/config';
@@ -13,9 +16,21 @@ import {
 } from '@simplewebauthn/server';
 import type { AuthenticationResponseJSON, RegistrationResponseJSON } from '@simplewebauthn/server';
 import { DbService } from '../db/db.service';
+import { isUniqueViolation } from '../db/errors';
 import { newId } from '../db/ids';
+import { AuditService } from '../platform/audit.service';
 import { AuthService } from './auth.service';
-import { decryptTotpSecret, encryptTotpSecret, generateTotpSecret, otpauthUrl, verifyTotp } from './totp';
+import { SESSION_ABSOLUTE_MAX_MS, firstWebOrigin, normalizeEmail } from './auth-policy';
+import { ensureAuthSchema } from './auth-schema';
+import { verifyPassword } from './password';
+import { safeEqual } from './session-cookie';
+import {
+  decryptTotpSecret,
+  encryptTotpSecret,
+  generateTotpSecret,
+  matchTotpCounter,
+  otpauthUrl,
+} from './totp';
 
 @Injectable()
 export class SecurityService {
@@ -25,33 +40,59 @@ export class SecurityService {
     private db: DbService,
     private jwt: JwtService,
     private auth: AuthService,
+    private audit: AuditService,
     config: ConfigService,
   ) {
     this.keyMaterial = config.get<string>('JWT_SECRET') ?? 'openpress-dev-secret';
   }
 
+  /**
+   * Start (or restart) authenticator setup. The new secret is stored
+   * as pending and only replaces the active one after a successful
+   * confirm, so merely calling setup never disables existing 2FA.
+   */
   async setupTotp(userId: string, email: string) {
+    await ensureAuthSchema(this.db);
     const secret = generateTotpSecret();
+    const encrypted = encryptTotpSecret(secret, this.keyMaterial);
     await this.db.query(
-      `INSERT INTO user_totp ("userId", secret, enabled)
-       VALUES ($1, $2, false)
-       ON CONFLICT ("userId") DO UPDATE SET secret = EXCLUDED.secret, enabled = false`,
-      [userId, encryptTotpSecret(secret, this.keyMaterial)],
+      `INSERT INTO user_totp ("userId", secret, enabled, "pendingSecret")
+       VALUES ($1, $2, false, $2)
+       ON CONFLICT ("userId") DO UPDATE SET "pendingSecret" = EXCLUDED."pendingSecret"`,
+      [userId, encrypted],
     );
+    await this.audit.record('auth.totp_setup_started', { email }, userId);
     return { secret, otpauth: otpauthUrl(secret, email) };
   }
 
   async confirmTotp(userId: string, code: string) {
-    const row = await this.db.one<{ secret: string }>('SELECT secret FROM user_totp WHERE "userId" = $1', [userId]);
+    await ensureAuthSchema(this.db);
+    const row = await this.db.one<{
+      secret: string;
+      pendingSecret: string | null;
+      enabled: boolean;
+    }>('SELECT secret, "pendingSecret", enabled FROM user_totp WHERE "userId" = $1', [userId]);
     if (!row) throw new BadRequestException('Start authenticator setup first');
-    const secret = decryptTotpSecret(row.secret, this.keyMaterial);
-    if (!verifyTotp(secret, code)) throw new UnauthorizedException('That code did not match');
-    await this.db.query('UPDATE user_totp SET enabled = true WHERE "userId" = $1', [userId]);
+    // Legacy rows from before pending secrets kept the candidate in
+    // the secret column with enabled=false; those still confirm.
+    const candidate = row.pendingSecret ?? (row.enabled ? null : row.secret);
+    if (!candidate) throw new BadRequestException('Authenticator is already enabled');
+    const secret = decryptTotpSecret(candidate, this.keyMaterial);
+    const counter = matchTotpCounter(secret, code);
+    if (counter === null) throw new UnauthorizedException('That code did not match');
+    await this.db.query(
+      `UPDATE user_totp
+       SET secret = $2, "pendingSecret" = NULL, enabled = true, "lastCounter" = $3
+       WHERE "userId" = $1`,
+      [userId, candidate, counter],
+    );
+    await this.audit.record('auth.totp_enabled', {}, userId);
     return { enabled: true };
   }
 
   async disableTotp(userId: string) {
     await this.db.query('DELETE FROM user_totp WHERE "userId" = $1', [userId]);
+    await this.audit.record('auth.totp_disabled', {}, userId);
     return { enabled: false };
   }
 
@@ -60,31 +101,97 @@ export class SecurityService {
     return Boolean(row?.enabled);
   }
 
+  /**
+   * Verify a login/step-up code exactly once: the matched time-step
+   * counter must be newer than every previously accepted counter.
+   */
   async verifyUserCode(userId: string, code: string) {
+    await ensureAuthSchema(this.db);
     const row = await this.db.one<{ secret: string; enabled: boolean }>(
       'SELECT secret, enabled FROM user_totp WHERE "userId" = $1',
       [userId],
     );
     if (!row?.enabled) return false;
-    return verifyTotp(decryptTotpSecret(row.secret, this.keyMaterial), code);
+    const counter = matchTotpCounter(decryptTotpSecret(row.secret, this.keyMaterial), code);
+    if (counter === null) return false;
+    const claimed = await this.db.one<{ userId: string }>(
+      `UPDATE user_totp SET "lastCounter" = $2
+       WHERE "userId" = $1 AND enabled = true
+         AND ("lastCounter" IS NULL OR "lastCounter" < $2)
+       RETURNING "userId"`,
+      [userId, counter],
+    );
+    return Boolean(claimed);
   }
 
-  listSessions(userId: string) {
-    return this.db.query(
-      `SELECT id, "userAgent", ip, "createdAt", "lastSeenAt", "revokedAt"
+  /**
+   * Re-authentication for sensitive account changes: the current
+   * password, or a fresh authenticator code when TOTP is enabled
+   * (which also covers OAuth-only accounts with no known password).
+   */
+  async assertStepUp(userId: string, input: { currentPassword?: string; code?: string }) {
+    if (input.currentPassword) {
+      const user = await this.db.one<{ passwordHash: string }>(
+        'SELECT "passwordHash" FROM users WHERE id = $1',
+        [userId],
+      );
+      if (user && (await verifyPassword(input.currentPassword, user.passwordHash))) return;
+      if (!input.code) throw new UnauthorizedException('Current password did not match');
+    }
+    if (input.code && (await this.verifyUserCode(userId, input.code))) return;
+    throw new UnauthorizedException(
+      'Confirm your current password (or an authenticator code) to make this change',
+    );
+  }
+
+  async listSessions(userId: string, currentSessionId?: string) {
+    const rows = await this.db.query<{
+      id: string;
+      userAgent: string | null;
+      ip: string | null;
+      createdAt: Date;
+      lastSeenAt: Date;
+    }>(
+      `SELECT id, "userAgent", ip, "createdAt", "lastSeenAt"
        FROM user_sessions
+       WHERE "userId" = $1 AND "revokedAt" IS NULL
+         AND "createdAt" > now() - ($2::bigint * interval '1 millisecond')
+       ORDER BY "createdAt" DESC
+       LIMIT 100`,
+      [userId, SESSION_ABSOLUTE_MAX_MS],
+    );
+    return rows.map((row) => ({ ...row, current: row.id === currentSessionId }));
+  }
+
+  async revokeSession(userId: string, id: string) {
+    const revoked = await this.db.one<{ id: string }>(
+      `UPDATE user_sessions SET "revokedAt" = now()
+       WHERE id = $1 AND "userId" = $2 AND "revokedAt" IS NULL
+       RETURNING id`,
+      [id, userId],
+    );
+    if (revoked) await this.audit.record('auth.session_revoked', { sessionId: id }, userId);
+    return { id };
+  }
+
+  async listPasskeys(userId: string) {
+    return this.db.query(
+      `SELECT id, transports, counter, "createdAt"
+       FROM webauthn_credentials
        WHERE "userId" = $1
        ORDER BY "createdAt" DESC`,
       [userId],
     );
   }
 
-  async revokeSession(userId: string, id: string) {
-    await this.db.query(
-      `UPDATE user_sessions SET "revokedAt" = now() WHERE id = $1 AND "userId" = $2 AND "revokedAt" IS NULL`,
+  async deletePasskey(userId: string, id: string) {
+    const removed = await this.db.one<{ id: string }>(
+      'DELETE FROM webauthn_credentials WHERE id = $1 AND "userId" = $2 RETURNING id',
       [id, userId],
     );
-    return { id };
+    if (!removed) throw new NotFoundException('Passkey not found');
+    await this.audit.record('auth.passkey_deleted', { id }, userId);
+    return removed;
   }
 
   async registrationOptions(userId: string, email: string) {
@@ -102,56 +209,76 @@ export class SecurityService {
         id: row.credentialId,
         transports: row.transports as AuthenticatorTransport[],
       })),
-      authenticatorSelection: { residentKey: 'preferred', userVerification: 'preferred' },
+      authenticatorSelection: { residentKey: 'preferred', userVerification: 'required' },
     });
     await this.storeChallenge(options.challenge, 'register', userId);
     return options;
   }
 
   async verifyRegistration(userId: string, response: RegistrationResponseJSON) {
-    const expectedChallenge = await this.takeChallenge('register', clientDataChallenge(response.response.clientDataJSON));
+    const expectedChallenge = await this.takeChallenge(
+      'register',
+      clientDataChallenge(response.response.clientDataJSON),
+      { userId },
+    );
     const verification = await verifyRegistrationResponse({
       response,
       expectedChallenge,
       expectedOrigin: this.origin(),
       expectedRPID: this.rpId(),
+      requireUserVerification: true,
     });
     if (!verification.verified || !verification.registrationInfo) {
       throw new UnauthorizedException('Passkey was not verified');
     }
     const credential = verification.registrationInfo.credential;
-    await this.db.query(
-      `INSERT INTO webauthn_credentials (id, "userId", "credentialId", "publicKey", counter, transports)
-       VALUES ($1, $2, $3, $4, $5, $6::jsonb)`,
-      [
-        newId(),
-        userId,
-        credential.id,
-        Buffer.from(credential.publicKey),
-        credential.counter,
-        JSON.stringify(credential.transports ?? []),
-      ],
-    );
+    try {
+      await this.db.query(
+        `INSERT INTO webauthn_credentials (id, "userId", "credentialId", "publicKey", counter, transports)
+         VALUES ($1, $2, $3, $4, $5, $6::jsonb)`,
+        [
+          newId(),
+          userId,
+          credential.id,
+          Buffer.from(credential.publicKey),
+          credential.counter,
+          JSON.stringify(credential.transports ?? []),
+        ],
+      );
+    } catch (error) {
+      if (isUniqueViolation(error)) {
+        throw new ConflictException('That passkey is already registered');
+      }
+      throw error;
+    }
+    await this.audit.record('auth.passkey_registered', {}, userId);
     return { verified: true };
   }
 
   async loginOptions(email?: string) {
     let allow: { id: string; transports?: string[] }[] | undefined;
     let userId: string | undefined;
-    if (email) {
-      const user = await this.db.one<{ id: string }>('SELECT id FROM users WHERE email = $1', [email]);
-      if (!user) throw new UnauthorizedException('Unknown account');
-      userId = user.id;
-      allow = await this.db.query('SELECT "credentialId" AS id, transports FROM webauthn_credentials WHERE "userId" = $1', [
-        user.id,
-      ]);
+    const normalized = email ? normalizeEmail(email) : undefined;
+    if (normalized) {
+      const user = await this.db.one<{ id: string }>(
+        'SELECT id FROM users WHERE lower(email) = $1',
+        [normalized],
+      );
+      // Unknown accounts get the same shape as known ones with no
+      // passkeys; the response must not confirm registration.
+      userId = user?.id;
+      allow = user
+        ? await this.db.query('SELECT "credentialId" AS id, transports FROM webauthn_credentials WHERE "userId" = $1', [
+            user.id,
+          ])
+        : [];
     }
     const options = await generateAuthenticationOptions({
       rpID: this.rpId(),
-      userVerification: 'preferred',
+      userVerification: 'required',
       allowCredentials: allow?.map((row) => ({ id: row.id, transports: row.transports as AuthenticatorTransport[] })),
     });
-    await this.storeChallenge(options.challenge, 'login', userId, email);
+    await this.storeChallenge(options.challenge, 'login', userId, normalized);
     return options;
   }
 
@@ -172,12 +299,17 @@ export class SecurityService {
       [response.id],
     );
     if (!credential) throw new UnauthorizedException('Unknown passkey');
-    const expectedChallenge = await this.takeChallenge('login', clientDataChallenge(response.response.clientDataJSON));
+    const expectedChallenge = await this.takeChallenge(
+      'login',
+      clientDataChallenge(response.response.clientDataJSON),
+      { userId: credential.userId, email: normalizeEmail(credential.email) },
+    );
     const verification = await verifyAuthenticationResponse({
       response,
       expectedChallenge,
       expectedOrigin: this.origin(),
       expectedRPID: this.rpId(),
+      requireUserVerification: true,
       credential: {
         id: credential.credentialId,
         publicKey: new Uint8Array(credential.publicKey),
@@ -190,6 +322,7 @@ export class SecurityService {
       credential.credentialId,
       verification.authenticationInfo.newCounter,
     ]);
+    await this.audit.record('auth.login', { email: credential.email, passkey: true, ip: meta?.ip }, credential.userId);
     return this.auth.issueTokens(credential.userId, credential.email, credential.role, meta);
   }
 
@@ -200,9 +333,20 @@ export class SecurityService {
     };
   }
 
-  async beginOAuth(provider: 'google' | 'github') {
+  /**
+   * Begin OAuth. The state token carries a nonce that the controller
+   * also sets as an HttpOnly cookie; the callback must present both,
+   * which binds the flow to the browser that started it (login CSRF).
+   * With linkUserId the flow links the provider to that signed-in
+   * account instead of resolving by email.
+   */
+  async beginOAuth(provider: 'google' | 'github', linkUserId?: string) {
     if (!this.providers()[provider]) throw new BadRequestException(`${provider} login is not configured`);
-    const state = this.jwt.sign({ provider, purpose: 'oauth' }, { expiresIn: '10m' });
+    const nonce = randomBytes(16).toString('hex');
+    const state = this.jwt.sign(
+      { provider, purpose: 'oauth', nonce, ...(linkUserId ? { linkUserId } : {}) },
+      { expiresIn: '10m' },
+    );
     const redirect = `${this.apiBase()}/api/auth/oauth/${provider}/callback`;
     if (provider === 'google') {
       const url = new URL('https://accounts.google.com/o/oauth2/v2/auth');
@@ -211,18 +355,24 @@ export class SecurityService {
       url.searchParams.set('response_type', 'code');
       url.searchParams.set('scope', 'openid email profile');
       url.searchParams.set('state', state);
-      return { url: url.toString() };
+      return { url: url.toString(), nonce };
     }
     const url = new URL('https://github.com/login/oauth/authorize');
     url.searchParams.set('client_id', process.env.GITHUB_CLIENT_ID ?? '');
     url.searchParams.set('redirect_uri', redirect);
     url.searchParams.set('scope', 'read:user user:email');
     url.searchParams.set('state', state);
-    return { url: url.toString() };
+    return { url: url.toString(), nonce };
   }
 
-  async finishOAuth(provider: 'google' | 'github', code: string, state: string, meta?: { userAgent?: string; ip?: string }) {
-    let payload: { provider?: string; purpose?: string };
+  async finishOAuth(
+    provider: 'google' | 'github',
+    code: string,
+    state: string,
+    nonceCookie: string | undefined,
+    meta?: { userAgent?: string; ip?: string },
+  ) {
+    let payload: { provider?: string; purpose?: string; nonce?: string; linkUserId?: string };
     try {
       payload = this.jwt.verify(state);
     } catch {
@@ -231,21 +381,26 @@ export class SecurityService {
     if (payload.purpose !== 'oauth' || payload.provider !== provider) {
       throw new UnauthorizedException('OAuth state did not match');
     }
+    if (!payload.nonce || !nonceCookie || !safeEqual(payload.nonce, nonceCookie)) {
+      throw new UnauthorizedException('OAuth state did not match this browser');
+    }
     const profile = provider === 'google' ? await this.googleProfile(code) : await this.githubProfile(code);
-    const user = await this.auth.linkExternalUser(provider, profile);
-    const exchange = newId();
+    const user = await this.auth.linkExternalUser(provider, profile, payload.linkUserId);
+    const exchange = randomBytes(32).toString('base64url');
     await this.db.query(
       `INSERT INTO oauth_codes (id, "userId", "expiresAt") VALUES ($1, $2, now() + interval '2 minutes')`,
-      [exchange, user.id],
+      [hashExchangeCode(exchange), user.id],
     );
-    const web = (process.env.WEB_ORIGIN ?? 'http://localhost:3000').replace(/\/$/, '');
-    return { redirect: `${web}/admin/login?oauth=${exchange}` };
+    const web = firstWebOrigin(process.env.WEB_ORIGIN);
+    // Fragment, not query: the code stays out of server logs and the
+    // Referer header. The login page reads location.hash.
+    return { redirect: `${web}/admin/login#oauth=${exchange}` };
   }
 
   async exchangeOAuth(code: string, meta?: { userAgent?: string; ip?: string }) {
     const row = await this.db.one<{ userId: string }>(
       `DELETE FROM oauth_codes WHERE id = $1 AND "expiresAt" > now() RETURNING "userId"`,
-      [code],
+      [hashExchangeCode(code)],
     );
     if (!row) throw new UnauthorizedException('Login code expired');
     const user = await this.db.one<{ id: string; email: string; role: string }>(
@@ -253,6 +408,7 @@ export class SecurityService {
       [row.userId],
     );
     if (!user) throw new UnauthorizedException();
+    await this.audit.record('auth.login', { email: user.email, oauth: true, ip: meta?.ip }, user.id);
     return this.auth.issueTokens(user.id, user.email, user.role, meta);
   }
 
@@ -323,15 +479,30 @@ export class SecurityService {
     );
   }
 
-  private async takeChallenge(kind: string, challenge: string) {
+  /**
+   * Consume a challenge and check it was issued for this user. A
+   * challenge stored without a user (discoverable-credential login)
+   * accepts whoever proves possession of a registered passkey.
+   */
+  private async takeChallenge(
+    kind: string,
+    challenge: string,
+    binding: { userId?: string; email?: string },
+  ) {
     if (!challenge) throw new UnauthorizedException('Passkey challenge expired');
-    const row = await this.db.one<{ challenge: string }>(
+    const row = await this.db.one<{ challenge: string; userId: string | null; email: string | null }>(
       `DELETE FROM webauthn_challenges
        WHERE kind = $1 AND challenge = $2 AND "expiresAt" > now()
-       RETURNING challenge`,
+       RETURNING challenge, "userId", email`,
       [kind, challenge],
     );
     if (!row) throw new UnauthorizedException('Passkey challenge expired');
+    if (row.userId && binding.userId && row.userId !== binding.userId) {
+      throw new UnauthorizedException('Passkey challenge did not match this account');
+    }
+    if (row.email && binding.email && normalizeEmail(row.email) !== binding.email) {
+      throw new UnauthorizedException('Passkey challenge did not match this account');
+    }
     return row.challenge;
   }
 
@@ -340,12 +511,16 @@ export class SecurityService {
   }
 
   private origin() {
-    return process.env.WEBAUTHN_ORIGIN || process.env.WEB_ORIGIN || 'http://localhost:3000';
+    return process.env.WEBAUTHN_ORIGIN || firstWebOrigin(process.env.WEB_ORIGIN);
   }
 
   private apiBase() {
     return (process.env.API_PUBLIC_URL || `http://localhost:${process.env.PORT || 4000}`).replace(/\/$/, '');
   }
+}
+
+function hashExchangeCode(code: string) {
+  return createHash('sha256').update(code).digest('hex');
 }
 
 type AuthenticatorTransport = 'ble' | 'cable' | 'hybrid' | 'internal' | 'nfc' | 'smart-card' | 'usb';

@@ -3,12 +3,18 @@ import { CRON_HOOK } from '../cron/cron-schedule';
 import { Db } from '../db/db.service';
 import { newId } from '../db/ids';
 import { isMachineSlug } from '../cms/publishing';
+import { isReservedMetaKey } from '../content/meta-policy';
 import { kses } from '../html/kses';
 import { HooksService } from '../hooks/hooks.service';
+import {
+  EXCLUDED_PLUGIN_HOOKS,
+  SENSITIVE_HOOK_PERMISSIONS,
+  isCoreHookName,
+} from '../hooks/hook-catalog';
 import { currentSiteId } from '../sites/site-context';
 import { CoreRegistry } from '../core/core-registry';
 import { ExtensionRegistry } from './extension-registry';
-import { PluginManifest } from './plugin-manifest';
+import { PluginManifest, PluginPermission } from './plugin-manifest';
 import {
   CollectionSchema,
   compileCollectionFilter,
@@ -18,7 +24,204 @@ import {
 
 export const NOT_HANDLED = Symbol('not-handled');
 
-const PRIVILEGED = new Set([
+/**
+ * Parent-side method -> permission table. This is the security boundary:
+ * PluginsService.bridge() calls assertPluginCallAllowed() BEFORE dispatch,
+ * so raw IPC from the plugin process cannot skip it. The worker-side
+ * allow() calls are UX only. A method missing from this table is refused.
+ * `null` means no permission is required (hooks.doAction/applyFilters are
+ * additionally restricted to the plugin's own hook namespace).
+ */
+export const PLUGIN_CALL_PERMISSIONS: Record<string, PluginPermission | null> = {
+  'hooks.doAction': null,
+  'hooks.applyFilters': null,
+  'content.list': 'content:read',
+  'content.get': 'content:read',
+  'content.query': 'content:read',
+  'content.create': 'content:write',
+  'content.update': 'content:write',
+  // content.meta is read or write depending on args; see pluginCallPermission.
+  'content.meta': 'content:read',
+  'content.types': 'modeling',
+  'content.taxonomies': 'modeling',
+  // content.terms list is read, create/set are write; see pluginCallPermission.
+  'content.terms': 'content:read',
+  'data.define': 'data',
+  'data.insert': 'data',
+  'data.find': 'data',
+  'data.get': 'data',
+  'data.update': 'data',
+  'data.remove': 'data',
+  'data.count': 'data',
+  'users.list': 'users:read',
+  'users.get': 'users:read',
+  'users.grant': 'users:write',
+  'comments.list': 'comments',
+  'comments.create': 'comments',
+  'comments.moderate': 'comments',
+  'media.list': 'media',
+  'cron.schedule': 'cron',
+  'cron.unschedule': 'cron',
+  'i18n.t': 'i18n',
+  'i18n.load': 'i18n',
+  'storage.get': 'storage',
+  'storage.set': 'storage',
+  'storage.delete': 'storage',
+  'transient.get': 'settings',
+  'transient.set': 'settings',
+  'transient.delete': 'settings',
+  'settings.get': 'settings',
+  'settings.set': 'settings',
+  'http.fetch': 'network:request',
+  'email.send': 'email:send',
+};
+
+/**
+ * Permission a call needs, or `null` for none, or `undefined` when the
+ * method is unknown and must be refused outright.
+ */
+export function pluginCallPermission(
+  method: string,
+  args: unknown[] = [],
+): PluginPermission | null | undefined {
+  if (method === 'content.meta') {
+    return args.length < 3 || args[2] === undefined ? 'content:read' : 'content:write';
+  }
+  if (method === 'content.terms') {
+    return args[0] === 'list' ? 'content:read' : 'content:write';
+  }
+  return PLUGIN_CALL_PERMISSIONS[method];
+}
+
+/** Throws unless the manifest declares the permission `method` needs. */
+export function assertPluginCallAllowed(
+  manifest: Pick<PluginManifest, 'id' | 'permissions'>,
+  method: string,
+  args: unknown[] = [],
+) {
+  const permission = pluginCallPermission(method, args);
+  if (permission === undefined) throw new Error(`Unknown plugin call "${method}"`);
+  if (permission && !(manifest.permissions ?? []).includes(permission)) {
+    throw new Error(`Plugin "${manifest.id}" has not declared the "${permission}" permission`);
+  }
+  if (method === 'hooks.doAction' || method === 'hooks.applyFilters') {
+    assertPluginCanFireHook(manifest.id, String(args[0] ?? ''));
+  }
+}
+
+/**
+ * A plugin may only fire hooks in its own namespace (`<id>.`, `<id>:`, or
+ * `<id>_`). Core hooks (content.published, wp_login, plugin.*, cron names,
+ * ...) and other plugins' hooks can never be spoofed through the bridge.
+ */
+export function assertPluginCanFireHook(pluginId: string, hook: string) {
+  if (!hook || hook.length > 120 || isCoreHookName(hook)) {
+    throw new Error(`Plugin "${pluginId}" may not fire the core hook "${hook}"`);
+  }
+  const own =
+    hook.startsWith(`${pluginId}.`) || hook.startsWith(`${pluginId}:`) || hook.startsWith(`${pluginId}_`);
+  if (!own) {
+    throw new Error(
+      `Plugin "${pluginId}" may only fire hooks in its own namespace ("${pluginId}.*"), not "${hook}"`,
+    );
+  }
+}
+
+/** Plugin hook priorities are clamped so a plugin cannot run before core. */
+export function clampPluginPriority(priority: unknown) {
+  const value = typeof priority === 'number' ? priority : Number(priority);
+  if (!Number.isFinite(value)) return 10;
+  return Math.max(2, Math.min(1000, Math.trunc(value)));
+}
+
+/**
+ * Registration kind -> permission, enforced in the parent when a plugin's
+ * registrations are bound. `null` = always allowed (own lifecycle, ordinary
+ * hooks; sensitive hooks are checked separately). Unknown kinds are dropped.
+ */
+export const PLUGIN_REGISTRATION_PERMISSIONS: Record<string, PluginPermission | null> = {
+  action: null,
+  filter: null,
+  lifecycle: null,
+  migration: 'data',
+  page: 'admin_menu',
+  metabox: 'admin_menu',
+  dashboard: 'admin_menu',
+  notice: 'admin_menu',
+  collection: 'data',
+  widget: 'widgets',
+  form: 'rest',
+  shortcode: 'shortcodes',
+  block: 'blocks',
+  'graphql-type': 'graphql',
+  'graphql-field': 'graphql',
+  rest: 'rest',
+  capability: 'settings',
+  setting: 'settings',
+  rewrite: 'rest',
+  asset: 'assets',
+};
+
+export function pluginRegistrationPermission(kind: string): PluginPermission | null | undefined {
+  return PLUGIN_REGISTRATION_PERMISSIONS[kind];
+}
+
+/**
+ * Permission needed to listen to `hook`, `null` for ordinary hooks, or
+ * `undefined` when plugins may never listen to it (authenticate/user_has_cap).
+ */
+export function sensitiveHookPermission(hook: string): PluginPermission | null | undefined {
+  if (EXCLUDED_PLUGIN_HOOKS.has(hook)) return undefined;
+  const permission = SENSITIVE_HOOK_PERMISSIONS[hook];
+  return permission ? (permission as PluginPermission) : null;
+}
+
+/**
+ * Rewrite patterns are regular expressions run against public paths. Reject
+ * nested quantifiers and other classic catastrophic-backtracking shapes
+ * (`(a+)+`, `(a*)*`, `(a|a)+`, backreferences, lookarounds) before a rule
+ * is registered. This is a conservative denylist, not a proof of safety;
+ * the priority floor in bindRegistration keeps plugin rules behind core.
+ */
+export function rewritePatternError(pattern: unknown): string | null {
+  if (typeof pattern !== 'string' || !pattern || pattern.length > 180) return 'Invalid rewrite pattern';
+  if (!pattern.startsWith('^') || !pattern.endsWith('$')) return 'Rewrite pattern must be anchored (^...$)';
+  if (/\(\?[<!=]/.test(pattern)) return 'Rewrite pattern may not use lookarounds';
+  if (/\\[1-9]/.test(pattern)) return 'Rewrite pattern may not use backreferences';
+  if (/[\r\n\0]/.test(pattern)) return 'Invalid rewrite pattern';
+  // A quantified group whose body itself contains a quantifier or an
+  // alternation of overlapping branches can backtrack catastrophically.
+  const group = /\((?:\?:)?([^()]*)\)\s*(?:[+*]|\{\d+(?:,\d*)?\})/g;
+  for (const match of pattern.matchAll(group)) {
+    const body = match[1];
+    if (/[+*]|\{\d/.test(body)) return 'Rewrite pattern has a nested quantifier';
+    if (body.includes('|')) {
+      const branches = body.split('|');
+      const firstChars = branches.map((branch) => branch.replace(/^\^/, '').charAt(0));
+      if (new Set(firstChars).size !== firstChars.length || branches.some((branch) => branch === '')) {
+        return 'Rewrite pattern has overlapping alternation branches';
+      }
+    }
+  }
+  // Quantifier directly following another quantifier (a++, a*+, a{2}{3}).
+  if (/(?:[+*]|\{\d+(?:,\d*)?\})\s*(?:[+*]|\{\d)/.test(pattern.replace(/\?\?/g, '?'))) {
+    return 'Rewrite pattern has stacked quantifiers';
+  }
+  try {
+    new RegExp(pattern);
+  } catch {
+    return 'Rewrite pattern is not a valid regular expression';
+  }
+  return null;
+}
+
+export const PLUGIN_OWNER_META_KEY = '_plugin_owner';
+export function pluginAuthorId(pluginId: string) {
+  return `plugin-${pluginId}`.slice(0, 64);
+}
+
+/** Core capability names a plugin may never register, shadow, or grant. */
+export const CORE_CAPABILITY_NAMES = new Set([
   'read',
   'edit_posts',
   'edit_others_posts',
@@ -48,6 +251,11 @@ const META_KEY = /^[a-zA-Z][a-zA-Z0-9_]{0,60}$/;
 const STATUSES = new Set(['DRAFT', 'PENDING', 'PUBLISHED', 'SCHEDULED', 'TRASHED']);
 const COMMENT_STATUSES = new Set(['PENDING', 'APPROVED', 'SPAM', 'TRASHED']);
 
+/**
+ * Dispatch for the extended plugin calls. Callers MUST run
+ * assertPluginCallAllowed() first (PluginsService.bridge does); this
+ * function assumes the permission check already happened.
+ */
 export async function handlePluginCall(
   deps: {
     db: Db;
@@ -68,18 +276,18 @@ export async function handlePluginCall(
   if (method === 'data.insert' || method === 'data.find' || method === 'data.get' || method === 'data.update' || method === 'data.remove' || method === 'data.count') {
     return dataCall(deps.db, deps.registry, pluginId, method, args);
   }
-  if (method === 'content.query') return contentQuery(deps.db, args[0]);
-  if (method === 'content.meta') return contentMeta(deps.db, args[0], args[1], args[2]);
+  if (method === 'content.query') return contentQuery(deps.db, deps.manifest, args[0]);
+  if (method === 'content.meta') return contentMeta(deps.db, deps.manifest, args[0], args[1], args[2]);
   if (method === 'content.types') return registerPostType(deps.db, args[0]);
   if (method === 'content.taxonomies') return registerTaxonomy(deps.db, args[0]);
-  if (method === 'content.terms') return termCall(deps.db, args[0], args[1]);
+  if (method === 'content.terms') return termCall(deps.db, deps.manifest, args[0], args[1]);
   if (method === 'users.list' || method === 'users.get') return usersRead(deps.db, method, args);
   if (method === 'users.grant') return grantCapability(deps.db, deps.core, pluginId, args[0], args[1]);
   if (method === 'comments.list' || method === 'comments.create' || method === 'comments.moderate') {
-    return commentCall(deps.db, deps.hooks, method, args);
+    return commentCall(deps.db, deps.hooks, deps.manifest, method, args);
   }
   if (method === 'media.list') return mediaList(deps.db, args[0]);
-  if (method === 'cron.schedule') return schedule(deps.cron, pluginId, args[0]);
+  if (method === 'cron.schedule') return schedule(deps.db, deps.cron, pluginId, args[0]);
   if (method === 'cron.unschedule') return unschedule(deps.db, pluginId, args[0]);
   if (method === 'i18n.t' || method === 'i18n.load') return i18nCall(deps.db, pluginId, method, args);
   return NOT_HANDLED;
@@ -147,11 +355,20 @@ async function dataCall(db: Db, registry: ExtensionRegistry, pluginId: string, m
   );
 }
 
-async function contentQuery(db: Db, raw: unknown) {
+function hasPermission(manifest: PluginManifest, permission: PluginPermission) {
+  return (manifest.permissions ?? []).includes(permission);
+}
+
+/**
+ * Site-scoped content query. content:read alone sees published+public only;
+ * drafts/private/password content needs content:read_private.
+ */
+async function contentQuery(db: Db, manifest: PluginManifest, raw: unknown) {
   const query = raw && typeof raw === 'object' ? (raw as Record<string, unknown>) : {};
   const postType = typeof query.postType === 'string' && /^[a-z0-9-]{1,40}$/.test(query.postType) ? query.postType : '';
   const type = query.type === 'PAGE' ? 'PAGE' : query.type === 'POST' ? 'POST' : '';
-  const status = typeof query.status === 'string' && STATUSES.has(query.status) ? query.status : '';
+  const readPrivate = hasPermission(manifest, 'content:read_private');
+  const status = readPrivate && typeof query.status === 'string' && STATUSES.has(query.status) ? query.status : '';
   const search = typeof query.search === 'string' ? query.search.slice(0, 80) : '';
   const limit = Math.min(50, Math.max(1, Number.isInteger(query.limit) ? Number(query.limit) : 20));
   return db.query(
@@ -162,23 +379,75 @@ async function contentQuery(db: Db, raw: unknown) {
        AND ($3 = '' OR type = $3::"ContentType")
        AND ($4 = '' OR status = $4::"ContentStatus")
        AND ($5 = '' OR title ILIKE '%' || $5 || '%')
+       AND ($7 OR (status = 'PUBLISHED' AND visibility = 'PUBLIC'))
      ORDER BY "updatedAt" DESC
      LIMIT $6`,
-    [currentSiteId(), postType, type, status, search, limit],
+    [currentSiteId(), postType, type, status, search, limit, readPrivate],
   );
 }
 
-async function contentMeta(db: Db, contentId: unknown, key: unknown, value: unknown) {
+/** True when the content belongs to this plugin (created by it) on this site. */
+export async function pluginOwnsContent(db: Db, pluginId: string, contentId: string) {
+  const row = await db.one<{ id: string }>(
+    `SELECT c.id FROM contents c
+     WHERE c.id = $1 AND c."siteId" = $2
+       AND (c."authorId" = $3 OR EXISTS (
+         SELECT 1 FROM content_meta m
+         WHERE m."contentId" = c.id AND m."metaKey" = $4 AND m."metaValue" = $5::jsonb
+       ))`,
+    [contentId, currentSiteId(), pluginAuthorId(pluginId), PLUGIN_OWNER_META_KEY, JSON.stringify(pluginId)],
+  );
+  return Boolean(row);
+}
+
+async function assertContentWritable(db: Db, manifest: PluginManifest, contentId: string) {
+  if (hasPermission(manifest, 'content:write_others')) {
+    const row = await db.one<{ id: string }>(
+      'SELECT id FROM contents WHERE id = $1 AND "siteId" = $2',
+      [contentId, currentSiteId()],
+    );
+    if (!row) throw new Error('Content not found on this site');
+    return;
+  }
+  if (!(await pluginOwnsContent(db, manifest.id, contentId))) {
+    throw new Error(
+      'Plugin may only write content it created; declare "content:write_others" to write other content',
+    );
+  }
+}
+
+async function contentMeta(db: Db, manifest: PluginManifest, contentId: unknown, key: unknown, value: unknown) {
   const id = String(contentId ?? '').slice(0, 80);
   const metaKey = String(key ?? '');
-  if (!META_KEY.test(metaKey) || metaKey.startsWith('_')) throw new Error('Invalid meta key');
+  if (!META_KEY.test(metaKey) || metaKey.startsWith('_') || metaKey === 'wxrId' || isReservedMetaKey(metaKey)) {
+    throw new Error('Invalid meta key');
+  }
   if (value === undefined) {
+    // Read: published+public, own content, or content:read_private. Always site-scoped.
+    const readable = await db.one<{ id: string }>(
+      `SELECT c.id FROM contents c
+       WHERE c.id = $1 AND c."siteId" = $2
+         AND ($3 OR (c.status = 'PUBLISHED' AND c.visibility = 'PUBLIC') OR c."authorId" = $4 OR EXISTS (
+           SELECT 1 FROM content_meta m
+           WHERE m."contentId" = c.id AND m."metaKey" = $5 AND m."metaValue" = $6::jsonb
+         ))`,
+      [
+        id,
+        currentSiteId(),
+        hasPermission(manifest, 'content:read_private'),
+        pluginAuthorId(manifest.id),
+        PLUGIN_OWNER_META_KEY,
+        JSON.stringify(manifest.id),
+      ],
+    );
+    if (!readable) return null;
     const row = await db.one<{ value: unknown }>(
       `SELECT "metaValue" AS value FROM content_meta WHERE "contentId" = $1 AND "metaKey" = $2`,
       [id, metaKey],
     );
     return row?.value ?? null;
   }
+  await assertContentWritable(db, manifest, id);
   if (value === null) {
     await db.query('DELETE FROM content_meta WHERE "contentId" = $1 AND "metaKey" = $2', [id, metaKey]);
     return { deleted: true };
@@ -218,7 +487,9 @@ async function registerPostType(db: Db, raw: unknown) {
       JSON.stringify(stringList(input.supports, ['title', 'editor', 'excerpt'])),
     ],
   );
-  return row ?? { slug, label, existed: true };
+  if (row) return row;
+  const existing = await db.one('SELECT slug, label FROM post_types WHERE slug = $1', [slug]);
+  return existing ? { ...existing, existed: true } : { slug, label, existed: true };
 }
 
 async function registerTaxonomy(db: Db, raw: unknown) {
@@ -241,10 +512,12 @@ async function registerTaxonomy(db: Db, raw: unknown) {
       JSON.stringify(stringList(input.postTypes, ['post'])),
     ],
   );
-  return row ?? { slug, label, existed: true };
+  if (row) return row;
+  const existing = await db.one('SELECT slug, label FROM taxonomies WHERE slug = $1', [slug]);
+  return existing ? { ...existing, existed: true } : { slug, label, existed: true };
 }
 
-async function termCall(db: Db, action: unknown, raw: unknown) {
+async function termCall(db: Db, manifest: PluginManifest, action: unknown, raw: unknown) {
   const input = objectArg(raw);
   if (action === 'list') {
     const taxonomy = String(input.taxonomy ?? '');
@@ -259,13 +532,21 @@ async function termCall(db: Db, action: unknown, raw: unknown) {
     const name = String(input.name ?? '').trim().slice(0, 80);
     if (!/^[a-z0-9-]{1,40}$/.test(taxonomy) || !name) throw new Error('Taxonomy and name are required');
     const slug = (String(input.slug || name).toLowerCase().replace(/[^a-z0-9]+/g, '-').replace(/^-|-$/g, '') || 'term').slice(0, 80);
-    return db.one(
+    const inserted = await db.one(
       `INSERT INTO terms (id, taxonomy, name, slug, description) VALUES ($1, $2, $3, $4, $5)
+       ON CONFLICT DO NOTHING
        RETURNING id, taxonomy, name, slug`,
       [newId(), taxonomy, name, slug, input.description ? String(input.description).slice(0, 300) : null],
     );
+    if (inserted) return inserted;
+    return db.one('SELECT id, taxonomy, name, slug FROM terms WHERE taxonomy = $1 AND slug = $2', [
+      taxonomy,
+      slug,
+    ]);
   }
+  if (action !== 'set') throw new Error('Unknown content.terms action');
   const contentId = String(input.contentId ?? '').slice(0, 80);
+  await assertContentWritable(db, manifest, contentId);
   const termIds = stringList(input.termIds, []).slice(0, 30);
   await db.query('DELETE FROM content_terms WHERE "contentId" = $1', [contentId]);
   if (termIds.length) {
@@ -305,7 +586,7 @@ async function grantCapability(
 ) {
   const cap = String(capability ?? '');
   const owned = core.capabilitiesFor().filter((item) => item.source === pluginId).map((item) => item.name);
-  if (!owned.includes(cap) || PRIVILEGED.has(cap)) {
+  if (!owned.includes(cap) || CORE_CAPABILITY_NAMES.has(cap)) {
     throw new Error('A plugin can grant only a non-core capability it registered');
   }
   const id = String(userId ?? '').slice(0, 80);
@@ -320,19 +601,30 @@ async function grantCapability(
   return { userId: id, capability: cap, granted: true };
 }
 
-async function commentCall(db: Db, hooks: HooksService, method: string, args: unknown[]) {
+async function commentCall(
+  db: Db,
+  hooks: HooksService,
+  manifest: PluginManifest,
+  method: string,
+  args: unknown[],
+) {
   if (method === 'comments.list') {
     const query = objectArg(args[0]);
     const contentId = typeof query.contentId === 'string' ? query.contentId.slice(0, 80) : '';
     const status = typeof query.status === 'string' && COMMENT_STATUSES.has(query.status) ? query.status : '';
+    // Guest emails are PII: redacted unless comments:read_private is declared.
+    const emailColumn = hasPermission(manifest, 'comments:read_private')
+      ? 'c."guestEmail"'
+      : 'NULL::text AS "guestEmail"';
     return db.query(
-      `SELECT id, "contentId", "guestName", "guestEmail", body, status, "createdAt"
-       FROM comments
-       WHERE ($1 = '' OR "contentId" = $1)
-         AND ($2 = '' OR status = $2::"CommentStatus")
-       ORDER BY "createdAt" DESC
+      `SELECT c.id, c."contentId", c."guestName", ${emailColumn}, c.body, c.status, c."createdAt"
+       FROM comments c
+       JOIN contents ct ON ct.id = c."contentId" AND ct."siteId" = $3
+       WHERE ($1 = '' OR c."contentId" = $1)
+         AND ($2 = '' OR c.status = $2::"CommentStatus")
+       ORDER BY c."createdAt" DESC
        LIMIT 50`,
-      [contentId, status],
+      [contentId, status, currentSiteId()],
     );
   }
   if (method === 'comments.create') {
@@ -340,6 +632,11 @@ async function commentCall(db: Db, hooks: HooksService, method: string, args: un
     const contentId = String(input.contentId ?? '').slice(0, 80);
     const body = kses(String(input.body ?? '')).slice(0, 5000);
     if (!contentId || !body) throw new Error('contentId and body are required');
+    const target = await db.one<{ id: string }>(
+      `SELECT id FROM contents WHERE id = $1 AND "siteId" = $2 AND status <> 'TRASHED'`,
+      [contentId, currentSiteId()],
+    );
+    if (!target) throw new Error('Content not found on this site');
     const row = await db.one(
       `INSERT INTO comments (id, "contentId", "guestName", "guestEmail", body, status)
        VALUES ($1, $2, $3, $4, $5, 'PENDING')
@@ -353,8 +650,11 @@ async function commentCall(db: Db, hooks: HooksService, method: string, args: un
   const status = String(input.status ?? '');
   if (!COMMENT_STATUSES.has(status)) throw new Error('Invalid comment status');
   const row = await db.one(
-    `UPDATE comments SET status = $2::"CommentStatus" WHERE id = $1 RETURNING id, status, "contentId"`,
-    [String(input.id ?? '').slice(0, 80), status],
+    `UPDATE comments c SET status = $2::"CommentStatus"
+     FROM contents ct
+     WHERE c.id = $1 AND ct.id = c."contentId" AND ct."siteId" = $3
+     RETURNING c.id, c.status, c."contentId"`,
+    [String(input.id ?? '').slice(0, 80), status, currentSiteId()],
   );
   if (!row) throw new Error('Comment not found');
   await hooks.doAction('comment.status_changed', row);
@@ -373,7 +673,12 @@ async function mediaList(db: Db, raw: unknown) {
   );
 }
 
-async function schedule(cron: Pick<CronService, 'schedule'>, pluginId: string, raw: unknown) {
+async function schedule(db: Db, cron: Pick<CronService, 'schedule'>, pluginId: string, raw: unknown) {
+  const existing = await db.one<{ count: number }>(
+    'SELECT count(*)::int AS count FROM cron_events WHERE hook LIKE $1',
+    [`${pluginId}.%`],
+  ).catch(() => null);
+  if (existing && existing.count >= 50) throw new Error('Plugin cron event limit reached (50)');
   const input = objectArg(raw);
   const hook = namespacedHook(pluginId, String(input.hook ?? ''));
   const intervalSeconds = input.intervalSeconds == null ? null : Math.floor(Number(input.intervalSeconds));

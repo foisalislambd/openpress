@@ -5,7 +5,8 @@ import { registerServerBlock } from './render-types';
 registerServerBlock('paragraph', (block, ctx) => ctx.align(`<p>${ctx.inline(block.content)}</p>${ctx.children(block)}`, block.props));
 
 registerServerBlock('heading', (block, ctx) => {
-  const level = Math.min(6, Math.max(1, Number(block.props?.level ?? 2)));
+  const rawLevel = Number(block.props?.level ?? 2);
+  const level = Number.isFinite(rawLevel) ? Math.min(6, Math.max(1, Math.round(rawLevel))) : 2;
   return ctx.align(`<h${level}>${ctx.inline(block.content)}</h${level}>${ctx.children(block)}`, block.props);
 });
 

@@ -1,9 +1,82 @@
+# Production Compose: builds the API, worker, and web images from this
+# source tree. Secrets and public URLs come from the environment (or a
+# gitignored .env file next to this file) — nothing secret is committed here.
+#
+# Required:
+#   POSTGRES_PASSWORD  URL-safe (it is interpolated into DATABASE_URL;
+#                      percent-encode @ : / # ? % if you must use them)
+#   JWT_SECRET / JWT_REFRESH_SECRET  different random strings, 32+ chars
+#   WEB_ORIGIN         public site origin, e.g. https://example.com
+#   API_PUBLIC_URL     public API origin, e.g. https://api.example.com
+#                      (or https://example.com behind a same-host proxy)
+#   NEXT_PUBLIC_API_URL  same value as API_PUBLIC_URL. It is baked into the
+#                      web image at BUILD time; changing it requires
+#                      `docker compose -f docker-compose.prod.yml build web`.
+#
+# First boot runs the one-shot `migrate` service before api/worker start.
+# Create the first admin by registering the first account at
+# $WEB_ORIGIN/admin (it becomes Admin), or seed demo data explicitly:
+#   ALLOW_DEMO_SEED=true docker compose -f docker-compose.prod.yml \
+#     run --rm -e ALLOW_DEMO_SEED=true migrate ./node_modules/.bin/tsx db/seed.ts
+# then change the seeded password immediately.
+#
+# Ports bind to loopback by default for a reverse proxy on the same host.
+# Set API_BIND=0.0.0.0 / WEB_BIND=0.0.0.0 only if you really want the
+# containers reachable directly (no proxy, no TLS termination in front).
+
+x-api-environment: &api-environment
+  NODE_ENV: production
+  DATABASE_URL: postgresql://${POSTGRES_USER:-openpress}:${POSTGRES_PASSWORD:?Set POSTGRES_PASSWORD (URL-safe)}@postgres:5432/${POSTGRES_DB:-openpress}
+  REDIS_URL: redis://redis:6379
+  JWT_SECRET: ${JWT_SECRET:?Set JWT_SECRET to a random string of at least 32 characters}
+  JWT_REFRESH_SECRET: ${JWT_REFRESH_SECRET:?Set JWT_REFRESH_SECRET to a different random string of at least 32 characters}
+  WEB_ORIGIN: ${WEB_ORIGIN:?Set WEB_ORIGIN to the public site origin, e.g. https://example.com}
+  API_PUBLIC_URL: ${API_PUBLIC_URL:?Set API_PUBLIC_URL to the public API origin, e.g. https://api.example.com}
+  # Passkeys: RP id is the site hostname (no scheme/port); origin is WEB_ORIGIN.
+  WEBAUTHN_RP_ID: ${WEBAUTHN_RP_ID:-localhost}
+  WEBAUTHN_ORIGIN: ${WEBAUTHN_ORIGIN:-http://localhost:3000}
+  PORT: 4000
+  UPLOAD_DIR: /app/apps/api/uploads
+  STORAGE_DRIVER: ${STORAGE_DRIVER:-local}
+  S3_ENDPOINT: ${S3_ENDPOINT:-}
+  S3_REGION: ${S3_REGION:-us-east-1}
+  S3_BUCKET: ${S3_BUCKET:-}
+  S3_ACCESS_KEY_ID: ${S3_ACCESS_KEY_ID:-}
+  S3_SECRET_ACCESS_KEY: ${S3_SECRET_ACCESS_KEY:-}
+  S3_ACCESS_KEY: ${S3_ACCESS_KEY:-}
+  S3_SECRET_KEY: ${S3_SECRET_KEY:-}
+  S3_PUBLIC_URL: ${S3_PUBLIC_URL:-}
+  S3_FORCE_PATH_STYLE: ${S3_FORCE_PATH_STYLE:-true}
+  GOOGLE_CLIENT_ID: ${GOOGLE_CLIENT_ID:-}
+  GOOGLE_CLIENT_SECRET: ${GOOGLE_CLIENT_SECRET:-}
+  GITHUB_CLIENT_ID: ${GITHUB_CLIENT_ID:-}
+  GITHUB_CLIENT_SECRET: ${GITHUB_CLIENT_SECRET:-}
+  SMTP_HOST: ${SMTP_HOST:-}
+  SMTP_PORT: ${SMTP_PORT:-587}
+  SMTP_SECURE: ${SMTP_SECURE:-false}
+  SMTP_USER: ${SMTP_USER:-}
+  SMTP_PASSWORD: ${SMTP_PASSWORD:-}
+  SMTP_FROM: ${SMTP_FROM:-}
+  AI_PROVIDER: ${AI_PROVIDER:-stub}
+  AI_MODEL: ${AI_MODEL:-}
+  OPENAI_API_KEY: ${OPENAI_API_KEY:-}
+  DEMO_MODE: ${DEMO_MODE:-false}
+  THEME_INSTALL_DEPS: ${THEME_INSTALL_DEPS:-false}
+
+x-api-volumes: &api-volumes
+  # Shared by api and worker: uploads (incl. worker-generated derivatives),
+  # installed plugins, and uploaded themes survive image updates/recreates.
+  - uploads:/app/apps/api/uploads
+  - plugins:/app/apps/api/plugins
+  - themes-store:/app/apps/api/themes-store
+
 services:
   postgres:
     image: postgres:16-alpine
+    restart: unless-stopped
     environment:
       POSTGRES_USER: ${POSTGRES_USER:-openpress}
-      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:?Set POSTGRES_PASSWORD}
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:?Set POSTGRES_PASSWORD (URL-safe)}
       POSTGRES_DB: ${POSTGRES_DB:-openpress}
     healthcheck:
       test: ["CMD-SHELL", "pg_isready -U $$POSTGRES_USER -d $$POSTGRES_DB"]
@@ -14,42 +87,43 @@ services:
       - pgdata:/var/lib/postgresql/data
   redis:
     image: redis:7-alpine
+    restart: unless-stopped
+    # Internal-only (no published port, no auth): job queue for imports and
+    # image derivatives. AOF persistence so queued jobs survive a restart.
+    command: ["redis-server", "--appendonly", "yes"]
+    healthcheck:
+      test: ["CMD", "redis-cli", "ping"]
+      interval: 5s
+      timeout: 3s
+      retries: 20
+    volumes:
+      - redisdata:/data
+  migrate:
+    build:
+      context: .
+      dockerfile: apps/api/Dockerfile
+    restart: "no"
+    command: ["./node_modules/.bin/tsx", "db/migrate.ts"]
+    environment: *api-environment
+    depends_on:
+      postgres:
+        condition: service_healthy
   api:
     build:
       context: .
       dockerfile: apps/api/Dockerfile
-    environment:
-      NODE_ENV: production
-      DATABASE_URL: postgresql://${POSTGRES_USER:-openpress}:${POSTGRES_PASSWORD:?Set POSTGRES_PASSWORD}@postgres:5432/${POSTGRES_DB:-openpress}
-      REDIS_URL: redis://redis:6379
-      JWT_SECRET: ${JWT_SECRET:?Set JWT_SECRET to a random string of at least 32 characters}
-      JWT_REFRESH_SECRET: ${JWT_REFRESH_SECRET:?Set JWT_REFRESH_SECRET to a different random string of at least 32 characters}
-      WEB_ORIGIN: ${WEB_ORIGIN:-http://localhost:3000}
-      API_PUBLIC_URL: ${API_PUBLIC_URL:-http://localhost:4000}
-      WEBAUTHN_RP_ID: localhost
-      WEBAUTHN_ORIGIN: http://localhost:3000
-      PORT: 4000
-      STORAGE_DRIVER: local
-      S3_ENDPOINT: ""
-      S3_REGION: us-east-1
-      S3_BUCKET: ""
-      S3_ACCESS_KEY_ID: ""
-      S3_SECRET_ACCESS_KEY: ""
-      S3_PUBLIC_URL: ""
-      S3_FORCE_PATH_STYLE: "true"
-      AI_PROVIDER: stub
-      # GOOGLE_CLIENT_ID: ""
-      # GOOGLE_CLIENT_SECRET: ""
-      # GITHUB_CLIENT_ID: ""
-      # GITHUB_CLIENT_SECRET: ""
-      # SMTP_HOST: ""
+    restart: unless-stopped
+    environment: *api-environment
+    volumes: *api-volumes
     depends_on:
       postgres:
         condition: service_healthy
       redis:
-        condition: service_started
+        condition: service_healthy
+      migrate:
+        condition: service_completed_successfully
     ports:
-      - "4000:4000"
+      - "${API_BIND:-127.0.0.1}:4000:4000"
     healthcheck:
       test: ["CMD", "node", "-e", "fetch('http://127.0.0.1:4000/api/health').then((r)=>process.exit(r.ok?0:1)).catch(()=>process.exit(1))"]
       interval: 10s
@@ -60,37 +134,37 @@ services:
     build:
       context: .
       dockerfile: apps/api/Dockerfile
+    restart: unless-stopped
     command: ["node", "dist/worker.js"]
-    environment:
-      NODE_ENV: production
-      DATABASE_URL: postgresql://${POSTGRES_USER:-openpress}:${POSTGRES_PASSWORD:?Set POSTGRES_PASSWORD}@postgres:5432/${POSTGRES_DB:-openpress}
-      REDIS_URL: redis://redis:6379
-      JWT_SECRET: ${JWT_SECRET:?Set JWT_SECRET to a random string of at least 32 characters}
-      JWT_REFRESH_SECRET: ${JWT_REFRESH_SECRET:?Set JWT_REFRESH_SECRET to a different random string of at least 32 characters}
-      WEB_ORIGIN: ${WEB_ORIGIN:-http://localhost:3000}
-      STORAGE_DRIVER: local
-      S3_ENDPOINT: ""
-      S3_BUCKET: ""
-      S3_ACCESS_KEY_ID: ""
-      S3_SECRET_ACCESS_KEY: ""
-      S3_PUBLIC_URL: ""
-      S3_FORCE_PATH_STYLE: "true"
+    environment: *api-environment
+    volumes: *api-volumes
     depends_on:
       postgres:
         condition: service_healthy
       redis:
-        condition: service_started
+        condition: service_healthy
+      migrate:
+        condition: service_completed_successfully
   web:
     build:
       context: .
       dockerfile: apps/web/Dockerfile
+      args:
+        # Baked into the client bundle at build time. Rebuild the web image
+        # when the public API URL changes; runtime env cannot change it.
+        NEXT_PUBLIC_API_URL: ${NEXT_PUBLIC_API_URL:-http://localhost:4000}
+        NEXT_PUBLIC_SITE_URL: ${NEXT_PUBLIC_SITE_URL:-}
+    restart: unless-stopped
     environment:
-      NEXT_PUBLIC_API_URL: http://localhost:4000
+      NODE_ENV: production
+      NEXT_PUBLIC_API_URL: ${NEXT_PUBLIC_API_URL:-http://localhost:4000}
+      OPENPRESS_CODE_THEMES: ${OPENPRESS_CODE_THEMES:-0}
+      OPENPRESS_HSTS: ${OPENPRESS_HSTS:-}
     depends_on:
       api:
         condition: service_healthy
     ports:
-      - "3000:3000"
+      - "${WEB_BIND:-127.0.0.1}:3000:3000"
     healthcheck:
       test: ["CMD", "node", "-e", "fetch('http://127.0.0.1:3000').then((r)=>process.exit(r.ok?0:1)).catch(()=>process.exit(1))"]
       interval: 10s
@@ -100,3 +174,7 @@ services:
 
 volumes:
   pgdata:
+  redisdata:
+  uploads:
+  plugins:
+  themes-store:

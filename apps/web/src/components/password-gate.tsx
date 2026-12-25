@@ -5,6 +5,17 @@ import { useRouter } from 'next/navigation';
 
 const API_URL = process.env.NEXT_PUBLIC_API_URL ?? 'http://localhost:4000';
 
+/**
+ * Cookie-safe unlock cookie name for a slug. Must stay in sync with the same
+ * helper in app/(site)/[slug]/page.tsx, which reads the cookie. Encoding the
+ * slug keeps characters that are invalid in cookie names from silently
+ * dropping the cookie and looping the unlock form.
+ */
+function unlockCookieName(slug: string): string {
+  const encoded = encodeURIComponent(slug).replace(/_/g, '__').replace(/%/g, '_');
+  return `op_unlock_${encoded}`;
+}
+
 export function PasswordGate({
   slug,
   title,
@@ -29,14 +40,25 @@ export function PasswordGate({
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({ password }),
       });
-      const body = await res.json().catch(() => ({}));
+      const body = (await res.json().catch(() => ({}))) as {
+        message?: unknown;
+        token?: unknown;
+      };
       if (!res.ok) {
         setError(typeof body.message === 'string' ? body.message : 'Incorrect password');
         return;
       }
-      document.cookie = `op_unlock_${slug}=${encodeURIComponent(body.token)}; Path=/; Max-Age=3600; SameSite=Lax`;
+      if (typeof body.token !== 'string' || !body.token) {
+        setError('Could not unlock this post');
+        return;
+      }
+      const secure = window.location.protocol === 'https:' ? '; Secure' : '';
+      document.cookie =
+        `${unlockCookieName(slug)}=${encodeURIComponent(body.token)}` +
+        `; Path=/; Max-Age=3600; SameSite=Lax${secure}`;
       router.refresh();
-    } catch {
+    } catch (err) {
+      console.error('Password unlock request failed:', err);
       setError('Could not unlock this post');
     } finally {
       setBusy(false);
@@ -55,12 +77,17 @@ export function PasswordGate({
         <input
           id="post-password"
           type="password"
+          autoComplete="off"
           value={password}
           onChange={(e) => setPassword(e.target.value)}
           className="w-full rounded border border-zinc-300 px-3 py-2"
           required
         />
-        {error ? <p className="text-sm text-red-600">{error}</p> : null}
+        {error ? (
+          <p className="text-sm text-red-600" role="alert">
+            {error}
+          </p>
+        ) : null}
         <button
           type="submit"
           disabled={busy}

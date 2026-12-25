@@ -1,14 +1,16 @@
 /**
  * react-v1 themes are operator-installed code. They run in the Next.js server
- * only when explicitly enabled. In production that is off unless
- * OPENPRESS_CODE_THEMES=1, because a theme bundle can reach the host runtime
- * through React itself. Treat an enabled code theme as trusted admin code.
+ * only when explicitly enabled with OPENPRESS_CODE_THEMES=1, in every
+ * environment (a staging box without NODE_ENV=production must not silently
+ * enable server-side code execution from a theme zip), because a theme
+ * bundle can reach the host runtime through React itself. Treat an enabled
+ * code theme as trusted admin code.
  */
 export function codeThemesEnabled(env: NodeJS.ProcessEnv = process.env) {
   const flag = env.OPENPRESS_CODE_THEMES;
   if (flag === '1' || flag === 'true') return true;
   if (flag === '0' || flag === 'false') return false;
-  return env.NODE_ENV !== 'production';
+  return false;
 }
 
 const DENIED = [

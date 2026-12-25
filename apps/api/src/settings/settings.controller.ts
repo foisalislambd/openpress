@@ -4,6 +4,8 @@ import { Allow, IsString } from 'class-validator';
 import { JwtAuthGuard } from '../auth/jwt-auth.guard';
 import { CapabilitiesGuard, RequireCaps } from '../auth/capabilities.guard';
 import { SettingsService } from './settings.service';
+import { CurrentUser } from '../auth/current-user.decorator';
+import { JwtPayload } from '../auth/jwt.strategy';
 
 class OptionDto {
   @IsString()
@@ -21,7 +23,7 @@ export class SettingsController {
   @SkipThrottle()
   @Get()
   getAll() {
-    return this.settings.getAll();
+    return this.settings.getPublic();
   }
 
   @Get('registry')
@@ -34,8 +36,8 @@ export class SettingsController {
   @Put('option')
   @UseGuards(JwtAuthGuard, CapabilitiesGuard)
   @RequireCaps('manage_options')
-  setOption(@Body() dto: OptionDto) {
-    return this.settings.setRegistered(dto.key, dto.value);
+  setOption(@Body() dto: OptionDto, @CurrentUser() user: JwtPayload) {
+    return this.settings.setRegistered(dto.key, dto.value, user.sub);
   }
 
   @Get('theme-files')
@@ -48,14 +50,14 @@ export class SettingsController {
   @Put('theme-files')
   @UseGuards(JwtAuthGuard, CapabilitiesGuard)
   @RequireCaps('edit_theme_options')
-  saveThemeFile(@Body() body: { name?: string; source?: string }) {
-    return this.settings.saveThemeFile(String(body.name ?? ''), String(body.source ?? ''));
+  saveThemeFile(@Body() body: { name?: string; source?: string }, @CurrentUser() user: JwtPayload) {
+    return this.settings.saveThemeFile(String(body.name ?? ''), String(body.source ?? ''), user.sub);
   }
 
   @Put()
   @UseGuards(JwtAuthGuard, CapabilitiesGuard)
   @RequireCaps('manage_options')
-  update(@Body() values: Record<string, unknown>) {
-    return this.settings.updateMany(values);
+  update(@Body() values: Record<string, unknown>, @CurrentUser() user: JwtPayload) {
+    return this.settings.updateMany(values, user.sub);
   }
 }

@@ -1,6 +1,6 @@
 import { Injectable, NestMiddleware } from '@nestjs/common';
 import { NextFunction, Request, Response } from 'express';
-import { scopeAllows } from '../cms/publishing';
+import { apiKeyScopeAllows } from './auth-policy';
 import { ApiKeyService } from './api-key.service';
 
 @Injectable()
@@ -19,7 +19,7 @@ export class ApiKeyMiddleware implements NestMiddleware {
       return;
     }
     const path = req.originalUrl || req.url || '';
-    if (!scopeAllows(user.scopes, req.method, path)) {
+    if (!apiKeyScopeAllows(user.scopes, req.method, path)) {
       res.status(403).json({ message: 'API key scope does not allow this request' });
       return;
     }

@@ -1,4 +1,4 @@
-import { createHmac, timingSafeEqual } from 'crypto';
+import { createHmac, randomBytes, timingSafeEqual } from 'crypto';
 
 export type Visibility = 'PUBLIC' | 'PRIVATE' | 'PASSWORD';
 
@@ -18,7 +18,29 @@ export function signUnlock(secret: string, slug: string, now = Date.now(), ttlMs
   return `${payload}.${sig}`;
 }
 
-export function verifyUnlock(secret: string, token: string | undefined, slug: string, now = Date.now()) {
+let ephemeralSecret: string | undefined;
+
+/**
+ * Shared unlock-token secret: JWT_SECRET when set, otherwise an ephemeral
+ * per-process secret (never a known fallback; tokens die on restart).
+ * Content and comments must agree, so both resolve it here.
+ */
+export function unlockSecret(configured?: string): string {
+  // First caller with a configured secret pins it for the process, so a
+  // ConfigService-loaded .env and process.env can never disagree.
+  if (configured) ephemeralSecret = configured;
+  if (ephemeralSecret) return ephemeralSecret;
+  ephemeralSecret = process.env.JWT_SECRET || randomBytes(32).toString('hex');
+  return ephemeralSecret;
+}
+
+export function verifyUnlock(
+  secret: string,
+  token: string | string[] | undefined,
+  slug: string,
+  now = Date.now(),
+): boolean {
+  if (Array.isArray(token)) return token.some((value) => verifyUnlock(secret, value, slug, now));
   if (!token || !secret) return false;
   const dot = token.lastIndexOf('.');
   if (dot <= 0) return false;
@@ -43,4 +65,21 @@ export function isDueForPublish(status: string, scheduledAt: Date | string | nul
   if (status !== 'SCHEDULED' || !scheduledAt) return false;
   const when = scheduledAt instanceof Date ? scheduledAt : new Date(scheduledAt);
   return !Number.isNaN(when.getTime()) && when.getTime() <= now.getTime();
+}
+
+/** Past schedule = publish now; published with a future date = scheduled. */
+export function normalizeSchedule(
+  status: string,
+  scheduledAt: Date | string | null | undefined,
+  now = new Date(),
+): { status: string; scheduledAt: Date | null } {
+  const when = scheduledAt ? new Date(scheduledAt) : null;
+  const valid = when && !Number.isNaN(when.getTime()) ? when : null;
+  if (status === 'SCHEDULED' && valid && valid.getTime() <= now.getTime()) {
+    return { status: 'PUBLISHED', scheduledAt: valid };
+  }
+  if (status === 'PUBLISHED' && valid && valid.getTime() > now.getTime()) {
+    return { status: 'SCHEDULED', scheduledAt: valid };
+  }
+  return { status, scheduledAt: valid };
 }

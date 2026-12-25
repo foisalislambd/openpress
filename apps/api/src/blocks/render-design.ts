@@ -15,7 +15,8 @@ registerServerBlock('button', (block, ctx) => {
 
 registerServerBlock('separator', () => '<hr />');
 registerServerBlock('spacer', (block) => {
-  const height = Math.min(240, Math.max(0, Number(block.props?.height ?? 24)));
+  const rawHeight = Number(block.props?.height ?? 24);
+  const height = Number.isFinite(rawHeight) ? Math.min(240, Math.max(0, Math.round(rawHeight))) : 24;
   return `<div style="height:${height}px" aria-hidden="true"></div>`;
 });
 

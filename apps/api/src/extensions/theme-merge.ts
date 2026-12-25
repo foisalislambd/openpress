@@ -1,3 +1,5 @@
+import { sanitizeThemeTokens } from './theme-html-sanitize';
+
 export interface ThemeContribution {
   id: string;
   name?: string;
@@ -16,28 +18,51 @@ export interface ThemeContribution {
   styles?: { block: string; name: string; label: string }[];
 }
 
-const ID_RE = /^[a-z0-9][a-z0-9-]{0,40}$/;
+const ID_RE = /^[a-z0-9][a-z0-9-_]{0,40}$/;
+const BLOCK_RE = /^[a-z0-9][a-z0-9/-]{0,80}$/;
+
+function cleanString(value: unknown, max: number): value is string {
+  return typeof value === 'string' && value.length <= max && !/[\u0000-\u001f\u007f]/.test(value);
+}
+
+type Setting = { key: string; type?: string; label?: string; default?: string };
+
+function sanitizeSetting(setting: Setting): Setting | null {
+  if (!setting || typeof setting.key !== 'string' || !ID_RE.test(setting.key)) return null;
+  const out: Setting = { key: setting.key };
+  if (setting.type === 'string' || setting.type === 'number' || setting.type === 'boolean') {
+    out.type = setting.type;
+  }
+  if (cleanString(setting.label, 80)) out.label = setting.label;
+  if (cleanString(setting.default, 500)) out.default = setting.default;
+  return out;
+}
 
 export function mergeThemeManifest<T extends ThemeContribution>(child: T, parent: ThemeContribution | null): T {
   if (!parent || parent.id === child.id) return sanitizeTheme(child);
-  const settings = new Map<string, { key: string; type?: string; label?: string; default?: string }>();
+  const settings = new Map<string, Setting>();
   for (const setting of [...(parent.settings ?? []), ...(child.settings ?? [])]) {
-    if (setting && ID_RE.test(setting.key)) settings.set(setting.key, setting);
+    const clean = sanitizeSetting(setting);
+    if (clean) settings.set(clean.key, clean);
   }
   const patterns = new Map<string, { name: string; title: string; blocks?: unknown[] }>();
   for (const pattern of [...(parent.patterns ?? []), ...(child.patterns ?? [])]) {
-    if (pattern?.name && pattern.title) patterns.set(pattern.name, pattern);
+    const clean = sanitizePattern(pattern);
+    if (clean) patterns.set(clean.name, clean);
   }
   const styles = new Map<string, { block: string; name: string; label: string }>();
   for (const style of [...(parent.styles ?? []), ...(child.styles ?? [])]) {
-    if (style && ID_RE.test(style.name) && /^[a-z0-9/-]{1,80}$/.test(style.block)) styles.set(`${style.block}:${style.name}`, style);
+    const clean = sanitizeStyle(style);
+    if (clean) styles.set(`${clean.block}:${clean.name}`, clean);
   }
   return sanitizeTheme({
     ...parent,
     ...child,
     id: child.id,
     parent: child.parent,
-    tokens: { ...(parent.tokens ?? {}), ...(child.tokens ?? {}) },
+    // Token values are allowlist-validated; a parent cannot smuggle a CSS
+    // value past the child's install-time checks, or vice versa.
+    tokens: sanitizeThemeTokens({ ...(parent.tokens ?? {}), ...(child.tokens ?? {}) }),
     templates: unique([...(parent.templates ?? []), ...(child.templates ?? [])]),
     templateParts: unique([...(parent.templateParts ?? []), ...(child.templateParts ?? [])]),
     menuLocations: (child.menuLocations?.length ? child.menuLocations : parent.menuLocations) ?? [],
@@ -48,17 +73,63 @@ export function mergeThemeManifest<T extends ThemeContribution>(child: T, parent
   });
 }
 
+function sanitizePattern(pattern: { name: string; title: string; blocks?: unknown[] }) {
+  if (
+    !pattern ||
+    typeof pattern.name !== 'string' ||
+    !BLOCK_RE.test(pattern.name) ||
+    pattern.name.includes('//') ||
+    pattern.name.endsWith('/') ||
+    !cleanString(pattern.title, 120) ||
+    pattern.title.length === 0 ||
+    (pattern.blocks !== undefined && !Array.isArray(pattern.blocks))
+  ) {
+    return null;
+  }
+  return { name: pattern.name, title: pattern.title, blocks: pattern.blocks ?? [] };
+}
+
+function sanitizeStyle(style: { block: string; name: string; label: string }) {
+  if (
+    !style ||
+    typeof style.block !== 'string' ||
+    !BLOCK_RE.test(style.block) ||
+    typeof style.name !== 'string' ||
+    !ID_RE.test(style.name) ||
+    !cleanString(style.label, 80) ||
+    style.label.length === 0
+  ) {
+    return null;
+  }
+  return { block: style.block, name: style.name, label: style.label };
+}
+
 function sanitizeTheme<T extends ThemeContribution>(theme: T): T {
   return {
     ...theme,
-    menuLocations: (theme.menuLocations ?? []).filter((item) => item && ID_RE.test(item.id)).slice(0, 12),
+    tokens: theme.tokens ? sanitizeThemeTokens(theme.tokens) : theme.tokens,
+    templates: unique(theme.templates ?? []),
+    templateParts: unique(theme.templateParts ?? []),
+    menuLocations: (theme.menuLocations ?? [])
+      .filter((item) => item && ID_RE.test(item.id) && cleanString(item.label, 80))
+      .map((item) => ({ id: item.id, label: item.label }))
+      .slice(0, 12),
     widgetAreas: (theme.widgetAreas ?? []).filter((area) => ID_RE.test(area)).slice(0, 12),
-    settings: (theme.settings ?? []).filter((item) => item && ID_RE.test(item.key)).slice(0, 40),
-    styles: (theme.styles ?? []).filter((item) => item && ID_RE.test(item.name)).slice(0, 40),
-    patterns: (theme.patterns ?? []).filter((item) => item?.name && item.title).slice(0, 40),
+    settings: (theme.settings ?? [])
+      .map(sanitizeSetting)
+      .filter((item): item is Setting => item !== null)
+      .slice(0, 40),
+    styles: (theme.styles ?? [])
+      .map(sanitizeStyle)
+      .filter((item): item is { block: string; name: string; label: string } => item !== null)
+      .slice(0, 40),
+    patterns: (theme.patterns ?? [])
+      .map(sanitizePattern)
+      .filter((item): item is { name: string; title: string; blocks: unknown[] } => item !== null)
+      .slice(0, 40),
   };
 }
 
 function unique(values: string[]) {
-  return [...new Set(values.filter((value) => /^[a-z0-9][a-z0-9-]{0,60}$/.test(value)))];
+  return [...new Set(values.filter((value) => typeof value === 'string' && /^[a-z0-9][a-z0-9-]{0,60}$/.test(value)))];
 }

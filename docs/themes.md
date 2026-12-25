@@ -186,7 +186,7 @@ export default {
 
 ### Block content
 
-Post/page body is **BlockNote JSON** in `content.blocks`. You can:
+Post/page body is **BlockNode JSON** (OpenPress's own block document model) in `content.blocks`. You can:
 
 - Use the shared renderer from `@openpress/theme-default` (`BlockRenderer`), or
 - Build your own (see sample `Blocks.jsx` in test themes)

@@ -147,14 +147,22 @@ html:has(.op-login) body {
   font-size: 14px;
   font-weight: 600;
 }
+/* Opacity (not visibility/display) keeps row actions in the tab order so
+   keyboard users can reach them; focus-within reveals them on tab. */
 .op-screen .op-row-actions {
   color: #646970;
   font-size: 13px;
-  visibility: hidden;
+  opacity: 0;
 }
 .op-screen tr:hover .op-row-actions,
-.op-screen tr:focus-within .op-row-actions {
-  visibility: visible;
+.op-screen tr:focus-within .op-row-actions,
+.op-screen .op-row-actions:focus-within {
+  opacity: 1;
+}
+@media (hover: none), (pointer: coarse) {
+  .op-screen .op-row-actions {
+    opacity: 1;
+  }
 }
 .op-screen .op-row-actions > * + *::before {
   content: " | ";
@@ -667,14 +675,20 @@ html:has(.op-login) body {
   right: 0;
   bottom: 0;
   left: 0;
-  display: none;
+  display: flex;
   justify-content: space-between;
   padding: 4px 6px;
   background: rgba(29, 35, 39, 0.82);
   color: #fff;
   font-size: 11px;
+  /* Opacity keeps Edit/Delete focusable for keyboard users. */
+  opacity: 0;
 }
-.op-media-tile:hover .op-media-actions { display: flex; }
+.op-media-tile:hover .op-media-actions,
+.op-media-tile:focus-within .op-media-actions { opacity: 1; }
+@media (hover: none), (pointer: coarse) {
+  .op-media-tile .op-media-actions { opacity: 1; }
+}
 .op-media-tile .op-media-actions button {
   border: 0;
   background: none;

@@ -35,14 +35,17 @@ export function RevisionsPanel({
 
   useEffect(() => {
     let cancelled = false;
-    api<Revision[]>(`/content/${contentId}/revisions`)
+    api<Revision[]>(`/content/${encodeURIComponent(contentId)}/revisions`)
       .then((rows) => {
         if (cancelled) return;
         setRevisions(rows);
         setFromId((current) => current || rows[0]?.id || '');
       })
-      .catch(() => {
-        if (!cancelled) setError('Could not load revisions.');
+      .catch((err) => {
+        console.error('Could not load revisions', err);
+        if (!cancelled) {
+          setError(err instanceof Error ? err.message : 'Could not load revisions.');
+        }
       });
     return () => {
       cancelled = true;
@@ -74,7 +77,7 @@ export function RevisionsPanel({
     setBusy(true);
     setError('');
     try {
-      const updated = await api<Content>(`/content/${contentId}/revisions/${from.id}/restore`, {
+      const updated = await api<Content>(`/content/${encodeURIComponent(contentId)}/revisions/${encodeURIComponent(from.id)}/restore`, {
         method: 'POST',
       });
       setOpen(true);

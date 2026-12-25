@@ -2,7 +2,7 @@
 
 import { useEffect, useRef } from 'react';
 import { api } from '@/lib/client-api';
-import { readBlockChange, readBridgeCall } from './bridge-message';
+import { normalizeBridgePath, readBlockChange, readBridgeCall } from './bridge-message';
 
 const API_URL = process.env.NEXT_PUBLIC_API_URL ?? 'http://localhost:4000';
 
@@ -33,13 +33,13 @@ export function IsolatedFrame({
     function onMessage(event: MessageEvent) {
       const child = frame.current?.contentWindow;
       if (!child || event.source !== child || event.origin !== 'null') return;
-      const call = readBridgeCall(event.data);
+      const call = readBridgeCall(event.data, pluginId);
       if (call) {
         const reply = (ok: boolean, data: unknown, error?: string) => {
           if (frame.current?.contentWindow !== child) return;
           child.postMessage({ type: 'openpress:result', id: call.id, ok, data, error }, '*');
         };
-        api(`/plugins/${pluginId}/rest${call.path}`, {
+        api(`/plugins/${encodeURIComponent(pluginId)}/rest${call.path}`, {
           method: call.method,
           body: call.method === 'GET' ? undefined : JSON.stringify(call.body ?? {}),
         })
@@ -68,7 +68,7 @@ export function IsolatedFrame({
       className={className}
       sandbox="allow-scripts"
       title={title}
-      src={`${API_URL}${src}`}
+      src={normalizeBridgePath(src) ? `${API_URL}${normalizeBridgePath(src)}` : 'about:blank'}
       onLoad={sendAttributes}
     />
   );

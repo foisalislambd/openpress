@@ -1,4 +1,4 @@
-import { spawn } from 'node:child_process';
+import { spawn, spawnSync } from 'node:child_process';
 import { randomBytes } from 'node:crypto';
 import {
   copyFileSync,
@@ -130,10 +130,30 @@ export function shouldSkipDir(rel) {
   return false;
 }
 
+const SECRET_FILE_PATTERNS = [
+  /^\.env(\..+)?$/,
+  /\.(pem|key|p12|pfx|keystore|jks)$/i,
+  /^\.npmrc$/,
+  /^id_(rsa|ed25519|ecdsa|dsa)(\..*)?$/,
+  /^credentials(\..*)?\.json$/i,
+  /\.(dump|bak)$/i,
+];
+
+/** Files that must never be copied into a scaffold or packed into a zip. */
+export function isSecretFile(rel) {
+  const name = basename(rel);
+  if (name === '.env.example') return false;
+  if (SECRET_FILE_PATTERNS.some((pattern) => pattern.test(name))) return true;
+  // Database dumps are not source. The one legitimate .sql tree is the
+  // numbered migrations.
+  const posix = toPosix(rel);
+  if (/\.sql$/i.test(name) && !posix.startsWith('apps/api/db/migrations/')) return true;
+  return false;
+}
+
 export function shouldSkipFile(rel) {
   const name = basename(rel);
-  if (name === '.env') return true;
-  if (name.startsWith('.env.') && name !== '.env.example') return true;
+  if (isSecretFile(rel)) return true;
   if (name.endsWith('.tsbuildinfo') || name.endsWith('.log') || name === '.DS_Store') return true;
   const posix = toPosix(rel);
   if (posix === 'scripts/version.mjs' || posix === 'scripts/version.spec.mjs') return true;
@@ -144,31 +164,96 @@ export function throwIfAborted(signal) {
   if (signal?.aborted) throw new CliError('Cancelled.', { code: 'CANCELLED' });
 }
 
+/**
+ * Scaffold copies are an allowlist, not a denylist: only these top-level
+ * files/directories of the source tree are copied, so a stray notes.txt,
+ * backup.sql, or private key sitting in a maintainer checkout cannot leak
+ * into a scaffolded project or the packed create-openpress template.
+ */
+const COPY_TOP_LEVEL_FILES = new Set([
+  'package.json',
+  'pnpm-lock.yaml',
+  'pnpm-workspace.yaml',
+  'turbo.json',
+  'playwright.config.ts',
+  'README.md',
+  'LICENSE',
+  'NOTICE',
+  'VERSION.md',
+  'CHANGELOG.md',
+  'CONTRIBUTING.md',
+  'SECURITY.md',
+  'CODE_OF_CONDUCT.md',
+  '.gitignore',
+  '.dockerignore',
+  'docker-compose.yml',
+  'docker-compose.prod.yml',
+]);
+const COPY_TOP_LEVEL_DIRS = new Set(['apps', 'packages', 'docs', 'scripts', 'e2e', 'examples', 'LICENSES']);
+
+export function isCopyAllowed(rel) {
+  const posix = toPosix(rel);
+  const [top, ...rest] = posix.split('/');
+  if (rest.length === 0) return COPY_TOP_LEVEL_FILES.has(top) || COPY_TOP_LEVEL_DIRS.has(top);
+  return COPY_TOP_LEVEL_DIRS.has(top);
+}
+
+/**
+ * Tracked + untracked-but-not-ignored files (`git ls-files -co
+ * --exclude-standard`), so .gitignore'd secrets are excluded by git itself
+ * while new uncommitted source files still scaffold. Returns null when the
+ * source is not a git worktree or git is unavailable.
+ */
+function gitListedFiles(source) {
+  if (!existsSync(join(source, '.git'))) return null;
+  const result = spawnSync('git', ['-C', source, 'ls-files', '-co', '--exclude-standard', '-z'], {
+    encoding: 'utf8',
+    maxBuffer: 64 * 1024 * 1024,
+    shell: false,
+  });
+  if (result.status !== 0 || typeof result.stdout !== 'string') return null;
+  return result.stdout.split('\0').filter(Boolean);
+}
+
 export function copyTree(source, dest, { signal, onFile } = {}) {
   let count = 0;
-  const walk = (rel) => {
+  const copyFile = (rel) => {
     throwIfAborted(signal);
-    if (shouldSkipDir(rel) || shouldSkipFile(rel)) return;
-    const from = rel ? join(source, rel) : source;
-    const to = rel ? join(dest, rel) : dest;
+    if (!isCopyAllowed(rel) || shouldSkipDir(rel) || shouldSkipFile(rel)) return;
+    const from = join(source, rel);
+    if (!existsSync(from)) return; // tracked but deleted in the worktree
     const stat = lstatSync(from);
     if (stat.isSymbolicLink()) {
       throw new CliError(`Refusing to copy the symbolic link "${toPosix(rel)}".`);
     }
-    if (stat.isDirectory()) {
-      mkdirSync(to, { recursive: true });
-      for (const entry of readdirSync(from)) {
-        walk(rel ? join(rel, entry) : entry);
-      }
-      return;
-    }
     if (!stat.isFile()) return;
+    const to = join(dest, rel);
     mkdirSync(dirname(to), { recursive: true });
     copyFileSync(from, to);
     count += 1;
     onFile?.(toPosix(rel));
   };
   mkdirSync(dest, { recursive: true });
+  const listed = gitListedFiles(source);
+  if (listed) {
+    for (const rel of listed) copyFile(rel);
+    return count;
+  }
+  const walk = (rel) => {
+    throwIfAborted(signal);
+    if (!isCopyAllowed(rel) || shouldSkipDir(rel) || shouldSkipFile(rel)) return;
+    const from = join(source, rel);
+    const stat = lstatSync(from);
+    if (stat.isSymbolicLink()) {
+      throw new CliError(`Refusing to copy the symbolic link "${toPosix(rel)}".`);
+    }
+    if (stat.isDirectory()) {
+      mkdirSync(join(dest, rel), { recursive: true });
+      for (const entry of readdirSync(from)) walk(join(rel, entry));
+      return;
+    }
+    copyFile(rel);
+  };
   for (const entry of readdirSync(source)) walk(entry);
   return count;
 }
@@ -221,7 +306,8 @@ export function envQuote(value) {
   if (/[\u0000\r\n]/.test(value)) {
     throw new CliError('Refusing to write an environment value that contains a newline.');
   }
-  return `"${String(value).replace(/\\/g, '\\\\').replace(/"/g, '\\"')}"`;
+  // Escape $ too: dotenv-style loaders expand $VAR inside double quotes.
+  return `"${String(value).replace(/\\/g, '\\\\').replace(/"/g, '\\"').replace(/\$/g, '\\$')}"`;
 }
 
 export function redactSecrets(text, secrets) {
@@ -279,42 +365,165 @@ export function assertSafeDestination(destInput, sourceRoot) {
 export function renderCompose(version) {
   if (!SEMVER.test(version)) {
     throw new CliError(
-      `Refusing to render Compose for version "${String(version).split(/\s/)[0]}". Use a strict semver such as 1.0.7 or 1.0.0-beta.1.`,
+      `Refusing to render Compose for version "${String(version).split(/\s/)[0]}". Use a strict semver such as 1.1.0 or 1.0.0-beta.1.`,
     );
   }
-  return `services:
+  // GHCR-image twin of docker-compose.prod.yml: same services (postgres,
+  // redis, one-shot migrate, api, worker, web), volumes, healthchecks,
+  // restart policies, and env passthrough — only `image:` instead of
+  // `build:`. Keep the two in step when either changes.
+  // NOTE: the published web image has NEXT_PUBLIC_API_URL baked in at build
+  // time (localhost by default), so it only works for a browser on the same
+  // machine. For a real domain, rebuild the web image with
+  // --build-arg NEXT_PUBLIC_API_URL=https://api.example.com (see
+  // docs/deployment.md); the runtime env below cannot change the bundle.
+  return `# OpenPress ${version} — GHCR images. Secrets/URLs come from the environment.
+# Required: POSTGRES_PASSWORD (URL-safe; it is interpolated into DATABASE_URL),
+# JWT_SECRET, JWT_REFRESH_SECRET (different, 32+ chars), WEB_ORIGIN,
+# API_PUBLIC_URL. First boot migrates, then register the first account at
+# $WEB_ORIGIN/admin to create the Admin user.
+# The published web image has NEXT_PUBLIC_API_URL=http://localhost:4000 baked
+# in at build time: fine on this machine, wrong for a public domain. Rebuild
+# the web image with --build-arg NEXT_PUBLIC_API_URL=<public API origin> for
+# a real deployment (docs/deployment.md). Ports bind to loopback for a
+# same-host reverse proxy; set API_BIND/WEB_BIND=0.0.0.0 to expose directly.
+
+x-api-environment: &api-environment
+  NODE_ENV: production
+  DATABASE_URL: postgresql://openpress:\${POSTGRES_PASSWORD:?Set POSTGRES_PASSWORD}@postgres:5432/openpress
+  REDIS_URL: redis://redis:6379
+  JWT_SECRET: \${JWT_SECRET:?Set JWT_SECRET to a random string of at least 32 characters}
+  JWT_REFRESH_SECRET: \${JWT_REFRESH_SECRET:?Set JWT_REFRESH_SECRET to a different random string of at least 32 characters}
+  WEB_ORIGIN: \${WEB_ORIGIN:?Set WEB_ORIGIN to the public site origin, e.g. https://example.com}
+  API_PUBLIC_URL: \${API_PUBLIC_URL:?Set API_PUBLIC_URL to the public API origin, e.g. https://api.example.com}
+  WEBAUTHN_RP_ID: \${WEBAUTHN_RP_ID:-localhost}
+  WEBAUTHN_ORIGIN: \${WEBAUTHN_ORIGIN:-http://localhost:3000}
+  PORT: 4000
+  UPLOAD_DIR: /app/apps/api/uploads
+  STORAGE_DRIVER: \${STORAGE_DRIVER:-local}
+  S3_ENDPOINT: \${S3_ENDPOINT:-}
+  S3_REGION: \${S3_REGION:-us-east-1}
+  S3_BUCKET: \${S3_BUCKET:-}
+  S3_ACCESS_KEY_ID: \${S3_ACCESS_KEY_ID:-}
+  S3_SECRET_ACCESS_KEY: \${S3_SECRET_ACCESS_KEY:-}
+  S3_ACCESS_KEY: \${S3_ACCESS_KEY:-}
+  S3_SECRET_KEY: \${S3_SECRET_KEY:-}
+  S3_PUBLIC_URL: \${S3_PUBLIC_URL:-}
+  S3_FORCE_PATH_STYLE: \${S3_FORCE_PATH_STYLE:-true}
+  GOOGLE_CLIENT_ID: \${GOOGLE_CLIENT_ID:-}
+  GOOGLE_CLIENT_SECRET: \${GOOGLE_CLIENT_SECRET:-}
+  GITHUB_CLIENT_ID: \${GITHUB_CLIENT_ID:-}
+  GITHUB_CLIENT_SECRET: \${GITHUB_CLIENT_SECRET:-}
+  SMTP_HOST: \${SMTP_HOST:-}
+  SMTP_PORT: \${SMTP_PORT:-587}
+  SMTP_SECURE: \${SMTP_SECURE:-false}
+  SMTP_USER: \${SMTP_USER:-}
+  SMTP_PASSWORD: \${SMTP_PASSWORD:-}
+  SMTP_FROM: \${SMTP_FROM:-}
+  AI_PROVIDER: \${AI_PROVIDER:-stub}
+  AI_MODEL: \${AI_MODEL:-}
+  OPENAI_API_KEY: \${OPENAI_API_KEY:-}
+  DEMO_MODE: \${DEMO_MODE:-false}
+  THEME_INSTALL_DEPS: \${THEME_INSTALL_DEPS:-false}
+
+x-api-volumes: &api-volumes
+  - uploads:/app/apps/api/uploads
+  - plugins:/app/apps/api/plugins
+  - themes-store:/app/apps/api/themes-store
+
+services:
   postgres:
     image: postgres:16-alpine
+    restart: unless-stopped
     environment:
       POSTGRES_USER: openpress
       POSTGRES_PASSWORD: \${POSTGRES_PASSWORD:?Set POSTGRES_PASSWORD}
       POSTGRES_DB: openpress
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U $$POSTGRES_USER -d $$POSTGRES_DB"]
+      interval: 5s
+      timeout: 5s
+      retries: 20
     volumes:
       - pgdata:/var/lib/postgresql/data
+  redis:
+    image: redis:7-alpine
+    restart: unless-stopped
+    command: ["redis-server", "--appendonly", "yes"]
+    healthcheck:
+      test: ["CMD", "redis-cli", "ping"]
+      interval: 5s
+      timeout: 3s
+      retries: 20
+    volumes:
+      - redisdata:/data
+  migrate:
+    image: ghcr.io/foisalislambd/openpress-api:${version}
+    restart: "no"
+    command: ["./node_modules/.bin/tsx", "db/migrate.ts"]
+    environment: *api-environment
+    depends_on:
+      postgres:
+        condition: service_healthy
   api:
     image: ghcr.io/foisalislambd/openpress-api:${version}
-    environment:
-      NODE_ENV: production
-      DATABASE_URL: postgresql://openpress:\${POSTGRES_PASSWORD:?Set POSTGRES_PASSWORD}@postgres:5432/openpress
-      JWT_SECRET: \${JWT_SECRET:?Set JWT_SECRET to a random string of at least 32 characters}
-      JWT_REFRESH_SECRET: \${JWT_REFRESH_SECRET:?Set JWT_REFRESH_SECRET to a different random string of at least 32 characters}
-      WEB_ORIGIN: \${WEB_ORIGIN:-http://localhost:3000}
-      PORT: 4000
+    restart: unless-stopped
+    environment: *api-environment
+    volumes: *api-volumes
     depends_on:
-      - postgres
+      postgres:
+        condition: service_healthy
+      redis:
+        condition: service_healthy
+      migrate:
+        condition: service_completed_successfully
     ports:
-      - "4000:4000"
+      - "\${API_BIND:-127.0.0.1}:4000:4000"
+    healthcheck:
+      test: ["CMD", "node", "-e", "fetch('http://127.0.0.1:4000/api/health').then((r)=>process.exit(r.ok?0:1)).catch(()=>process.exit(1))"]
+      interval: 10s
+      timeout: 5s
+      retries: 12
+      start_period: 20s
+  worker:
+    image: ghcr.io/foisalislambd/openpress-api:${version}
+    restart: unless-stopped
+    command: ["node", "dist/worker.js"]
+    environment: *api-environment
+    volumes: *api-volumes
+    depends_on:
+      postgres:
+        condition: service_healthy
+      redis:
+        condition: service_healthy
+      migrate:
+        condition: service_completed_successfully
   web:
     image: ghcr.io/foisalislambd/openpress-web:${version}
+    restart: unless-stopped
     environment:
-      NEXT_PUBLIC_API_URL: http://localhost:4000
+      NODE_ENV: production
+      NEXT_PUBLIC_API_URL: \${NEXT_PUBLIC_API_URL:-http://localhost:4000}
+      OPENPRESS_CODE_THEMES: \${OPENPRESS_CODE_THEMES:-0}
+      OPENPRESS_HSTS: \${OPENPRESS_HSTS:-}
     depends_on:
-      - api
+      api:
+        condition: service_healthy
     ports:
-      - "3000:3000"
+      - "\${WEB_BIND:-127.0.0.1}:3000:3000"
+    healthcheck:
+      test: ["CMD", "node", "-e", "fetch('http://127.0.0.1:3000').then((r)=>process.exit(r.ok?0:1)).catch(()=>process.exit(1))"]
+      interval: 10s
+      timeout: 5s
+      retries: 12
+      start_period: 20s
 
 volumes:
   pgdata:
+  redisdata:
+  uploads:
+  plugins:
+  themes-store:
 `;
 }
 
@@ -449,6 +658,22 @@ function readJson(path) {
   }
 }
 
+/** Relative package-internal path: no absolute, drive-letter, or .. escapes (either slash). */
+export function isSafePackagePath(value) {
+  if (typeof value !== 'string' || value.trim() === '') return false;
+  const normalized = value.replace(/\\/g, '/');
+  if (normalized.startsWith('/') || /^[a-zA-Z]:/.test(normalized)) return false;
+  return !normalized.split('/').some((segment) => segment === '..' || segment === '');
+}
+
+function packageFileProblem(dir, relative, label) {
+  if (!isSafePackagePath(relative)) return `Invalid "${label}" path`;
+  const path = join(dir, ...relative.replace(/\\/g, '/').split('/'));
+  if (!existsSync(path)) return `Package ${label} file "${relative}" was not found`;
+  if (lstatSync(path).isSymbolicLink()) return `Package ${label} file "${relative}" is a symbolic link`;
+  return null;
+}
+
 export function validatePackage(dirInput) {
   const dir = resolve(dirInput || '.');
   if (!existsSync(dir) || !lstatSync(dir).isDirectory()) {
@@ -457,6 +682,11 @@ export function validatePackage(dirInput) {
   const errors = [];
   const pluginManifest = join(dir, 'plugin.json');
   const themeManifest = join(dir, 'theme.json');
+  for (const manifest of [pluginManifest, themeManifest]) {
+    if (existsSync(manifest) && lstatSync(manifest).isSymbolicLink()) {
+      errors.push(`${basename(manifest)} is a symbolic link`);
+    }
+  }
   if (existsSync(pluginManifest) && existsSync(themeManifest)) {
     errors.push('A package cannot contain both plugin.json and theme.json.');
   }
@@ -466,10 +696,9 @@ export function validatePackage(dirInput) {
     if (!manifest?.name || !manifest?.version || !manifest?.main) {
       errors.push('plugin.json must contain "name", "version" and "main"');
     }
-    if (typeof manifest?.main === 'string' && (manifest.main.includes('..') || manifest.main.startsWith('/'))) {
-      errors.push('Invalid "main" path');
-    } else if (typeof manifest?.main === 'string' && !existsSync(join(dir, manifest.main))) {
-      errors.push(`Plugin main file "${manifest.main}" was not found`);
+    if (typeof manifest?.main === 'string') {
+      const problem = packageFileProblem(dir, manifest.main, 'main');
+      if (problem) errors.push(problem.replace('Package main', 'Plugin main'));
     }
     if (manifest?.permissions != null && !Array.isArray(manifest.permissions)) errors.push('permissions must be an array');
     for (const permission of manifest?.permissions ?? []) {
@@ -500,51 +729,79 @@ export function validatePackage(dirInput) {
     }
     if (manifest?.engine === 'react-v1') {
       const entry = manifest.entry || 'index.jsx';
-      if (String(entry).includes('..')) errors.push('Invalid "entry" path');
-      else if (!existsSync(join(dir, entry))) errors.push(`Theme entry "${entry}" was not found`);
+      const problem = packageFileProblem(dir, String(entry), 'entry');
+      if (problem) errors.push(problem.replace('Package entry', 'Theme entry'));
     }
     return { kind: 'theme', id: manifest?.id ?? '', errors };
   }
   throw new CliError('No plugin.json or theme.json in that directory.');
 }
 
-function collectFiles(dir, rel = '') {
+function collectFiles(dir, rel = '', excludeAbs = null) {
   const files = [];
   for (const entry of readdirSync(dir)) {
     if (entry === 'node_modules' || entry === '.git' || entry === '.DS_Store') continue;
     const nextRel = rel ? `${rel}/${entry}` : entry;
+    // Never pack secrets (.env, keys, credentials, dumps) into a shareable zip.
+    if (isSecretFile(nextRel)) continue;
     const path = join(dir, entry);
+    if (excludeAbs && resolve(path) === excludeAbs) continue;
     const stat = lstatSync(path);
     if (stat.isSymbolicLink()) throw new CliError(`Refusing to pack the symbolic link "${nextRel}".`);
-    if (stat.isDirectory()) files.push(...collectFiles(path, nextRel));
+    if (stat.isDirectory()) files.push(...collectFiles(path, nextRel, excludeAbs));
     else if (stat.isFile()) files.push({ name: nextRel, data: readFileSync(path) });
   }
   return files;
 }
 
-export function packPackage(dirInput, outInput) {
+export function packPackage(dirInput, outInput, force = false) {
   const dir = resolve(dirInput || '.');
   const report = validatePackage(dir);
   if (report.errors.length) {
     throw new CliError(report.errors.join('\n'));
   }
-  const files = collectFiles(dir);
+  const out = resolve(outInput || `${report.id || basename(dir)}.zip`);
+  if (existsSync(out) && lstatSync(out).isSymbolicLink()) {
+    throw new CliError(`Refusing to write through the symbolic link ${out}.`);
+  }
+  if (existsSync(out) && !force) {
+    throw new CliError(`${out} already exists. Pass --force to replace it.`);
+  }
+  const files = collectFiles(dir, '', out);
   if (files.length === 0) throw new CliError('The package directory is empty.');
   const zip = zipStore(files);
-  const out = resolve(outInput || `${report.id || basename(dir)}.zip`);
-  writeFileSync(out, zip);
+  writeFileSync(out, zip, { flag: force ? 'w' : 'wx' });
   return { ...report, out, files: files.length };
 }
 
 export function writeNew(dir, files, force) {
+  if (existsSync(dir) && lstatSync(dir).isSymbolicLink()) {
+    throw new CliError(`Refusing to write through the symbolic link ${dir}.`);
+  }
   mkdirSync(dir, { recursive: true });
   for (const [name, contents] of Object.entries(files)) {
     const path = join(dir, name);
-    mkdirSync(dirname(path), { recursive: true });
-    if (existsSync(path) && !force) {
-      throw new CliError(`${path} already exists. Pass --force to replace that file.`);
+    // Refuse symlinked intermediate directories: --force must never write
+    // through a link to somewhere outside the package directory.
+    let current = resolve(dir);
+    for (const segment of dirname(name).split(/[\\/]/).filter((part) => part && part !== '.')) {
+      current = join(current, segment);
+      if (existsSync(current) && lstatSync(current).isSymbolicLink()) {
+        throw new CliError(`Refusing to write through the symbolic link ${current}.`);
+      }
     }
-    writeFileSync(path, contents);
+    mkdirSync(dirname(path), { recursive: true });
+    if (existsSync(path)) {
+      const stat = lstatSync(path);
+      if (stat.isSymbolicLink()) {
+        throw new CliError(`Refusing to write through the symbolic link ${path}.`);
+      }
+      if (!stat.isFile()) throw new CliError(`${path} exists and is not a file.`);
+      if (!force) {
+        throw new CliError(`${path} already exists. Pass --force to replace that file.`);
+      }
+    }
+    writeFileSync(path, contents, { flag: force ? 'w' : 'wx' });
   }
 }
 
@@ -657,7 +914,7 @@ The local seed creates \`admin@openpress.local\` / \`admin12345\`. That account 
 
 \`docker-compose.yml\` in this directory starts PostgreSQL only, using the local development user and database. The API and web app still run with pnpm.
 
-\`docker-compose.prod.yml\` builds the API and web images from this source tree. Change its JWT values before exposing it.
+\`docker-compose.prod.yml\` builds the API, worker, and web images from this source tree and runs migrations before starting. Set \`POSTGRES_PASSWORD\`, \`JWT_SECRET\`, \`JWT_REFRESH_SECRET\`, \`WEB_ORIGIN\`, \`API_PUBLIC_URL\`, and \`NEXT_PUBLIC_API_URL\` in the environment (see the comments at the top of that file) — do not edit secrets into the file. Uploads, plugins, and themes live in named Docker volumes shared by the API and worker.
 
 The \`create-openpress compose <version>\` command, run from a GitHub checkout of OpenPress, prints a different Compose file that references GHCR images. Those images exist only after a release workflow publishes them. This project command does not pull them.
 
@@ -733,7 +990,9 @@ validate
 pack
   create-openpress pack [directory]
   --out <file.zip>       Write the zip to this path
+  --force                Replace the output zip if it already exists
   Validates the package, then writes a zip an administrator can upload.
+  Secret files (.env, keys, credentials) are never packed.
 
 compose
   Prints a Docker Compose file for ghcr.io images pinned to a version.
@@ -994,14 +1253,18 @@ export function runCommand(command, args, { cwd, signal, secrets = [], io = defa
     };
     let child;
     try {
+      // On Windows pnpm is a .cmd shim, which spawn(shell:false) cannot run.
+      // The argument arrays passed here are fixed internal literals, never
+      // user input, so a shell for this one command is safe.
+      const windowsPnpm = process.platform === 'win32' && command === 'pnpm';
       const options = {
         cwd,
         env,
-        shell: false,
+        shell: windowsPnpm,
         stdio: ['ignore', 'pipe', 'pipe'],
       };
       if (signal) options.signal = signal;
-      child = spawn(command, args, options);
+      child = spawn(windowsPnpm ? 'pnpm.cmd' : command, args, options);
     } catch (error) {
       finish(rejectPromise, error);
       return;
@@ -1071,11 +1334,16 @@ export async function scaffoldProject(plan, io = defaultIo()) {
   if (!plan.skipInstall || plan.migrate || plan.seed) await assertPnpmInstalled();
   const secrets = [plan.databaseUrl].filter(Boolean);
   let ownDirectory = false;
-  const destExisted = existsSync(plan.directory);
   try {
     throwIfAborted(plan.signal);
+    // Re-validate at write time (the plan may be stale): destination must
+    // still be absent or an empty real directory outside the source tree.
+    assertSafeDestination(plan.directory, plan.sourceRoot);
+    const destExisted = existsSync(plan.directory);
     if (!destExisted) mkdirSync(plan.directory);
-    ownDirectory = true;
+    // Only a directory this command created may be removed on cancel/error;
+    // a pre-existing empty directory belongs to the user.
+    ownDirectory = !destExisted;
     io.log('Copying the OpenPress API, web app, and workspace files...');
     const copied = copyTree(plan.sourceRoot, plan.directory, { signal: plan.signal, onFile: plan.onFile });
     const packagePath = join(plan.directory, 'package.json');
@@ -1219,7 +1487,7 @@ export async function main(argv = process.argv.slice(2), io = defaultIo(), extra
     return;
   }
   if (args.command === 'pack') {
-    const packed = packPackage(args.directory, args.out);
+    const packed = packPackage(args.directory, args.out, args.force);
     io.log(`Wrote ${packed.out} (${packed.files} files).`);
     return;
   }

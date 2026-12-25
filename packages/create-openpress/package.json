@@ -1,6 +1,6 @@
 {
   "name": "create-openpress",
-  "version": "1.0.8",
+  "version": "1.1.0",
   "private": true,
   "description": "Create a local OpenPress project from a GitHub checkout. Not published to npm.",
   "license": "MIT",
@@ -12,7 +12,8 @@
     "bin",
     "lib",
     "template",
-    "README.md"
+    "README.md",
+    "LICENSE"
   ],
   "scripts": {
     "build": "node --check bin/create-openpress.mjs && node --check lib/scaffold.mjs && node --check lib/pack-template.mjs && node --check lib/zip.mjs",

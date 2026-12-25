@@ -4,7 +4,7 @@
 
 | Version | Supported |
 |---------|-----------|
-| `1.0.x` (main, see `VERSION.md`) | Yes |
+| `1.1.x` (main, see `VERSION.md`) | Yes |
 | Older / unreleased forks | Best effort only |
 
 OpenPress is under active development. Security fixes are applied to the latest `main` branch first.
@@ -17,7 +17,7 @@ Report privately so we can fix the issue before it is disclosed:
 
 1. Prefer **GitHub Security Advisories** on this repository:
    - https://github.com/foisalislambd/openpress/security/advisories/new
-2. If advisories are unavailable, open a **private** contact with the maintainers (do not post exploit details in a public issue).
+2. If advisories are unavailable, contact the repository owner privately through their GitHub profile (do not post exploit details in a public issue). There is no PGP key or security mailbox at this time; the advisory form above is the encrypted-at-rest channel.
 
 Include as much detail as you can:
 
@@ -28,7 +28,7 @@ Include as much detail as you can:
 
 ## What to expect
 
-- We will acknowledge receipt when we can (typically within a few days).
+- We aim to acknowledge receipt within 5 business days. If you have not heard back in that time, please ping the advisory thread — do not disclose publicly to get attention.
 - We will investigate and work on a fix for confirmed issues.
 - We may ask for more details or a minimal reproduction.
 - Once a fix is released, we may credit you in the advisory or changelog (unless you prefer to stay anonymous).

@@ -14,7 +14,8 @@ export default function AdminLayout({
   const pathname = usePathname();
   const router = useRouter();
   const [user, setUser] = useState<User | null>(null);
-  const isLogin = pathname === '/admin/login';
+  // Signed-out auth pages: login and the password-reset landing page.
+  const isLogin = pathname === '/admin/login' || pathname === '/admin/reset-password';
 
   useEffect(() => {
     if (isLogin) return;
@@ -23,7 +24,10 @@ export default function AdminLayout({
       .catch((error: unknown) => {
         // A navigation aborts the in-flight session check. That is not a logged-out session.
         const message = error instanceof Error ? error.message : '';
-        if (!/401|403|unauthorized|sign in/i.test(message)) return;
+        if (!/401|403|unauthorized|sign in/i.test(message)) {
+          console.error('Could not check the admin session', error);
+          return;
+        }
         clearTokens();
         router.replace('/admin/login');
       });
@@ -32,6 +36,7 @@ export default function AdminLayout({
   if (isLogin) {
     return (
       <>
+        <meta name="robots" content="noindex, nofollow" />
         <link rel="stylesheet" href="/dashicons/css/dashicons.css" />
         {children}
       </>
@@ -39,14 +44,18 @@ export default function AdminLayout({
   }
   if (!user) {
     return (
-      <div className="flex min-h-screen items-center justify-center bg-[#f0f0f0] text-[13px] text-[#50575e]">
-        Loading…
-      </div>
+      <>
+        <meta name="robots" content="noindex, nofollow" />
+        <div className="flex min-h-screen items-center justify-center bg-[#f0f0f0] text-[13px] text-[#50575e]">
+          Loading…
+        </div>
+      </>
     );
   }
 
   return (
     <>
+      <meta name="robots" content="noindex, nofollow" />
       <link rel="stylesheet" href="/dashicons/css/dashicons.css" />
       <AdminShell user={user}>{children}</AdminShell>
     </>

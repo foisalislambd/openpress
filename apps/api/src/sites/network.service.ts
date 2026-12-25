@@ -1,12 +1,14 @@
 import { BadRequestException, Injectable, NotFoundException } from '@nestjs/common';
 import { DbService } from '../db/db.service';
 import { CapabilitiesService } from '../auth/capabilities.service';
+import { AuditService } from '../platform/audit.service';
 
 @Injectable()
 export class NetworkService {
   constructor(
     private db: DbService,
     private caps: CapabilitiesService,
+    private audit: AuditService,
   ) {}
 
   async settings() {
@@ -21,13 +23,16 @@ export class NetworkService {
     };
   }
 
-  async saveSettings(input: { networkTitle?: string; allowNewSites?: boolean }) {
+  async saveSettings(input: { networkTitle?: string; allowNewSites?: boolean }, actorId?: string) {
     if (input.networkTitle !== undefined) {
       const title = input.networkTitle.trim().slice(0, 120);
       if (!title) throw new BadRequestException('Network title is required');
       await this.write('networkTitle', title);
     }
     if (input.allowNewSites !== undefined) await this.write('allowNewSites', input.allowNewSites);
+    if (actorId) {
+      await this.audit.record('network.settings_updated', { keys: Object.keys(input) }, actorId);
+    }
     return this.settings();
   }
 
@@ -78,6 +83,11 @@ export class NetworkService {
         [membership.siteId, id, membership.role],
       );
     }
+    await this.audit.record(
+      'network.user_updated',
+      { userId: id, networkAdmin: input.networkAdmin, memberships: input.memberships?.length ?? 0 },
+      actorId,
+    );
     const [next] = (await this.users()).filter((person) => person.id === id);
     return next;
   }

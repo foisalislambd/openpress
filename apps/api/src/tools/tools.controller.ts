@@ -11,14 +11,14 @@ import {
   UseGuards,
   UseInterceptors,
 } from '@nestjs/common';
-import { IsObject, IsOptional } from 'class-validator';
 import { FileInterceptor } from '@nestjs/platform-express';
-import { JwtAuthGuard } from '../auth/jwt-auth.guard';
-import { CapabilitiesGuard, RequireAnyCap } from '../auth/capabilities.guard';
+import { IsBoolean, IsObject, IsOptional } from 'class-validator';
+import { CapabilitiesGuard, RequireCaps } from '../auth/capabilities.guard';
 import { CurrentUser } from '../auth/current-user.decorator';
+import { JwtAuthGuard } from '../auth/jwt-auth.guard';
 import { JwtPayload } from '../auth/jwt.strategy';
 import { FieldMapping } from '../feeds/emdash';
-import { ToolsService } from './tools.service';
+import { ImportOptions, ToolsService } from './tools.service';
 
 class EmDashDto {
   @IsObject()
@@ -29,9 +29,52 @@ class EmDashDto {
   mapping?: FieldMapping;
 }
 
+/**
+ * Multipart form fields arrive as strings; only the literal "true" opts in.
+ * Menus, redirects, and author creation are off unless explicitly enabled.
+ */
+class WxrImportDto {
+  @IsOptional()
+  includeMenus?: string | boolean;
+
+  @IsOptional()
+  includeRedirects?: string | boolean;
+
+  @IsOptional()
+  createAuthors?: string | boolean;
+}
+
+class ImportOptionsDto {
+  @IsOptional()
+  @IsBoolean()
+  includeMenus?: boolean;
+
+  @IsOptional()
+  @IsBoolean()
+  includeRedirects?: boolean;
+
+  @IsOptional()
+  @IsBoolean()
+  createAuthors?: boolean;
+}
+
+function toImportOptions(dto: WxrImportDto | ImportOptionsDto | undefined): ImportOptions {
+  const on = (value: string | boolean | undefined) => value === true || value === 'true';
+  return {
+    includeMenus: on(dto?.includeMenus),
+    includeRedirects: on(dto?.includeRedirects),
+    createAuthors: on(dto?.createAuthors),
+  };
+}
+
+/**
+ * Import/export is an administrator operation: it can overwrite content,
+ * create accounts, and plant redirects, so it requires manage_options
+ * (there is no dedicated import capability).
+ */
 @Controller('tools')
 @UseGuards(JwtAuthGuard, CapabilitiesGuard)
-@RequireAnyCap('edit_others_posts', 'manage_options')
+@RequireCaps('manage_options')
 export class ToolsController {
   constructor(private tools: ToolsService) {}
 
@@ -49,9 +92,13 @@ export class ToolsController {
 
   @Post('import/wxr')
   @UseInterceptors(FileInterceptor('file', { limits: { fileSize: 20 * 1024 * 1024 } }))
-  importWxr(@UploadedFile() file: Express.Multer.File, @CurrentUser() user: JwtPayload) {
+  importWxr(
+    @UploadedFile() file: Express.Multer.File,
+    @Body() dto: WxrImportDto,
+    @CurrentUser() user: JwtPayload,
+  ) {
     if (!file?.buffer?.length) throw new BadRequestException('Upload a WXR .xml file');
-    return this.tools.importWxr(file.buffer.toString('utf8'), user);
+    return this.tools.importWxr(file.buffer.toString('utf8'), user, toImportOptions(dto));
   }
 
   @Post('import/emdash/preview')

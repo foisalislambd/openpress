@@ -23,6 +23,9 @@ export function kses(html: string) {
 export function safeHref(value: string) {
   const url = value.trim();
   if (!url || url.length > 2000) return null;
+  // Browsers resolve /\evil.com protocol-relative; backslashes never belong in a path URL.
+  if (url.includes('\\')) return null;
+  if (/[\u0000-\u0020\u007f]/.test(url)) return null;
   if (url.startsWith('/') && !url.startsWith('//')) return url;
   if (url.startsWith('#') || url.startsWith('?')) return url;
   try {

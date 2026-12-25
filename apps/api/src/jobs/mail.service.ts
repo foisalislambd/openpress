@@ -16,7 +16,12 @@ export class MailService implements OnModuleInit {
   ) {}
 
   onModuleInit() {
-    this.hooks.addAction('comment.created', (comment: unknown) => this.notifyComment(comment));
+    // Fire-and-forget: commenting must never wait on SMTP.
+    this.hooks.addAction('comment.created', (comment: unknown) => {
+      void this.notifyComment(comment).catch((error: unknown) => {
+        this.logger.warn(`Comment notification failed: ${String(error)}`);
+      });
+    });
   }
 
   async send(to: string, subject: string, body: string) {
@@ -39,6 +44,9 @@ export class MailService implements OnModuleInit {
         host,
         port: Number(process.env.SMTP_PORT || 587),
         secure: process.env.SMTP_SECURE === 'true',
+        connectionTimeout: 10_000,
+        greetingTimeout: 10_000,
+        socketTimeout: 15_000,
         auth:
           process.env.SMTP_USER && process.env.SMTP_PASSWORD
             ? { user: process.env.SMTP_USER, pass: process.env.SMTP_PASSWORD }

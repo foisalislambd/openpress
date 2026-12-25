@@ -5,15 +5,15 @@
 ## Version file
 
 ```text
-<!-- The only version line is the current OpenPress release. -->
-0.3.0
+<!-- The only version line is the current OpenPress release. Bump with pnpm release:bump. -->
+1.1.0
 ```
 
 Rules the workflow enforces:
 
 - The file contains one strict semver line and nothing else, aside from an optional one-line comment. `MAJOR.MINOR.PATCH`, optional prerelease (`1.0.0-beta.1`). No leading `v`, no leading zeros, no `+build` metadata, no history, and no release-notes section.
 
-`0.3.0` is the first version cut from this file. Earlier package versions (`0.1.0`, `0.2.0`) were not tagged from it.
+`0.3.0` was the first version cut from this file. Earlier package versions (`0.1.0`, `0.2.0`) were not tagged from it.
 
 ## Cut a release
 
@@ -27,20 +27,22 @@ Rules the workflow enforces:
 
    A stable `0.3.0` becomes `0.3.1`, `0.4.0`, or `1.0.0`. A prerelease promotes the way `npm version` does: `1.0.0-beta.1` patch becomes `1.0.0`, and `1.0.0-beta.1` major becomes `1.0.0`.
 
-2. The bump also sets the versions in:
-
-   - `packages/plugin-sdk`
-   - `packages/theme-sdk`
-   - `packages/create-openpress` (version only; this package is not published)
-   - the fallback core version in `apps/api/src/extensions/plugin-manifest.ts`
+2. The bump also sets the version in every workspace `package.json` (root,
+   `apps/api`, `apps/web`, `packages/shared`, `packages/themes/default`,
+   `packages/plugin-sdk`, `packages/theme-sdk`, and
+   `packages/create-openpress` — version only; that package is not
+   published) and the fallback core version in
+   `apps/api/src/extensions/plugin-manifest.ts`. Commit all of it:
+   `node scripts/version.mjs check` (run by the Version file check, CI, and
+   the Release workflow) fails when any of them drift from `VERSION.md`.
 
    The API reads `VERSION.md` at startup when that file is present.
 
-3. Open a pull request. The **Version file** check fails when `VERSION.md` is not valid semver. It warns, and still passes, when the version number did not change.
+3. Open a pull request. The **Version file** check fails when `VERSION.md` is not valid semver or when any package version drifts from it. It warns, and still passes, when the version number did not change.
 
-4. Merge to `main`. The **Release** workflow runs.
+4. Merge to `main`. The **Release** workflow runs: a `verify` job (lint, typecheck, build, unit/release tests, e2e against Postgres) must pass on that exact commit before anything is tagged or published. A manual dispatch from a branch other than `main` publishes nothing.
 
-You can also edit the version line by hand, including a prerelease such as `0.4.0-beta.1`, as long as the line stays valid.
+You can also edit the version line by hand, including a prerelease such as `0.4.0-beta.1`, as long as the line stays valid — then run `node scripts/version.mjs sync` and commit the package version changes with it.
 
 ## What the workflow publishes
 
@@ -59,6 +61,7 @@ Release assets:
 - `openpress-X.Y.Z.tar.gz` (source archive of that commit)
 - `docker-compose.prod.yml` (build from source)
 - `docker-compose.ghcr.yml` (pull the published images)
+- `SHA256SUMS` (checksums for the three files above)
 
 The workflow uses a concurrency group named `openpress-release` and does not cancel the run already in progress. Creating the tag, the Release, and an npm version that already exists is skipped instead of failing, so a re-run that has not finished those steps can continue.
 
@@ -73,17 +76,17 @@ Pushed to GHCR with `GITHUB_TOKEN` (`packages: write`) for `linux/amd64` and `li
 
 Stable `1.4.2` is tagged `1.4.2`, `1.4`, `1`, and `latest`. A prerelease is tagged only with its full version (`1.4.2-beta.1`), so it does not move `latest` or the floating major/minor tags.
 
-Images carry OCI labels for the version, git revision, source repository, and MIT license.
+Images carry OCI labels for the version, git revision, source repository, and license (`MIT` for the API, `MIT AND GPL-2.0-or-later` for the web image, which contains the Gutenberg icons). They are built with SBOM and provenance attestations and signed keylessly with cosign (`cosign verify ghcr.io/foisalislambd/openpress-api:X.Y.Z --certificate-identity-regexp 'https://github.com/foisalislambd/openpress/.*' --certificate-oidc-issuer https://token.actions.githubusercontent.com`). The web image is built with `NEXT_PUBLIC_API_URL=http://localhost:4000` baked in; rebuild it with a public API origin for a real domain (see [deployment.md](deployment.md)).
 
 ```bash
-docker pull ghcr.io/foisalislambd/openpress-api:0.3.0
-docker pull ghcr.io/foisalislambd/openpress-web:0.3.0
+docker pull ghcr.io/foisalislambd/openpress-api:1.1.0
+docker pull ghcr.io/foisalislambd/openpress-web:1.1.0
 ```
 
 Or, from a GitHub checkout, print a Compose file pinned to a version. This does not pull images and does not use npm:
 
 ```bash
-node packages/create-openpress/bin/create-openpress.mjs compose 1.0.7 > docker-compose.ghcr.yml
+node packages/create-openpress/bin/create-openpress.mjs compose 1.1.0 > docker-compose.ghcr.yml
 ```
 
 `npx create-openpress compose` is not available. `create-openpress` is not published.
@@ -98,7 +101,7 @@ The first push creates the GHCR packages. GitHub often leaves a new package priv
 | `@openpress/theme-sdk` | Types for `theme.json`. Published by the Release workflow. |
 | `create-openpress` | Project scaffolder. **Not published.** `"private": true`. The workflow's publish loop is `packages/plugin-sdk` and `packages/theme-sdk` only, and it exits if that loop ever names `create-openpress` or a private package. |
 
-The workflow sets the SDK versions, and the `create-openpress` version, from `VERSION.md` before publishing the SDKs. Stable SDK versions use the `latest` dist-tag. Prereleases use `next`.
+The committed SDK versions must already match `VERSION.md` (the workflow checks and fails on drift instead of rewriting them in the runner). Stable SDK versions use the `latest` dist-tag. Prereleases use `next`. Each published tarball includes its `LICENSE` file.
 
 ```bash
 npm install -D @openpress/plugin-sdk @openpress/theme-sdk
@@ -116,7 +119,7 @@ Publish of the two SDK packages uses `npm publish --provenance --access public`.
 
 ### If `NPM_TOKEN` is missing
 
-The npm job prints a warning and exits successfully. The git tag, GitHub Release, and container images still publish. Add the secret and run the workflow again with **retry** to publish the packages for that same version.
+The npm job **fails** (the git tag, GitHub Release, and container images have already published). Add the secret and run the workflow again with **retry** to publish the packages for that same version. A green release therefore always means the SDKs really published.
 
 ### Names that were free on 2026-11-02
 
@@ -127,8 +130,8 @@ The registry returned 404 for `@openpress/plugin-sdk`, `@openpress/theme-sdk`, a
 ## Secrets and access the owner sets up once
 
 1. **npm organization.** Create an organization named `openpress` at [npmjs.com/org/create](https://www.npmjs.com/org/create) with the account that should own the scope. Public packages are free.
-2. **`NPM_TOKEN`.** In npm, create a granular access token (or an automation token) that can publish `@openpress/plugin-sdk` and `@openpress/theme-sdk`. Do not grant it a publish path for `create-openpress` while that package is source-only. Enable bypass for 2FA / CI so Actions can publish the SDKs. Add it to the GitHub repository as a secret named exactly `NPM_TOKEN` (Settings → Secrets and variables → Actions).
-3. **Actions permissions.** Settings → Actions → General → Workflow permissions: read and write, so the workflow can push tags and create Releases. The workflow already requests `contents: write`, `packages: write`, and `id-token: write`.
+2. **`NPM_TOKEN`.** In npm, create a granular access token (or an automation token) that can publish `@openpress/plugin-sdk` and `@openpress/theme-sdk`. Do not grant it a publish path for `create-openpress` while that package is source-only. Enable bypass for 2FA / CI so Actions can publish the SDKs. Add it to the GitHub repository as a secret named exactly `NPM_TOKEN` (Settings → Secrets and variables → Actions). The npm job fails the release when it is missing. Longer term, replace the long-lived token with npm trusted publishing (OIDC): configure each SDK package on npmjs.com to trust this repository's `release.yml` workflow, then the token can be deleted — that configuration lives on npm, not in this repo, so it is an owner step.
+3. **Actions permissions.** Settings → Actions → General → Workflow permissions: read and write, so the workflow can push tags and create Releases. The workflow itself grants least privilege per job (read-only by default; `contents: write` only in `prepare`, `packages: write` + `id-token: write` only in `docker`, `id-token: write` only in `npm`).
 4. **GHCR visibility.** After the first release, set `openpress-api` and `openpress-web` to public if pulls should be anonymous.
 5. **Package link.** On each GHCR package, connect it to this repository so the token from Actions keeps working.
 

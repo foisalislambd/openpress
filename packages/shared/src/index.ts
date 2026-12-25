@@ -165,6 +165,9 @@ export interface ThemeArchiveProps {
   settings: SiteSettings;
   title: string;
   posts: Paginated<Content>;
+  /** Base for pagination links, including any query that must survive paging (e.g. `?q=term`). */
+  paginationBasePath?: string;
+  searchQuery?: string;
 }
 
 export interface ThemeDefinition {
@@ -205,6 +208,7 @@ export {
   themeFontStack,
 } from './block-styles';
 export type { BlockStyleKey, BlockStyleProps } from './block-styles';
+export { decodeEntities, embedIframeSrc, safeMediaUrl, safeUrl, sanitizeHtml } from './safe-html';
 export { formatSiteDate, weekStartsOnName } from './site-date';
 export type { SiteDateOptions } from './site-date';
 

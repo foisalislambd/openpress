@@ -3,19 +3,23 @@ import {
   IsOptional,
   IsString,
   Matches,
+  MaxLength,
   MinLength,
 } from 'class-validator';
 
 export class CreateUserDto {
   @IsEmail()
+  @MaxLength(254)
   email: string;
 
   @IsString()
   @MinLength(2)
+  @MaxLength(80)
   name: string;
 
   @IsString()
   @MinLength(8)
+  @MaxLength(256)
   password: string;
 
   @IsOptional()
@@ -27,11 +31,13 @@ export class UpdateUserDto {
   @IsOptional()
   @IsString()
   @MinLength(2)
+  @MaxLength(80)
   name?: string;
 
   @IsOptional()
   @IsString()
   @MinLength(8)
+  @MaxLength(256)
   password?: string;
 
   @IsOptional()
@@ -40,9 +46,11 @@ export class UpdateUserDto {
 
   @IsOptional()
   @IsString()
+  @MaxLength(1000)
   bio?: string;
 
   @IsOptional()
   @IsString()
+  @MaxLength(2048)
   avatarUrl?: string;
 }

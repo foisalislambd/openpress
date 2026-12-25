@@ -11,6 +11,8 @@ import {
   ForbiddenException,
   Put,
   Query,
+  Req,
+  Res,
   UseGuards,
 } from '@nestjs/common';
 import { Throttle } from '@nestjs/throttler';
@@ -20,8 +22,10 @@ import { CapabilitiesService } from '../auth/capabilities.service';
 import { serializeBlocks, validateBlocks } from '../blocks/block-document';
 import { JwtPayload } from '../auth/jwt.strategy';
 import { ContentService } from './content.service';
+import type { Request, Response } from 'express';
+import { readUnlockCookies, writeUnlockCookie } from '../auth/session-cookie';
 import { IsString, Matches } from 'class-validator';
-import { IsArray } from 'class-validator';
+import { ArrayMaxSize, IsArray } from 'class-validator';
 import {
   AutosaveDto,
   CreateContentDto,
@@ -40,6 +44,7 @@ class TranslationDto {
 
 class BlocksDto {
   @IsArray()
+  @ArrayMaxSize(2000)
   blocks!: unknown[];
 }
 
@@ -56,19 +61,36 @@ export class ContentController {
   }
 
   @Get('public/slug/:slug')
-  publicBySlug(@Param('slug') slug: string, @Headers('x-openpress-unlock') unlock?: string) {
-    return this.content.findBySlug(slug, true, unlock);
+  publicBySlug(
+    @Param('slug') slug: string,
+    @Headers('x-openpress-unlock') unlock: string | undefined,
+    @Req() req: Request,
+  ) {
+    // Header (SSR forwarding) or the httpOnly unlock cookie directly.
+    return this.content.findBySlug(slug, true, [unlock ?? '', ...readUnlockCookies(req)]);
   }
 
   @Post('public/slug/:slug/unlock')
   @Throttle({ default: { ttl: 60_000, limit: 10 } })
-  unlock(@Param('slug') slug: string, @Body() dto: UnlockDto) {
-    return this.content.unlock(slug, dto.password);
+  async unlock(
+    @Param('slug') slug: string,
+    @Body() dto: UnlockDto,
+    @Res({ passthrough: true }) res: Response,
+  ) {
+    const result = await this.content.unlock(slug, dto.password);
+    // httpOnly cookie so the token need not live in JS-readable storage;
+    // the token stays in the body for the existing header path.
+    writeUnlockCookie(res, result.slug, result.token);
+    return result;
   }
 
   @Get('public/id/:id')
-  publicById(@Param('id') id: string, @Headers('x-openpress-unlock') unlock?: string) {
-    return this.content.findOne(id, true, unlock);
+  publicById(
+    @Param('id') id: string,
+    @Headers('x-openpress-unlock') unlock: string | undefined,
+    @Req() req: Request,
+  ) {
+    return this.content.findOne(id, true, [unlock ?? '', ...readUnlockCookies(req)]);
   }
 
   @Post('blocks/render')
@@ -84,7 +106,7 @@ export class ContentController {
   @UseGuards(JwtAuthGuard)
   async findAll(@Query() query: QueryContentDto, @CurrentUser() user: JwtPayload) {
     await this.assertLibrary(user);
-    return this.content.findAll(query);
+    return this.content.findAll(query, false, await this.content.viewerFor(user));
   }
 
   @Get('table')
@@ -92,7 +114,7 @@ export class ContentController {
   async table(@Query('type') type: string, @CurrentUser() user: JwtPayload) {
     await this.assertLibrary(user);
     if (type !== 'POST' && type !== 'PAGE') throw new BadRequestException('Invalid content type');
-    return this.content.tableMeta(type, user.sub);
+    return this.content.tableMeta(type, user.sub, await this.content.viewerFor(user));
   }
 
   @Post('empty-trash')
@@ -118,7 +140,7 @@ export class ContentController {
   @UseGuards(JwtAuthGuard)
   async meta(@Param('id') id: string, @CurrentUser() user: JwtPayload) {
     await this.assertLibrary(user);
-    return this.content.listMeta(id);
+    return this.content.listMeta(id, await this.content.viewerFor(user));
   }
 
   @Put(':id/meta')
@@ -149,14 +171,14 @@ export class ContentController {
   @UseGuards(JwtAuthGuard)
   async findOne(@Param('id') id: string, @CurrentUser() user: JwtPayload) {
     await this.assertLibrary(user);
-    return this.content.findOne(id);
+    return this.content.findOne(id, false, undefined, await this.content.viewerFor(user));
   }
 
   @Get(':id/revisions')
   @UseGuards(JwtAuthGuard)
   async revisions(@Param('id') id: string, @CurrentUser() user: JwtPayload) {
     await this.assertLibrary(user);
-    return this.content.revisions(id);
+    return this.content.revisions(id, await this.content.viewerFor(user));
   }
 
   @Post(':id/revisions/:revisionId/restore')

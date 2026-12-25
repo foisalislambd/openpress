@@ -1,13 +1,34 @@
 // Server-side API helpers (used by public site RSC pages)
+import { cache } from 'react';
 import { headers } from 'next/headers';
 import type {
+  Category,
   Comment,
   Content,
   Paginated,
   SiteSettings,
+  Tag,
 } from '@openpress/shared';
 
 const API_URL = process.env.NEXT_PUBLIC_API_URL ?? 'http://localhost:4000';
+
+/** Carries the upstream status so pages can tell a real 404 from an outage. */
+export class ApiError extends Error {
+  status: number;
+  constructor(path: string, status: number) {
+    super(`API ${path} failed: ${status}`);
+    this.name = 'ApiError';
+    this.status = status;
+  }
+}
+
+export function isNotFoundError(err: unknown): boolean {
+  return (
+    err instanceof ApiError
+      ? err.status === 404
+      : typeof err === 'object' && err !== null && (err as { status?: unknown }).status === 404
+  );
+}
 
 async function get<T>(path: string, unlock?: string, fresh = false): Promise<T> {
   let host = '';
@@ -24,14 +45,18 @@ async function get<T>(path: string, unlock?: string, fresh = false): Promise<T> 
     },
     ...(fresh || unlock ? { cache: 'no-store' as const } : { next: { revalidate: 10 } }),
   });
-  if (!res.ok) throw new Error(`API ${path} failed: ${res.status}`);
+  if (!res.ok) throw new ApiError(path, res.status);
   return res.json();
 }
 
-export async function getSettings(): Promise<SiteSettings> {
+// React cache() dedupes these within a single request render (root layout,
+// site layout and the page itself all ask for settings); the underlying
+// fetch also revalidates every 10s instead of bypassing the cache entirely.
+export const getSettings = cache(async (): Promise<SiteSettings> => {
   try {
-    return await get<SiteSettings>('/settings', undefined, true);
-  } catch {
+    return await get<SiteSettings>('/settings');
+  } catch (err) {
+    console.error('Failed to load site settings; using defaults.', err);
     return {
       siteTitle: 'OpenPress',
       siteDescription: '',
@@ -42,7 +67,7 @@ export async function getSettings(): Promise<SiteSettings> {
       allowRegistration: false,
     };
   }
-}
+});
 
 export function getPublicPosts(params: Record<string, string | number>) {
   const qs = new URLSearchParams(
@@ -51,11 +76,16 @@ export function getPublicPosts(params: Record<string, string | number>) {
   return get<Paginated<Content>>(`/content/public?type=POST&${qs}`);
 }
 
-export function getPublicPages() {
-  return get<Paginated<Content>>('/content/public?type=PAGE&perPage=20').catch(
-    () => ({ items: [], total: 0, page: 1, perPage: 20, totalPages: 0 }),
-  );
-}
+export const getPublicPages = cache(async (): Promise<Paginated<Content>> => {
+  try {
+    // API caps perPage at 100; nav fallbacks should not silently lose pages
+    // at 20. Sites with more than 100 pages need a menu (or API pagination).
+    return await get<Paginated<Content>>('/content/public?type=PAGE&perPage=100');
+  } catch (err) {
+    console.error('Failed to load public pages for navigation.', err);
+    return { items: [], total: 0, page: 1, perPage: 100, totalPages: 0 };
+  }
+});
 
 export function getPublicContentBySlug(slug: string, unlock?: string) {
   return get<Content>(`/content/public/slug/${encodeURIComponent(slug)}`, unlock);
@@ -65,22 +95,40 @@ export function getPublicContentById(id: string) {
   return get<Content>(`/content/public/id/${encodeURIComponent(id)}`);
 }
 
-export function getPluginChrome() {
-  return get<{
-    assets: { href: string; kind: 'style' | 'script'; handle: string }[];
-    widgets: { sidebar: string[]; footer: string[] };
-    blocks: { pluginId: string; name: string; title: string }[];
-    head?: string[];
-    footer?: string[];
-  }>('/plugins/chrome').catch(() => ({
-    assets: [],
-    widgets: { sidebar: [], footer: [] },
-    blocks: [],
-    head: [],
-    footer: [],
-  }));
-}
+export const getPluginChrome = cache(async () => {
+  try {
+    return await get<{
+      assets: { href: string; kind: 'style' | 'script'; handle: string }[];
+      widgets: { sidebar: string[]; footer: string[] };
+      blocks: { pluginId: string; name: string; title: string }[];
+      head?: string[];
+      footer?: string[];
+    }>('/plugins/chrome');
+  } catch (err) {
+    console.error('Failed to load plugin chrome.', err);
+    return {
+      assets: [],
+      widgets: { sidebar: [], footer: [] },
+      blocks: [],
+      head: [],
+      footer: [],
+    };
+  }
+});
 
-export function getComments(contentId: string) {
-  return get<Comment[]>(`/comments/content/${contentId}`).catch(() => []);
-}
+export const getComments = cache(async (contentId: string): Promise<Comment[]> => {
+  try {
+    return await get<Comment[]>(`/comments/content/${encodeURIComponent(contentId)}`);
+  } catch (err) {
+    console.error(`Failed to load comments for content ${contentId}.`, err);
+    return [];
+  }
+});
+
+export const getPublicCategories = cache(async (): Promise<Category[]> => {
+  return get<Category[]>('/taxonomy/categories');
+});
+
+export const getPublicTags = cache(async (): Promise<Tag[]> => {
+  return get<Tag[]>('/taxonomy/tags');
+});

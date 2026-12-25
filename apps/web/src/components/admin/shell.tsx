@@ -3,8 +3,8 @@
 import Link from 'next/link';
 import { usePathname } from 'next/navigation';
 import { useEffect, useRef, useState, useSyncExternalStore } from 'react';
-import type { Comment, Role, User } from '@openpress/shared';
-import { AdminBar } from '@/components/admin/admin-bar';
+import type { Role, User } from '@openpress/shared';
+import { AdminBar, fetchPendingCommentCount } from '@/components/admin/admin-bar';
 import { api } from '@/lib/client-api';
 import { cn } from '@/components/ui';
 
@@ -335,7 +335,9 @@ export function AdminShell({
   const folded = useSyncExternalStore(subscribeFold, readFold, () => false);
   const narrow = useSyncExternalStore(subscribeNarrow, readNarrow, () => false);
   const [mobileOpen, setMobileOpen] = useState(false);
-  const [pending, setPending] = useState(0);
+  const [pending, setPending] = useState<number | null>(null);
+  const [pendingError, setPendingError] = useState(false);
+  const [version, setVersion] = useState('');
   const [pluginPages, setPluginPages] = useState<{ pluginId: string; slug: string; menuTitle: string }[]>([]);
   const [pluginNotices, setPluginNotices] = useState<{ type: string; message: string }[]>([]);
   const routeKey = `${pathname}#${hash}`;
@@ -354,9 +356,16 @@ export function AdminShell({
 
   useEffect(() => {
     if (user.role === 'ADMIN' || user.role === 'EDITOR') {
-      api<Comment[]>('/comments?status=PENDING')
-        .then((rows) => setPending(rows.length))
-        .catch(() => {});
+      fetchPendingCommentCount()
+        .then((count) => {
+          setPending(count);
+          setPendingError(false);
+        })
+        .catch((err) => {
+          console.error('Could not load the pending comment count', err);
+          setPending(null);
+          setPendingError(true);
+        });
     }
     if (user.role === 'ADMIN' || user.capabilities?.includes('activate_plugins')) {
       api<{ menus: { pluginId: string; slug: string; menuTitle: string }[]; notices?: { type: string; message: string }[] }>('/plugins/registry')
@@ -364,9 +373,18 @@ export function AdminShell({
           setPluginPages(registry.menus);
           setPluginNotices(registry.notices ?? []);
         })
-        .catch(() => setPluginPages([]));
+        .catch((err) => {
+          console.error('Could not load the plugin registry', err);
+          setPluginPages([]);
+        });
     }
-  }, [pathname, user.role]);
+  }, [pathname, user.role, user.capabilities]);
+
+  useEffect(() => {
+    api<{ version?: string }>('/health')
+      .then((health) => setVersion(health.version ?? ''))
+      .catch((err) => console.error('Could not load the OpenPress version', err));
+  }, []);
 
   const menu = visibleMenu(user).map((entry) => {
     if (entry.kind !== 'item' || entry.id !== 'plugins' || pluginPages.length === 0) return entry;
@@ -375,7 +393,7 @@ export function AdminShell({
       children: [
         ...entry.children,
         ...pluginPages.map((page) => ({
-          href: `/admin/plugin/${page.pluginId}/${page.slug}`,
+          href: `/admin/plugin/${encodeURIComponent(page.pluginId)}/${encodeURIComponent(page.slug)}`,
           label: page.menuTitle,
           roles: ['ADMIN'] as Role[],
           exact: true,
@@ -437,6 +455,7 @@ export function AdminShell({
                   inlineSubmenus={narrow || !folded}
                   allowFly={!narrow}
                   pending={pending}
+                  pendingError={pendingError}
                   onHash={selectHash}
                 />
               ),
@@ -466,7 +485,7 @@ export function AdminShell({
         </div>
         <footer className="mt-8 flex items-center justify-between px-5 py-4 text-[13px] text-[#50575e]">
           <span>Thank you for creating with OpenPress.</span>
-          <span>Version 0.1.0</span>
+          <span>{version ? `Version ${version}` : 'OpenPress'}</span>
         </footer>
       </div>
     </div>
@@ -481,6 +500,7 @@ function MenuBranch({
   inlineSubmenus,
   allowFly,
   pending,
+  pendingError,
   onHash,
 }: {
   entry: Extract<MenuEntry, { kind: 'item' }>;
@@ -489,7 +509,8 @@ function MenuBranch({
   iconOnly: boolean;
   inlineSubmenus: boolean;
   allowFly: boolean;
-  pending: number;
+  pending: number | null;
+  pendingError: boolean;
   onHash: (hash: string) => void;
 }) {
   const rowRef = useRef<HTMLLIElement>(null);
@@ -521,14 +542,15 @@ function MenuBranch({
         <span className={cn('min-w-0 flex-1 truncate pr-2', iconOnly && 'sr-only')}>
           {entry.label}
         </span>
-        {entry.id === 'comments' && pending > 0 ? (
+        {entry.id === 'comments' && (pendingError || (pending !== null && pending > 0)) ? (
           <span
+            title={pendingError ? 'Comments in moderation: unknown' : undefined}
             className={cn(
               'mr-2 rounded-full bg-[#d63638] px-1.5 text-[10px] leading-4 text-white',
               iconOnly && 'absolute right-0.5 top-0.5 mr-0 px-1',
             )}
           >
-            {pending}
+            {pendingError ? '—' : pending}
           </span>
         ) : null}
       </Link>

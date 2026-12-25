@@ -12,35 +12,77 @@ import {
 import { CapabilitiesService } from '../auth/capabilities.service';
 import { CurrentUser } from '../auth/current-user.decorator';
 import { JwtPayload } from '../auth/jwt.strategy';
-import { IsOptional, IsString, MinLength } from 'class-validator';
+import { IsOptional, IsString, MaxLength, MinLength } from 'class-validator';
 import { JwtAuthGuard } from '../auth/jwt-auth.guard';
 import { TaxonomyService } from './taxonomy.service';
 
 class CategoryDto {
   @IsString()
   @MinLength(1)
+  @MaxLength(120)
   name: string;
 
   @IsOptional()
   @IsString()
+  @MaxLength(1000)
   description?: string;
 
   @IsOptional()
   @IsString()
+  @MaxLength(64)
   parentId?: string;
 
   @IsOptional()
   @IsString()
+  @MaxLength(120)
+  slug?: string;
+}
+
+class UpdateCategoryDto {
+  @IsOptional()
+  @IsString()
+  @MinLength(1)
+  @MaxLength(120)
+  name?: string;
+
+  @IsOptional()
+  @IsString()
+  @MaxLength(1000)
+  description?: string;
+
+  @IsOptional()
+  @IsString()
+  @MaxLength(64)
+  parentId?: string | null;
+
+  @IsOptional()
+  @IsString()
+  @MaxLength(120)
   slug?: string;
 }
 
 class TagDto {
   @IsString()
   @MinLength(1)
+  @MaxLength(120)
   name: string;
 
   @IsOptional()
   @IsString()
+  @MaxLength(120)
+  slug?: string;
+}
+
+class UpdateTagDto {
+  @IsOptional()
+  @IsString()
+  @MinLength(1)
+  @MaxLength(120)
+  name?: string;
+
+  @IsOptional()
+  @IsString()
+  @MaxLength(120)
   slug?: string;
 }
 
@@ -65,7 +107,7 @@ export class TaxonomyController {
 
   @Patch('categories/:id')
   @UseGuards(JwtAuthGuard)
-  async updateCategory(@Param('id') id: string, @Body() dto: Partial<CategoryDto>, @CurrentUser() user: JwtPayload) {
+  async updateCategory(@Param('id') id: string, @Body() dto: UpdateCategoryDto, @CurrentUser() user: JwtPayload) {
     await this.assertTerms(user);
     return this.taxonomy.updateCategory(id, dto);
   }
@@ -91,7 +133,7 @@ export class TaxonomyController {
 
   @Patch('tags/:id')
   @UseGuards(JwtAuthGuard)
-  async updateTag(@Param('id') id: string, @Body() dto: TagDto, @CurrentUser() user: JwtPayload) {
+  async updateTag(@Param('id') id: string, @Body() dto: UpdateTagDto, @CurrentUser() user: JwtPayload) {
     await this.assertTerms(user);
     return this.taxonomy.updateTag(id, dto.name, dto.slug);
   }

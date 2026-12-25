@@ -11,7 +11,11 @@ export function safeCss(css: unknown) {
     .replace(/<\/style/gi, '')
     .replace(/@import[^;]+;?/gi, '')
     .replace(/expression\s*\([^)]*\)/gi, '')
-    .replace(/javascript:/gi, '')
+    .replace(/javascript\s*:/gi, '')
+    .replace(/vbscript\s*:/gi, '')
+    .replace(/data\s*:\s*text\/html/gi, '')
+    .replace(/behavior\s*:[^;}]+;?/gi, '')
+    .replace(/-moz-binding\s*:[^;}]+;?/gi, '')
     .replace(/<[^>]*>/g, '')
     .replace(/[<>]/g, '')
     .slice(0, 20000);

@@ -15,7 +15,13 @@ export function isolatedParentOrigin(origin: string | undefined) {
 
 export function resolvePluginFile(root: string, relative: string) {
   const file = String(relative || '').replace(/^\/+/, '');
-  if (!FILE_RE.test(file) || file.includes('..') || (!file.endsWith('.html') && !file.endsWith('.js'))) {
+  if (
+    !FILE_RE.test(file) ||
+    file.includes('..') ||
+    file.includes('%') ||
+    file.includes('\\') ||
+    (!file.endsWith('.html') && !file.endsWith('.js'))
+  ) {
     throw new Error('Invalid plugin file');
   }
   const base = resolve(root);
@@ -49,9 +55,25 @@ export function readBridgeCall(data: unknown) {
   return { id, method, path, body: record.body };
 }
 
+/**
+ * Strict plugin REST path validator, shared by the API and (via the web
+ * copy) the isolated-app bridge. Percent-encoding is rejected outright:
+ * `/%2e%2e/...` must never reach a URL parser that would normalize it into
+ * a traversal out of /api/plugins/<id>/rest/.
+ */
 export function isPluginPath(path: string) {
-  if (!path.startsWith('/') || path.length > 200) return false;
-  if (path.includes('..') || path.includes('\\') || path.includes('//') || path.includes('?') || path.includes('#')) return false;
+  if (typeof path !== 'string' || !path.startsWith('/') || path.length > 200) return false;
+  if (
+    path.includes('..') ||
+    path.includes('%') ||
+    path.includes('\\') ||
+    path.includes('//') ||
+    path.includes('?') ||
+    path.includes('#') ||
+    /[\u0000-\u0020\u007f]/.test(path)
+  ) {
+    return false;
+  }
   return /^\/[a-zA-Z0-9/_-]*$/.test(path);
 }
 

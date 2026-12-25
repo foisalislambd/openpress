@@ -1,7 +1,7 @@
 'use client';
 
 import { useRouter } from 'next/navigation';
-import { useEffect, useState } from 'react';
+import { useEffect, useRef, useState, useSyncExternalStore } from 'react';
 import type { Category, Content, ContentMeta, Tag } from '@openpress/shared';
 import { api } from '@/lib/client-api';
 import { Button, Input, Label, Textarea } from '@/components/ui';
@@ -9,6 +9,7 @@ import { Notice } from '@/components/admin/screen';
 import { RevisionsPanel } from '@/components/revisions-panel';
 import { FieldGroups, TranslationBox } from '@/components/editor-tools';
 import { EditorShell } from '@/components/gutenberg/editor-shell';
+import { datetimeLocalToUtcIso, utcIsoToDatetimeLocal } from '@/components/datetime-local';
 
 export function ContentEditor({
   type,
@@ -56,12 +57,34 @@ export function ContentEditor({
   const [revisionRefresh, setRevisionRefresh] = useState(0);
   const [notice, setNotice] = useState('');
   const [autosave, setAutosave] = useState<{ title: string; blocks: unknown[]; excerpt?: string | null; updatedAt: string } | null>(null);
+  // The editor's timezone only exists on the client: server snapshot is
+  // empty, the client snapshot reads Intl directly (no setState-in-effect).
+  const localTimeZone = useSyncExternalStore(
+    () => () => {},
+    () => Intl.DateTimeFormat().resolvedOptions().timeZone ?? '',
+    () => '',
+  );
+  // Autosave dirty tracking: snapshot of the last saved/autosaved
+  // title/blocks/excerpt, plus the latest values for the fixed interval.
+  const autosaveSnapshotRef = useRef<string | null>(null);
+  const autosaveDirtyRef = useRef(false);
+  const autosaveLatestRef = useRef({ title, blocks, excerpt });
 
   useEffect(() => {
-    api<Category[]>('/taxonomy/categories').then(setCategories).catch(() => {});
-    api<Tag[]>('/taxonomy/tags').then(setTags).catch(() => {});
+    api<Category[]>('/taxonomy/categories')
+      .then(setCategories)
+      .catch((err: unknown) => {
+        console.error('Failed to load categories', err);
+        setError('Failed to load categories. Category selection may be unavailable.');
+      });
+    api<Tag[]>('/taxonomy/tags')
+      .then(setTags)
+      .catch((err: unknown) => {
+        console.error('Failed to load tags', err);
+        setError('Failed to load tags. Tag selection may be unavailable.');
+      });
     if (contentId) {
-      api<Content>(`/content/${contentId}`)
+      api<Content>(`/content/${encodeURIComponent(contentId)}`)
         .then((c) => {
           setExisting(c);
           setTitle(c.title);
@@ -88,44 +111,90 @@ export function ContentEditor({
           setVisibility(c.visibility ?? 'PUBLIC');
           setSticky(Boolean(c.sticky));
           setCommentStatus(c.commentStatus ?? 'open');
-          setScheduledAt(c.scheduledAt ? c.scheduledAt.slice(0, 16) : '');
+          setScheduledAt(utcIsoToDatetimeLocal(c.scheduledAt));
           setMeta(c.meta ?? []);
           if (c.postType) setPostType(c.postType);
           setLoaded(true);
           api<{ title: string; blocks: unknown[]; excerpt?: string | null; updatedAt: string } | null>(
-            `/content/${contentId}/autosave`,
+            `/content/${encodeURIComponent(contentId)}/autosave`,
           )
             .then((saved) => {
               if (saved && new Date(saved.updatedAt).getTime() > new Date(c.updatedAt).getTime()) {
                 setAutosave(saved);
               }
             })
-            .catch(() => {});
+            .catch((err: unknown) => {
+              console.error('Failed to check for an autosave', err);
+              setError('Could not check for a newer autosave.');
+            });
         })
-        .catch(() => setError('Failed to load content'));
+        .catch((err: unknown) => {
+          console.error('Failed to load content', err);
+          setError('Failed to load content');
+        });
     }
   }, [contentId]);
 
   useEffect(() => {
     api<{ metaBoxes?: { id: string; title: string; postTypes: string[]; fields: { key: string; label: string; type?: string }[] }[] }>('/plugins/chrome')
       .then((chrome) => setMetaBoxes(chrome.metaBoxes ?? []))
-      .catch(() => setMetaBoxes([]));
+      .catch((err: unknown) => {
+        console.error('Failed to load plugin meta boxes', err);
+        setMetaBoxes([]);
+        setError('Failed to load plugin meta boxes.');
+      });
   }, []);
 
+  // Track the latest autosaveable values and whether they differ from the
+  // last saved/autosaved snapshot. The first snapshot after load is the
+  // baseline, so merely opening the editor does not mark it dirty.
+  useEffect(() => {
+    autosaveLatestRef.current = { title, blocks, excerpt };
+    if (!loaded) return;
+    const snapshot = JSON.stringify({ title, blocks, excerpt });
+    if (autosaveSnapshotRef.current === null) {
+      autosaveSnapshotRef.current = snapshot;
+      autosaveDirtyRef.current = false;
+      return;
+    }
+    autosaveDirtyRef.current = snapshot !== autosaveSnapshotRef.current;
+  }, [loaded, title, blocks, excerpt]);
+
+  // Fixed 30s timer: typing does not reset it, and unchanged content is
+  // not re-saved (so the notice area is left alone when idle).
   useEffect(() => {
     if (!contentId || !loaded) return;
     const handle = window.setInterval(() => {
-      api(`/content/${contentId}/autosave`, {
+      if (!autosaveDirtyRef.current) return;
+      const latest = autosaveLatestRef.current;
+      const snapshot = JSON.stringify(latest);
+      api(`/content/${encodeURIComponent(contentId)}/autosave`, {
         method: 'PUT',
-        body: JSON.stringify({ title: title || 'Untitled', blocks, excerpt }),
+        body: JSON.stringify({ title: latest.title || 'Untitled', blocks: latest.blocks, excerpt: latest.excerpt }),
       })
-        .then(() => setNotice(`Autosaved at ${new Date().toLocaleTimeString()}`))
-        .catch(() => {});
+        .then(() => {
+          autosaveSnapshotRef.current = snapshot;
+          autosaveDirtyRef.current = JSON.stringify(autosaveLatestRef.current) !== snapshot;
+          setNotice(`Autosaved at ${new Date().toLocaleTimeString()}`);
+        })
+        .catch((err: unknown) => {
+          // Keep the dirty flag so the next tick retries.
+          console.error('Autosave failed', err);
+          setError('Autosave failed. Your latest changes have not been autosaved.');
+        });
     }, 30_000);
     return () => window.clearInterval(handle);
-  }, [contentId, loaded, title, blocks, excerpt]);
+  }, [contentId, loaded]);
 
   function applyContent(content: Content) {
+    // Restored content is already saved server-side; treat it as the
+    // autosave baseline so it is not immediately re-autosaved.
+    autosaveSnapshotRef.current = JSON.stringify({
+      title: content.title,
+      blocks: content.blocks ?? [],
+      excerpt: autosaveLatestRef.current.excerpt,
+    });
+    autosaveDirtyRef.current = false;
     setExisting(content);
     setTitle(content.title);
     setSlug(content.slug);
@@ -135,6 +204,12 @@ export function ContentEditor({
   }
 
   async function save(status?: string) {
+    const scheduledIso = status === 'SCHEDULED' ? datetimeLocalToUtcIso(scheduledAt) : null;
+    if (status === 'SCHEDULED' && !scheduledIso) {
+      setError('Choose a valid schedule date and time.');
+      return;
+    }
+    const autosaveSnapshotAtSave = JSON.stringify({ title, blocks, excerpt });
     setSaving(true);
     setError('');
     setNotice('');
@@ -162,15 +237,17 @@ export function ContentEditor({
       sticky,
       commentStatus,
       ...(password ? { password } : {}),
-      ...(status === 'SCHEDULED' && scheduledAt ? { scheduledAt: new Date(scheduledAt).toISOString() } : {}),
+      ...(scheduledIso ? { scheduledAt: scheduledIso } : {}),
     };
     try {
       if (contentId) {
-        const updated = await api<Content>(`/content/${contentId}`, {
+        const updated = await api<Content>(`/content/${encodeURIComponent(contentId)}`, {
           method: 'PATCH',
           body: JSON.stringify(payload),
         });
         setExisting(updated);
+        autosaveSnapshotRef.current = autosaveSnapshotAtSave;
+        autosaveDirtyRef.current = JSON.stringify(autosaveLatestRef.current) !== autosaveSnapshotAtSave;
         setSlug(updated.slug);
         setPassword('');
         setMeta(updated.meta ?? []);
@@ -181,6 +258,8 @@ export function ContentEditor({
           method: 'POST',
           body: JSON.stringify(payload),
         });
+        autosaveSnapshotRef.current = autosaveSnapshotAtSave;
+        autosaveDirtyRef.current = JSON.stringify(autosaveLatestRef.current) !== autosaveSnapshotAtSave;
         router.replace(`${base}/${created.id}`);
       }
     } catch (err) {
@@ -243,8 +322,9 @@ export function ContentEditor({
               <p>
                 Status: <strong>{existing?.status ?? 'DRAFT'}</strong>
               </p>
-              <Label>Visibility</Label>
+              <Label htmlFor="op-visibility">Visibility</Label>
               <select
+                id="op-visibility"
                 className="w-full border border-[#8c8f94] px-2 py-1"
                 value={visibility}
                 onChange={(e) => setVisibility(e.target.value as typeof visibility)}
@@ -255,6 +335,8 @@ export function ContentEditor({
               </select>
               {visibility === 'PASSWORD' ? (
                 <Input
+                  id="op-password"
+                  aria-label="Post password"
                   type="password"
                   value={password}
                   placeholder={existing?.passwordProtected ? 'Password is set' : 'Password'}
@@ -262,8 +344,18 @@ export function ContentEditor({
                   autoComplete="new-password"
                 />
               ) : null}
-              <Label>Schedule</Label>
-              <Input type="datetime-local" value={scheduledAt} onChange={(e) => setScheduledAt(e.target.value)} />
+              <Label htmlFor="op-scheduled-at">
+                Schedule{localTimeZone ? ` (${localTimeZone})` : ''}
+              </Label>
+              <Input
+                id="op-scheduled-at"
+                type="datetime-local"
+                value={scheduledAt}
+                onChange={(e) => setScheduledAt(e.target.value)}
+              />
+              <p className="op-description">
+                Schedule time is in your local timezone{localTimeZone ? ` (${localTimeZone})` : ''}.
+              </p>
               {type === 'POST' ? (
                 <label className="flex items-center gap-2">
                   <input type="checkbox" checked={sticky} onChange={(e) => setSticky(e.target.checked)} />
@@ -298,16 +390,16 @@ export function ContentEditor({
             <h2 className="border-b border-[#c3c4c7] bg-[#f6f7f7] px-3 py-2">Permalink</h2>
             <div className="space-y-3 p-3">
               <div>
-                <Label>Slug</Label>
-                <Input value={slug} onChange={(e) => setSlug(e.target.value)} placeholder="auto-generated" />
+                <Label htmlFor="op-slug">Slug</Label>
+                <Input id="op-slug" value={slug} onChange={(e) => setSlug(e.target.value)} placeholder="auto-generated" />
               </div>
               <div>
-                <Label>Excerpt</Label>
-                <Textarea rows={3} value={excerpt} onChange={(e) => setExcerpt(e.target.value)} />
+                <Label htmlFor="op-excerpt">Excerpt</Label>
+                <Textarea id="op-excerpt" rows={3} value={excerpt} onChange={(e) => setExcerpt(e.target.value)} />
               </div>
               <div>
-                <Label>Cover image URL</Label>
-                <Input value={coverImage} onChange={(e) => setCoverImage(e.target.value)} placeholder="/uploads/..." />
+                <Label htmlFor="op-cover-image">Cover image URL</Label>
+                <Input id="op-cover-image" value={coverImage} onChange={(e) => setCoverImage(e.target.value)} placeholder="/uploads/..." />
               </div>
             </div>
           </div>
@@ -398,11 +490,20 @@ export function ContentEditor({
                     <button
                       type="button"
                       className="text-[#b32d2e]"
+                      aria-label={`Delete custom field ${field.key}`}
                       onClick={async () => {
-                        const next = await api<ContentMeta[]>(`/content/${contentId}/meta/${encodeURIComponent(field.key)}`, {
-                          method: 'DELETE',
-                        });
-                        setMeta(next);
+                        if (!confirm(`Delete the custom field "${field.key}"?`)) return;
+                        setError('');
+                        try {
+                          const next = await api<ContentMeta[]>(
+                            `/content/${encodeURIComponent(contentId)}/meta/${encodeURIComponent(field.key)}`,
+                            { method: 'DELETE' },
+                          );
+                          setMeta(next);
+                        } catch (err) {
+                          console.error('Failed to delete custom field', err);
+                          setError(err instanceof Error ? err.message : 'Could not delete custom field');
+                        }
                       }}
                     >
                       Delete
@@ -413,20 +514,38 @@ export function ContentEditor({
               {meta.length === 0 ? <p className="op-description">No custom fields yet.</p> : null}
               {contentId ? (
                 <div className="space-y-2 border-t border-[#dcdcde] pt-2">
-                  <Input placeholder="Key" value={metaKey} onChange={(e) => setMetaKey(e.target.value)} />
-                  <Input placeholder="Value" value={metaValue} onChange={(e) => setMetaValue(e.target.value)} />
+                  <Input
+                    id="op-meta-key"
+                    aria-label="Custom field key"
+                    placeholder="Key"
+                    value={metaKey}
+                    onChange={(e) => setMetaKey(e.target.value)}
+                  />
+                  <Input
+                    id="op-meta-value"
+                    aria-label="Custom field value"
+                    placeholder="Value"
+                    value={metaValue}
+                    onChange={(e) => setMetaValue(e.target.value)}
+                  />
                   <Button
                     type="button"
                     variant="secondary"
                     onClick={async () => {
                       if (!metaKey.trim()) return;
-                      const next = await api<ContentMeta[]>(`/content/${contentId}/meta`, {
-                        method: 'PUT',
-                        body: JSON.stringify({ key: metaKey.trim(), value: metaValue }),
-                      });
-                      setMeta(next);
-                      setMetaKey('');
-                      setMetaValue('');
+                      setError('');
+                      try {
+                        const next = await api<ContentMeta[]>(`/content/${encodeURIComponent(contentId)}/meta`, {
+                          method: 'PUT',
+                          body: JSON.stringify({ key: metaKey.trim(), value: metaValue }),
+                        });
+                        setMeta(next);
+                        setMetaKey('');
+                        setMetaValue('');
+                      } catch (err) {
+                        console.error('Failed to save custom field', err);
+                        setError(err instanceof Error ? err.message : 'Could not save custom field');
+                      }
                     }}
                   >
                     Add custom field
@@ -441,20 +560,20 @@ export function ContentEditor({
             <h2 className="border-b border-[#c3c4c7] bg-[#f6f7f7] px-3 py-2">SEO</h2>
             <div className="space-y-3 p-3">
               <div>
-                <Label>SEO title</Label>
-                <Input value={seoTitle} onChange={(e) => setSeoTitle(e.target.value)} />
+                <Label htmlFor="op-seo-title">SEO title</Label>
+                <Input id="op-seo-title" value={seoTitle} onChange={(e) => setSeoTitle(e.target.value)} />
               </div>
               <div>
-                <Label>SEO description</Label>
-                <Textarea rows={3} value={seoDescription} onChange={(e) => setSeoDescription(e.target.value)} />
+                <Label htmlFor="op-seo-description">SEO description</Label>
+                <Textarea id="op-seo-description" rows={3} value={seoDescription} onChange={(e) => setSeoDescription(e.target.value)} />
               </div>
               <div>
-                <Label>Canonical URL</Label>
-                <Input value={seoCanonical} onChange={(e) => setSeoCanonical(e.target.value)} placeholder="Leave empty to use the permalink" />
+                <Label htmlFor="op-seo-canonical">Canonical URL</Label>
+                <Input id="op-seo-canonical" value={seoCanonical} onChange={(e) => setSeoCanonical(e.target.value)} placeholder="Leave empty to use the permalink" />
               </div>
               <div>
-                <Label>Robots</Label>
-                <select className="w-full border border-[#8c8f94] px-2 py-1" value={seoRobots} onChange={(e) => setSeoRobots(e.target.value)}>
+                <Label htmlFor="op-seo-robots">Robots</Label>
+                <select id="op-seo-robots" className="w-full border border-[#8c8f94] px-2 py-1" value={seoRobots} onChange={(e) => setSeoRobots(e.target.value)}>
                   <option value="index, follow">Index, follow</option>
                   <option value="noindex, follow">No index, follow</option>
                   <option value="index, nofollow">Index, no follow</option>
@@ -462,12 +581,12 @@ export function ContentEditor({
                 </select>
               </div>
               <div>
-                <Label>Open Graph image URL</Label>
-                <Input value={seoImage} onChange={(e) => setSeoImage(e.target.value)} />
+                <Label htmlFor="op-seo-image">Open Graph image URL</Label>
+                <Input id="op-seo-image" value={seoImage} onChange={(e) => setSeoImage(e.target.value)} />
               </div>
               <div>
-                <Label>Language</Label>
-                <Input value={locale} onChange={(e) => setLocale(e.target.value)} />
+                <Label htmlFor="op-locale">Language</Label>
+                <Input id="op-locale" value={locale} onChange={(e) => setLocale(e.target.value)} />
               </div>
             </div>
           </div>

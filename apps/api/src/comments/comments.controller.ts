@@ -21,6 +21,12 @@ import {
 } from 'class-validator';
 import { Throttle } from '@nestjs/throttler';
 import { JwtService } from '@nestjs/jwt';
+import { CapabilitiesService } from '../auth/capabilities.service';
+import { DbService } from '../db/db.service';
+import { validateSessionToken } from '../auth/session-token';
+import { unlockSecret, verifyUnlock } from '../content/visibility';
+import { readUnlockCookies } from '../auth/session-cookie';
+import { currentSiteId } from '../sites/site-context';
 import { JwtAuthGuard } from '../auth/jwt-auth.guard';
 import { CapabilitiesGuard, RequireCaps } from '../auth/capabilities.guard';
 import { CommentsService } from './comments.service';
@@ -41,6 +47,7 @@ class CreateCommentDto {
 
   @IsOptional()
   @IsEmail()
+  @MaxLength(254)
   guestEmail?: string;
 
   @IsOptional()
@@ -58,6 +65,8 @@ export class CommentsController {
   constructor(
     private comments: CommentsService,
     private jwt: JwtService,
+    private caps: CapabilitiesService,
+    private db: DbService,
   ) {}
 
   // Public: approved comments for one piece of content
@@ -69,20 +78,62 @@ export class CommentsController {
   // Public: guests can submit (goes to moderation). Stricter rate limit.
   @Post()
   @Throttle({ default: { ttl: 60_000, limit: 15 } })
-  create(@Body() dto: CreateCommentDto, @Req() req: Request) {
+  async create(@Body() dto: CreateCommentDto, @Req() req: Request) {
+    const authorId = await this.reader(req);
+    const trusted = authorId
+      ? await this.caps.allowsAny(authorId, ['moderate_comments', 'edit_others_posts'])
+      : false;
     return this.comments.create({
       ...dto,
-      authorId: this.reader(req),
+      authorId,
+      trusted,
+      passwordUnlocked: await this.unlocked(req, dto.contentId),
       authorIp: req.ip,
       userAgent: typeof req.headers['user-agent'] === 'string' ? req.headers['user-agent'] : undefined,
     });
   }
 
+  private async unlocked(req: Request, contentId: string) {
+    const header = req.headers['x-openpress-unlock'];
+    const tokens = [typeof header === 'string' ? header : '', ...readUnlockCookies(req)];
+    if (!tokens.some(Boolean)) return false;
+    const row = await this.db.one<{ slug: string }>(
+      'SELECT slug FROM contents WHERE id = $1 AND "siteId" = $2',
+      [contentId, currentSiteId()],
+    );
+    return row ? verifyUnlock(unlockSecret(), tokens, row.slug) : false;
+  }
+
+  @Get('count')
+  @UseGuards(JwtAuthGuard, CapabilitiesGuard)
+  @RequireCaps('moderate_comments')
+  count(@Query('status') status?: string) {
+    return this.comments.count(status);
+  }
+
   @Get()
   @UseGuards(JwtAuthGuard, CapabilitiesGuard)
   @RequireCaps('moderate_comments')
-  findAll(@Query('status') status?: string) {
-    return this.comments.findAll(status);
+  findAll(
+    @Query('status') status?: string,
+    @Query('page') page?: string,
+    @Query('perPage') perPage?: string,
+    @Query('search') search?: string,
+    @Query('limit') limit?: string,
+  ) {
+    // ?limit=N (dashboard recent-comments) keeps the legacy array shape;
+    // ?page/?perPage switch to { items, total, totalPages, ... }.
+    if (page === undefined && perPage === undefined && limit !== undefined) {
+      return this.comments
+        .findAll(status, 1, Number(limit) || 5, search)
+        .then((result) => (Array.isArray(result) ? result : result.items));
+    }
+    return this.comments.findAll(
+      status,
+      page === undefined ? undefined : Number(page),
+      perPage === undefined ? undefined : Number(perPage),
+      search,
+    );
   }
 
   @Patch(':id/status')
@@ -120,15 +171,10 @@ export class CommentsController {
     return this.comments.remove(id);
   }
 
-  private reader(req: Request) {
+  private async reader(req: Request) {
     const header = req.headers.authorization;
-    if (!header?.toLowerCase().startsWith('bearer ') || header.slice(7).startsWith('opk_')) return undefined;
-    try {
-      const payload = this.jwt.verify<{ sub?: string; purpose?: string }>(header.slice(7).trim());
-      if (payload.purpose && payload.purpose !== 'access') return undefined;
-      return payload.sub;
-    } catch {
-      return undefined;
-    }
+    if (!header?.toLowerCase().startsWith('bearer ')) return undefined;
+    const payload = await validateSessionToken({ jwt: this.jwt, db: this.db }, header.slice(7).trim());
+    return payload?.sub;
   }
 }

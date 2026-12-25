@@ -40,7 +40,12 @@ export default function PluginsPage() {
   const fileRef = useRef<HTMLInputElement>(null);
 
   const load = useCallback(() => {
-    api<PluginItem[]>('/plugins').then(setPlugins).catch(() => {});
+    api<PluginItem[]>('/plugins')
+      .then(setPlugins)
+      .catch((err) => {
+        console.error('Could not load plugins', err);
+        setError(err instanceof Error ? err.message : 'Could not load plugins');
+      });
   }, []);
 
   useEffect(load, [load]);
@@ -66,7 +71,7 @@ export default function PluginsPage() {
     setBusy(true);
     setError('');
     try {
-      await api(`/plugins/${id}/toggle`, { method: 'PATCH' });
+      await api(`/plugins/${encodeURIComponent(id)}/toggle`, { method: 'PATCH' });
       load();
     } catch (err) {
       setError(err instanceof Error ? err.message : 'Failed');
@@ -79,7 +84,7 @@ export default function PluginsPage() {
     if (!confirm('Delete this plugin permanently?')) return;
     setError('');
     try {
-      await api(`/plugins/${id}`, { method: 'DELETE' });
+      await api(`/plugins/${encodeURIComponent(id)}`, { method: 'DELETE' });
       load();
     } catch (err) {
       setError(err instanceof Error ? err.message : 'Delete failed');
@@ -93,6 +98,7 @@ export default function PluginsPage() {
       help="Active plugins run on the server. Deactivate one before you delete it if it is still handling a request."
     >
       <input
+        aria-label="Plugin zip file"
         ref={fileRef}
         type="file"
         accept=".zip"
@@ -122,7 +128,7 @@ export default function PluginsPage() {
                   setBusy(true);
                   setError('');
                   try {
-                    await api(`/plugins/stage/${review.token}/commit`, { method: 'POST' });
+                    await api(`/plugins/stage/${encodeURIComponent(review.token)}/commit`, { method: 'POST' });
                     setReview(null);
                     load();
                   } catch (err) {
@@ -192,7 +198,7 @@ export default function PluginsPage() {
                           setBusy(true);
                           setError('');
                           try {
-                            await api(`/plugins/${p.id}/rollback`, { method: 'POST' });
+                            await api(`/plugins/${encodeURIComponent(p.id)}/rollback`, { method: 'POST' });
                             load();
                           } catch (err) {
                             setError(err instanceof Error ? err.message : 'Rollback failed');

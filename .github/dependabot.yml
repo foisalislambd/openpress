@@ -1,0 +1,32 @@
+# Dependency updates. Dependabot opens PRs; CI (lint/typecheck/build/test/e2e)
+# and the version-sync check gate them like any other change. Enabling
+# Dependabot alerts/security updates is a repository setting the owner
+# controls (Settings -> Code security); this file only schedules version PRs.
+version: 2
+updates:
+  - package-ecosystem: npm
+    directory: /
+    schedule:
+      interval: weekly
+    open-pull-requests-limit: 10
+    groups:
+      production-dependencies:
+        dependency-type: production
+      development-dependencies:
+        dependency-type: development
+  - package-ecosystem: github-actions
+    directory: /
+    schedule:
+      interval: weekly
+    # Actions are SHA-pinned in the workflows; Dependabot bumps the SHAs
+    # and keeps the trailing version comments current.
+  - package-ecosystem: docker
+    directories:
+      - /apps/api
+      - /apps/web
+    schedule:
+      interval: weekly
+  - package-ecosystem: docker-compose
+    directory: /
+    schedule:
+      interval: weekly

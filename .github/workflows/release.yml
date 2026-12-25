@@ -10,32 +10,106 @@ on:
         type: boolean
         default: false
 
+# Least privilege by default; each job below grants only what it needs.
 permissions:
-  contents: write
-  packages: write
-  id-token: write
+  contents: read
 
 concurrency:
   group: openpress-release
   cancel-in-progress: false
 
 jobs:
-  prepare:
+  # Nothing is tagged or published until the exact commit being released
+  # passes lint, typecheck, build, unit/release tests, and e2e. A manual
+  # dispatch from any branch other than main publishes nothing.
+  verify:
+    if: github.ref == 'refs/heads/main'
     runs-on: ubuntu-latest
+    permissions:
+      contents: read
+    services:
+      postgres:
+        image: postgres:16-alpine
+        env:
+          POSTGRES_USER: openpress
+          POSTGRES_PASSWORD: ci-database-password
+          POSTGRES_DB: openpress
+        ports:
+          - 5432:5432
+        options: >-
+          --health-cmd "pg_isready -U openpress -d openpress"
+          --health-interval 5s
+          --health-timeout 5s
+          --health-retries 20
+    env:
+      DATABASE_URL: postgresql://openpress:ci-database-password@localhost:5432/openpress
+      JWT_SECRET: 0123456789abcdef0123456789abcdef
+      JWT_REFRESH_SECRET: fedcba9876543210fedcba9876543210
+      WEB_ORIGIN: http://localhost:3000
+      API_PUBLIC_URL: http://localhost:4000
+      NEXT_PUBLIC_API_URL: http://localhost:4000
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+
+      - uses: pnpm/action-setup@b906affcce14559ad1aafd4ab0e942779e9f58b1 # v4
+        with:
+          version: 10.34.1
+
+      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4
+        with:
+          node-version: 22
+          cache: pnpm
+
+      - name: Install
+        run: pnpm install --frozen-lockfile
+
+      - name: Version sync (VERSION.md vs every package.json)
+        run: node scripts/version.mjs check
+
+      - name: Lint
+        run: pnpm lint
+
+      - name: Typecheck
+        run: pnpm typecheck
+
+      - name: Build
+        run: pnpm build
+
+      - name: Test
+        run: pnpm test
+
+      - name: Install Chromium
+        run: pnpm exec playwright install --with-deps chromium
+
+      - name: Migrate and seed
+        run: pnpm db:migrate && pnpm db:seed
+
+      - name: E2E
+        run: pnpm test:e2e
+
+  prepare:
+    needs: verify
+    if: github.ref == 'refs/heads/main'
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
     outputs:
       release: ${{ steps.decide.outputs.release }}
       version: ${{ steps.decide.outputs.version }}
       tag: ${{ steps.decide.outputs.tag }}
       prerelease: ${{ steps.decide.outputs.prerelease }}
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
         with:
           fetch-depth: 0
           fetch-tags: true
 
-      - uses: actions/setup-node@v4
+      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4
         with:
           node-version: 22
+
+      - name: Version sync (fail before tagging on drift)
+        run: node scripts/version.mjs check
 
       - id: decide
         shell: bash
@@ -70,6 +144,7 @@ jobs:
           node packages/create-openpress/bin/create-openpress.mjs compose "${VERSION}" > /tmp/docker-compose.ghcr.yml
           git archive --format=tar.gz --prefix="openpress-${VERSION}/" -o "/tmp/openpress-${VERSION}.tar.gz" HEAD
           cp docker-compose.prod.yml /tmp/docker-compose.prod.yml
+          (cd /tmp && sha256sum docker-compose.ghcr.yml docker-compose.prod.yml "openpress-${VERSION}.tar.gz" > SHA256SUMS)
           flags=(--title "OpenPress ${VERSION}")
           if [ "${PRERELEASE}" = "true" ]; then
             flags+=(--prerelease)
@@ -92,37 +167,53 @@ jobs:
             /tmp/docker-compose.ghcr.yml \
             /tmp/docker-compose.prod.yml \
             "/tmp/openpress-${VERSION}.tar.gz" \
+            /tmp/SHA256SUMS \
             --clobber
 
   docker:
     needs: prepare
-    if: needs.prepare.outputs.release == 'true'
+    if: needs.prepare.outputs.release == 'true' && github.ref == 'refs/heads/main'
     runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      packages: write
+      id-token: write
     strategy:
       matrix:
         include:
           - name: api
             dockerfile: apps/api/Dockerfile
             image: ghcr.io/foisalislambd/openpress-api
+            licenses: MIT
+            build-args: ""
           - name: web
             dockerfile: apps/web/Dockerfile
             image: ghcr.io/foisalislambd/openpress-web
+            licenses: MIT AND GPL-2.0-or-later
+            # Baked into the client bundle: the published web image only
+            # works for a browser on the same machine. Real domains must
+            # rebuild with their public API origin (docs/deployment.md).
+            build-args: |
+              NEXT_PUBLIC_API_URL=http://localhost:4000
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
 
-      - uses: actions/setup-node@v4
+      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4
         with:
           node-version: 22
 
-      - uses: docker/setup-qemu-action@v3
+      - name: Version sync (images must self-report the release version)
+        run: node scripts/version.mjs check
 
-      - uses: docker/setup-buildx-action@v3
+      - uses: docker/setup-qemu-action@c7c53464625b32c7a7e944ae62b3e17d2b600130 # v3
 
-      - uses: docker/login-action@v3
+      - uses: docker/setup-buildx-action@8d2750c68a42422c14e847fe6c8ac0403b4cbd6f # v3
+
+      - uses: docker/login-action@c94ce9fb468520275223c153574b00df6fe4bcc9 # v3
         with:
           registry: ghcr.io
           username: ${{ github.actor }}
-          password: ${{ secrets.GITHUB_TOKEN }}
+          password: ${{ github.token }}
 
       - name: Image tags
         id: tags
@@ -135,12 +226,16 @@ jobs:
             echo EOF
           } >> "$GITHUB_OUTPUT"
 
-      - uses: docker/build-push-action@v6
+      - id: build
+        uses: docker/build-push-action@10e90e3645eae34f1e60eeb005ba3a3d33f178e8 # v6
         with:
           context: .
           file: ${{ matrix.dockerfile }}
           platforms: linux/amd64,linux/arm64
           push: true
+          sbom: true
+          provenance: true
+          build-args: ${{ matrix.build-args }}
           tags: ${{ steps.tags.outputs.list }}
           labels: |
             org.opencontainers.image.title=OpenPress ${{ matrix.name }}
@@ -148,20 +243,29 @@ jobs:
             org.opencontainers.image.version=${{ needs.prepare.outputs.version }}
             org.opencontainers.image.source=https://github.com/${{ github.repository }}
             org.opencontainers.image.revision=${{ github.sha }}
-            org.opencontainers.image.licenses=MIT
+            org.opencontainers.image.licenses=${{ matrix.licenses }}
+
+      - uses: sigstore/cosign-installer@398d4b0eeef1380460a10c8013a76f728fb906ac # v3
+
+      - name: Sign image (keyless cosign)
+        shell: bash
+        run: cosign sign --yes "${{ matrix.image }}@${{ steps.build.outputs.digest }}"
 
   npm:
     needs: prepare
-    if: needs.prepare.outputs.release == 'true'
+    if: needs.prepare.outputs.release == 'true' && github.ref == 'refs/heads/main'
     runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      id-token: write
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
 
-      - uses: pnpm/action-setup@v4
+      - uses: pnpm/action-setup@b906affcce14559ad1aafd4ab0e942779e9f58b1 # v4
         with:
           version: 10.34.1
 
-      - uses: actions/setup-node@v4
+      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4
         with:
           node-version: 22
           registry-url: https://registry.npmjs.org
@@ -171,7 +275,9 @@ jobs:
         run: |
           set -euo pipefail
           pnpm install --frozen-lockfile
-          node scripts/version.mjs sync
+          # Committed package versions must already match VERSION.md; the
+          # publish step no longer rewrites them in the runner.
+          node scripts/version.mjs check
           # create-openpress is version-synced above and is not built or published here.
           pnpm --filter @openpress/plugin-sdk --filter @openpress/theme-sdk build
 
@@ -184,8 +290,8 @@ jobs:
         run: |
           set -euo pipefail
           if [ -z "${NPM_TOKEN}" ]; then
-            echo "::warning title=npm publish skipped::NPM_TOKEN is not set. Add an npm automation token as the NPM_TOKEN repository secret. The GitHub Release and container images are not blocked."
-            exit 0
+            echo "::error title=npm publish not configured::NPM_TOKEN is not set, so the SDK packages were NOT published for ${VERSION}. Add an npm automation token as the NPM_TOKEN repository secret (or configure npm trusted publishing), then re-run this workflow with retry. The git tag, GitHub Release, and container images already published."
+            exit 1
           fi
           tag="$(node --input-type=module -e 'import { distTag } from "./scripts/version.mjs"; process.stdout.write(distTag(process.argv[1]))' "${VERSION}")"
           # create-openpress is source-only. Do not add it to this list.

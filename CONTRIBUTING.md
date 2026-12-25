@@ -79,9 +79,10 @@ pnpm --filter create-openpress test
 2. Make focused changes — one concern per PR when possible.
 3. Check your work:
    ```bash
-   pnpm --filter @openpress/web lint
-   pnpm --filter @openpress/web exec tsc --noEmit
-   pnpm --filter @openpress/api build
+   pnpm lint
+   pnpm typecheck
+   pnpm build
+   pnpm test
    ```
 4. Push and open a pull request using the [PR template](.github/PULL_REQUEST_TEMPLATE.md).
 
@@ -98,7 +99,7 @@ pnpm --filter create-openpress test
 
 Do **not** commit:
 
-- `.env` files
+- `.env` files (any `.env.*` except `.env.example`), keys, or `.npmrc`
 - `apps/api/plugins/` or `apps/api/themes-store/` (user uploads)
 - `uploads/`, `.pgdata/`, build artifacts
 
@@ -138,4 +139,4 @@ Open a GitHub Discussion or issue if something is unclear — learning-friendly 
 
 ## License
 
-By contributing, you agree that your contributions are licensed under the [MIT License](LICENSE).
+By contributing, you agree that your contributions are licensed under the [MIT License](LICENSE). One existing file is an exception — `apps/web/src/components/gutenberg/wp-icons.tsx` is GPL-2.0-or-later (see [NOTICE](NOTICE)); do not copy further GPL code into the repository without maintainer approval.

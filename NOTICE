@@ -1,0 +1,21 @@
+OpenPress
+Copyright (c) 2026 OpenPress contributors
+
+OpenPress is licensed under the MIT License (see LICENSE), with one
+exception:
+
+  apps/web/src/components/gutenberg/wp-icons.tsx
+
+contains editor icons copied from the WordPress Gutenberg project
+(https://github.com/WordPress/gutenberg/tree/trunk/packages/icons/src/library,
+plus the embed mark from packages/block-library/src/embed/icons.jsx).
+Copyright the WordPress contributors. That file is licensed under the
+GNU General Public License, version 2 or (at your option) any later
+version (GPL-2.0-or-later); the full GPL-2.0 text is in
+LICENSES/GPL-2.0.txt.
+
+Everything else in this repository — including the @openpress/plugin-sdk
+and @openpress/theme-sdk npm packages, which contain no Gutenberg code —
+is MIT. If you redistribute a build that includes wp-icons.tsx (for
+example the web Docker image), the GPL-2.0-or-later terms apply to that
+file and you must keep this notice and LICENSES/GPL-2.0.txt with it.

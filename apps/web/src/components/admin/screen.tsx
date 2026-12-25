@@ -92,7 +92,12 @@ export function useSiteSettings() {
   const [error, setError] = useState('');
 
   useEffect(() => {
-    api<SiteSettings>('/settings').then(setSettings).catch(() => {});
+    api<SiteSettings>('/settings')
+      .then(setSettings)
+      .catch((err) => {
+        console.error('Could not load site settings', err);
+        setError(err instanceof Error ? err.message : 'Could not load site settings');
+      });
   }, []);
 
   async function save(event?: FormEvent) {
@@ -126,7 +131,13 @@ export function SettingsForm({
   children: (settings: SiteSettings, set: (patch: Partial<SiteSettings>) => void) => React.ReactNode;
 }) {
   const { settings, setSettings, save, saving, saved, error } = useSiteSettings();
-  if (!settings) return <p>Loading…</p>;
+  if (!settings) {
+    return (
+      <Screen title={title}>
+        {error ? <Notice kind="error">{error}</Notice> : <p>Loading…</p>}
+      </Screen>
+    );
+  }
   return (
     <Screen title={title}>
       <form onSubmit={save}>

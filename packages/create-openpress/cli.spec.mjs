@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict';
 import { spawnSync } from 'node:child_process';
-import { mkdtempSync, mkdirSync, readFileSync, readdirSync, statSync, writeFileSync } from 'node:fs';
+import { mkdtempSync, mkdirSync, readFileSync, readdirSync, statSync, symlinkSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { dirname, join } from 'node:path';
 import test from 'node:test';
@@ -10,6 +10,8 @@ import {
   assertPnpmVersion,
   copyTree,
   envQuote,
+  isSafePackagePath,
+  isSecretFile,
   main,
   parseArgs,
   parseDatabaseUrl,
@@ -23,6 +25,7 @@ import {
   shouldSkipFile,
   themeFiles,
   validatePackage,
+  writeNew,
 } from './lib/scaffold.mjs';
 import { zipStore } from './lib/zip.mjs';
 
@@ -416,3 +419,113 @@ function exists(path) {
     return false;
   }
 }
+
+test('GHCR compose matches the production shape: migrate, worker, redis, volumes, healthchecks', () => {
+  const compose = renderCompose('1.1.0');
+  for (const service of ['postgres:', 'redis:', 'migrate:', 'api:', 'worker:', 'web:']) {
+    assert.match(compose, new RegExp(`^  ${service}`, 'm'), service);
+  }
+  assert.match(compose, /service_completed_successfully/);
+  assert.match(compose, /restart: unless-stopped/);
+  assert.match(compose, /uploads:\/app\/apps\/api\/uploads/);
+  assert.match(compose, /plugins:\/app\/apps\/api\/plugins/);
+  assert.match(compose, /themes-store:\/app\/apps\/api\/themes-store/);
+  assert.match(compose, /WEB_ORIGIN: \$\{WEB_ORIGIN:\?/);
+  assert.match(compose, /API_PUBLIC_URL: \$\{API_PUBLIC_URL:\?/);
+  assert.match(compose, /WEBAUTHN_RP_ID: \$\{WEBAUTHN_RP_ID:-/);
+  assert.match(compose, /SMTP_SECURE:/);
+  assert.match(compose, /127\.0\.0\.1/);
+  assert.match(compose, /db\/migrate\.ts/);
+  assert.match(compose, /dist\/worker\.js/);
+});
+
+test('pack never includes secret files and refuses to overwrite without --force', async () => {
+  const dir = mkdtempSync(join(tmpdir(), 'op-pack-secret-'));
+  await main(['plugin', 'hello-secret', dir], captureIo());
+  writeFileSync(join(dir, '.env'), 'JWT_SECRET=leak\n');
+  writeFileSync(join(dir, 'key.pem'), 'leak\n');
+  writeFileSync(join(dir, '.npmrc'), '//registry.npmjs.org/:_authToken=leak\n');
+  writeFileSync(join(dir, 'backup.sql'), 'leak\n');
+  const out = join(dir, 'hello-secret.zip');
+  const packed = packPackage(dir, out);
+  const zipText = readFileSync(out).toString('latin1');
+  assert.equal(zipText.includes('leak'), false);
+  assert.equal(zipText.includes('.env'), false);
+  assert.equal(packed.files, 2); // plugin.json + index.js only
+  assert.throws(() => packPackage(dir, out), /already exists.*--force/);
+  const repacked = packPackage(dir, out, true);
+  assert.equal(repacked.files, 2); // the previous zip is not packed into itself
+});
+
+test('validate rejects Windows path escapes and symlinked entry files', async () => {
+  assert.equal(isSafePackagePath('index.js'), true);
+  assert.equal(isSafePackagePath('lib/index.js'), true);
+  assert.equal(isSafePackagePath('..\\evil.js'), false);
+  assert.equal(isSafePackagePath('C:\\evil.js'), false);
+  assert.equal(isSafePackagePath('/etc/passwd'), false);
+  assert.equal(isSafePackagePath('a/../b.js'), false);
+  const dir = mkdtempSync(join(tmpdir(), 'op-validate-'));
+  await main(['plugin', 'hello-validate', dir], captureIo());
+  const manifest = JSON.parse(readFileSync(join(dir, 'plugin.json'), 'utf8'));
+  manifest.main = '..\\outside.js';
+  writeFileSync(join(dir, 'plugin.json'), JSON.stringify(manifest));
+  assert.match(validatePackage(dir).errors.join('\n'), /Invalid "main" path/);
+  manifest.main = 'linked.js';
+  writeFileSync(join(dir, 'plugin.json'), JSON.stringify(manifest));
+  symlinkSync(join(dir, 'index.js'), join(dir, 'linked.js'));
+  assert.match(validatePackage(dir).errors.join('\n'), /symbolic link/);
+});
+
+test('writeNew refuses to write through symlinks, even with force', () => {
+  const dir = mkdtempSync(join(tmpdir(), 'op-writenew-'));
+  const outside = mkdtempSync(join(tmpdir(), 'op-outside-'));
+  writeFileSync(join(outside, 'target.txt'), 'original');
+  symlinkSync(join(outside, 'target.txt'), join(dir, 'plugin.json'));
+  assert.throws(() => writeNew(dir, { 'plugin.json': 'pwned' }, true), /symbolic link/);
+  assert.equal(readFileSync(join(outside, 'target.txt'), 'utf8'), 'original');
+  symlinkSync(outside, join(dir, 'templates'));
+  assert.throws(() => writeNew(dir, { 'templates/layout.html': 'pwned' }, true), /symbolic link/);
+  assert.equal(exists(join(outside, 'layout.html')), false);
+});
+
+test('copy is an allowlist: stray checkout files and secrets are not copied', () => {
+  const source = mkdtempSync(join(tmpdir(), 'op-allow-src-'));
+  const dest = mkdtempSync(join(tmpdir(), 'op-allow-dst-'));
+  mkdirSync(join(source, 'apps/api'), { recursive: true });
+  writeFileSync(join(source, 'README.md'), 'hello\n');
+  writeFileSync(join(source, 'notes.txt'), 'private notes\n');
+  writeFileSync(join(source, 'backup.sql'), 'dump\n');
+  writeFileSync(join(source, 'id_rsa'), 'key\n');
+  writeFileSync(join(source, '.npmrc'), 'token\n');
+  writeFileSync(join(source, 'apps/api/package.json'), '{}\n');
+  writeFileSync(join(source, 'apps/api/secret.pem'), 'key\n');
+  writeFileSync(join(source, 'apps/api/.env.local'), 'SECRET=1\n');
+  copyTree(source, dest);
+  assert.equal(exists(join(dest, 'README.md')), true);
+  assert.equal(exists(join(dest, 'apps/api/package.json')), true);
+  for (const stray of ['notes.txt', 'backup.sql', 'id_rsa', '.npmrc', 'apps/api/secret.pem', 'apps/api/.env.local']) {
+    assert.equal(exists(join(dest, stray)), false, stray);
+  }
+  assert.equal(isSecretFile('apps/api/db/migrations/001_init.sql'), false);
+  assert.equal(isSecretFile('backup.sql'), true);
+  assert.equal(shouldSkipFile('.env.production'), true);
+  assert.equal(envQuote('pa$$word'), '"pa\\$\\$word"');
+});
+
+test('cancellation leaves a pre-existing empty directory in place', async () => {
+  const parent = mkdtempSync(join(tmpdir(), 'op-abort-keep-'));
+  const dest = join(parent, 'site');
+  mkdirSync(dest);
+  const abort = new AbortController();
+  await assert.rejects(
+    () =>
+      main(['--yes', '--skip-install', dest], captureIo(), {
+        signal: abort.signal,
+        onFile() {
+          abort.abort();
+        },
+      }),
+    (error) => error.code === 'CANCELLED',
+  );
+  assert.equal(exists(dest), true);
+});

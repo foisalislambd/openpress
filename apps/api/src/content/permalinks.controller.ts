@@ -13,7 +13,7 @@ export class PermalinksController {
 
   @Get('resolve')
   async resolve(@Query('path') path = '') {
-    if (!path.startsWith('/') || path.includes('..')) return { action: 'none' };
+    if (!path.startsWith('/') || path.includes('..') || path.includes('\\') || path.length > 512) return { action: 'none' };
     const settings = await this.settings.getAll();
     const structure = String(settings.permalinkStructure ?? '/%postname%/');
     const slug = path.split('/').filter(Boolean).at(-1);
@@ -51,7 +51,10 @@ export class PermalinksController {
               u.name AS author
        FROM contents c
        JOIN users u ON u.id = c."authorId"
-       WHERE c.slug = $1 AND c."siteId" = $2`,
+       WHERE c.slug = $1 AND c."siteId" = $2
+         AND c.status = 'PUBLISHED' AND c.visibility = 'PUBLIC'
+         AND (c."postType" IN ('post', 'page')
+           OR EXISTS (SELECT 1 FROM post_types pt WHERE pt.slug = c."postType" AND pt.public = true))`,
       [slug, currentSiteId()],
     );
   }

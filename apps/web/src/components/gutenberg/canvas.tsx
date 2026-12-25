@@ -296,7 +296,8 @@ function TableGrid({ block, onProps }: { block: CanvasBlock; onProps: (props: Ca
   try {
     const parsed = JSON.parse(String(block.props.rows ?? '[]'));
     if (Array.isArray(parsed)) rows = parsed.map((row) => (Array.isArray(row) ? row.map((cell) => String(cell ?? '')) : ['']));
-  } catch {
+  } catch (err) {
+    console.error('Failed to parse table rows', err);
     rows = [['', '']];
   }
   function write(next: string[][]) {

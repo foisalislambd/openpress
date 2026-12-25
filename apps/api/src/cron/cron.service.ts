@@ -1,6 +1,6 @@
 import { BadRequestException, Injectable, Logger, NotFoundException, OnModuleDestroy, OnModuleInit } from '@nestjs/common';
 import { DbService } from '../db/db.service';
-import { isUndefinedTable } from '../db/errors';
+import { isUndefinedTable, isUniqueViolation } from '../db/errors';
 import { newId } from '../db/ids';
 import { HooksService } from '../hooks/hooks.service';
 import { CRON_HOOK, failureDelaySeconds, nextRun, skippedIntervals } from './cron-schedule';
@@ -37,7 +37,7 @@ export class CronService implements OnModuleInit, OnModuleDestroy {
   async list() {
     return this.db.query(
       `SELECT id, hook, args, "nextRunAt", "intervalSeconds", attempts, "lastError", "createdAt"
-       FROM cron_events ORDER BY "nextRunAt" ASC`,
+       FROM cron_events ORDER BY "nextRunAt" ASC LIMIT 500`,
     );
   }
 
@@ -49,6 +49,7 @@ export class CronService implements OnModuleInit, OnModuleDestroy {
       throw new BadRequestException('Recurring events need between 15 seconds and one year');
     }
     const args = Array.isArray(input.args) ? input.args.slice(0, 8) : [];
+    if (JSON.stringify(args).length > 4000) throw new BadRequestException('Cron args are too large');
     const when = input.runAt ? new Date(input.runAt) : new Date();
     if (Number.isNaN(when.getTime())) throw new BadRequestException('Invalid runAt');
     if (when.getTime() > Date.now() + 10 * 366 * 24 * 3600 * 1000) {
@@ -63,11 +64,24 @@ export class CronService implements OnModuleInit, OnModuleDestroy {
       if (match) return { id: match.id, hook, nextRunAt: new Date(match.nextRunAt).toISOString(), intervalSeconds: interval, duplicate: true };
     }
     const id = newId();
-    await this.db.query(
-      `INSERT INTO cron_events (id, hook, args, "nextRunAt", "intervalSeconds")
-       VALUES ($1, $2, $3::jsonb, $4, $5)`,
-      [id, hook, JSON.stringify(args), when.toISOString(), interval],
-    );
+    try {
+      await this.db.query(
+        `INSERT INTO cron_events (id, hook, args, "nextRunAt", "intervalSeconds")
+         VALUES ($1, $2, $3::jsonb, $4, $5)`,
+        [id, hook, JSON.stringify(args), when.toISOString(), interval],
+      );
+    } catch (error) {
+      if (interval && isUniqueViolation(error)) {
+        const existing = await this.db.one<{ id: string; nextRunAt: Date }>(
+          'SELECT id, "nextRunAt" FROM cron_events WHERE hook = $1 AND "intervalSeconds" = $2 AND args::text = $3',
+          [hook, interval, JSON.stringify(args)],
+        );
+        if (existing) {
+          return { id: existing.id, hook, nextRunAt: new Date(existing.nextRunAt).toISOString(), intervalSeconds: interval, duplicate: true };
+        }
+      }
+      throw error;
+    }
     return { id, hook, nextRunAt: when.toISOString(), intervalSeconds: interval };
   }
 
@@ -96,7 +110,7 @@ export class CronService implements OnModuleInit, OnModuleDestroy {
            FOR UPDATE SKIP LOCKED
          )
          UPDATE cron_events AS event
-         SET "lockedUntil" = $1::timestamptz + interval '2 minutes'
+         SET "lockedUntil" = $1::timestamptz + interval '5 minutes'
          FROM claimed
          WHERE event.id = claimed.id
          RETURNING event.id, event.hook, event.args, event."intervalSeconds", event.attempts`,
@@ -107,10 +121,18 @@ export class CronService implements OnModuleInit, OnModuleDestroy {
       throw error;
     }
     let ran = 0;
-    for (const event of due) {
+    const runOne = async (event: (typeof due)[number]) => {
+      // Renew the claim while the handler runs so a slow hook is not
+      // re-claimed and run concurrently by another replica.
+      const heartbeat = setInterval(() => {
+        void this.db
+          .query(`UPDATE cron_events SET "lockedUntil" = now() + interval '5 minutes' WHERE id = $1`, [event.id])
+          .catch(() => undefined);
+      }, 60_000);
+      heartbeat.unref?.();
       try {
         const args = Array.isArray(event.args) ? event.args : [];
-        await this.hooks.doAction(event.hook, ...args);
+        await this.hooks.doActionStrict(event.hook, ...args);
         if (event.intervalSeconds) {
           const row = await this.db.one<{ nextRunAt: Date }>('SELECT "nextRunAt" FROM cron_events WHERE id = $1', [event.id]);
           const skipped = row ? skippedIntervals(new Date(row.nextRunAt), event.intervalSeconds, now) : 0;
@@ -131,7 +153,7 @@ export class CronService implements OnModuleInit, OnModuleDestroy {
         if (!event.intervalSeconds && attempts >= 5) {
           await this.db.query('DELETE FROM cron_events WHERE id = $1', [event.id]);
           this.logger.error(`Dropping cron ${event.hook} after ${attempts} failures: ${message}`);
-          continue;
+          return;
         }
         const delay = failureDelaySeconds(attempts, event.intervalSeconds);
         await this.db.query(
@@ -140,12 +162,32 @@ export class CronService implements OnModuleInit, OnModuleDestroy {
            WHERE id = $1`,
           [event.id, new Date(now.getTime() + delay * 1000).toISOString(), attempts, message.slice(0, 500)],
         );
+      } finally {
+        clearInterval(heartbeat);
       }
-    }
+    };
+    // Bounded parallelism: one slow hook must not delay publish_due.
+    const queue = [...due];
+    const workers = Array.from({ length: Math.min(5, queue.length) }, async () => {
+      for (;;) {
+        const event = queue.shift();
+        if (!event) return;
+        await runOne(event);
+      }
+    });
+    await Promise.all(workers);
     return { ran };
   }
 
   private async ensureDefaults() {
+    // Collapse duplicates created by racing replicas before ensuring defaults.
+    await this.db.query(
+      `DELETE FROM cron_events a USING cron_events b
+       WHERE a.hook = b.hook AND a."intervalSeconds" IS NOT NULL
+         AND b."intervalSeconds" IS NOT NULL AND a.id > b.id
+         AND a.hook = ANY($1::text[])`,
+      [DEFAULTS.map((event) => event.hook)],
+    ).catch(() => undefined);
     for (const event of DEFAULTS) {
       const existing = await this.db.one('SELECT id FROM cron_events WHERE hook = $1 AND "intervalSeconds" IS NOT NULL', [
         event.hook,

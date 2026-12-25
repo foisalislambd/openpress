@@ -2,6 +2,14 @@
 
 Base URL: `http://localhost:4000/api`
 
+This reference lists every HTTP route the API exposes. Core flows are
+documented with bodies below; the full endpoint index at the end covers the
+remaining admin/platform routes, whose request/response shapes follow the
+admin UI and the DTOs in `apps/api/src`. Unless a route is marked Public,
+it requires a session cookie, JWT bearer token, application password, or
+scoped `opk_` API key, plus the matching capability for the current site.
+Browser mutations also need the CSRF header the admin sends.
+
 ## Authentication
 
 JWT Bearer tokens. Obtain via login or refresh.
@@ -220,3 +228,163 @@ Validation errors may return `message` as an array of strings.
 Uploaded media: `http://localhost:4000/uploads/<filename>`
 
 Next.js rewrites `/uploads/*` to the API in development.
+
+
+## Full endpoint index
+
+Paths are relative to `/api` unless shown otherwise.
+
+### Auth and account security
+
+| Method | Path | Description |
+|--------|------|-------------|
+| GET | `/auth/csrf` | CSRF token for browser sessions |
+| POST | `/auth/logout` | Revoke the current session |
+| POST | `/auth/mfa` | Complete login with a TOTP code |
+| GET | `/auth/oauth/providers` | Which OAuth providers are configured (Public) |
+| GET | `/auth/oauth/:provider/start` | Begin Google/GitHub sign-in (Public) |
+| GET | `/auth/oauth/:provider/callback` | OAuth callback (Public) |
+| POST | `/auth/oauth/exchange` | Exchange the one-time OAuth code for a session |
+| POST | `/auth/totp/setup` | Start authenticator-app 2FA setup |
+| POST | `/auth/totp/confirm` | Confirm 2FA with a code |
+| DELETE | `/auth/totp` | Disable 2FA |
+| GET | `/auth/sessions` | List own sessions |
+| DELETE | `/auth/sessions/:id` | Revoke a session |
+| POST | `/auth/passkeys/register/options` | Passkey registration options |
+| POST | `/auth/passkeys/register/verify` | Verify passkey registration |
+| POST | `/auth/passkeys/login/options` | Passkey login options (Public) |
+| POST | `/auth/passkeys/login/verify` | Verify passkey login (Public) |
+| GET | `/auth/api-keys` | List scoped `opk_` API keys |
+| POST | `/auth/api-keys` | Create an API key (plaintext shown once) |
+| DELETE | `/auth/api-keys/:id` | Revoke an API key |
+| PATCH | `/auth/profile` | Update own profile |
+
+### Roles, users, sites, network
+
+| Method | Path | Description |
+|--------|------|-------------|
+| GET | `/roles/catalog` | Capability catalog |
+| GET/POST | `/roles` | List / create custom roles |
+| PATCH/DELETE | `/roles/:slug` | Update / delete a custom role |
+| GET/PUT/DELETE | `/users/:id/meta[/:key]` | User meta |
+| PUT | `/users/:id/access` | Per-site role / network-admin access |
+| GET/POST | `/sites` | List / create sites (network admin) |
+| GET/PUT | `/sites/current/options` | Current site options |
+| PATCH/DELETE | `/sites/:id` | Update / delete a site |
+| GET/PUT | `/network/settings` | Network settings |
+| GET | `/network/users` | Network user overview |
+| PUT | `/network/users/:id` | Update a network user |
+
+### Content extras
+
+| Method | Path | Description |
+|--------|------|-------------|
+| POST | `/content/blocks/render` | Render a block document to HTML |
+| GET | `/content/table` | Structured content query for admin lists |
+| POST | `/content/empty-trash` | Permanently delete trashed content |
+| GET/PUT/DELETE | `/content/:id/meta[/:key]` | Content meta |
+| POST/DELETE | `/content/:id/lock` | Post edit lock acquire/release |
+| POST | `/content/:id/translations` | Create a translation of a post |
+| GET | `/permalinks/resolve` | Resolve a pretty permalink |
+| GET | `/permalinks/templates` | Permalink structure templates |
+| GET/POST/DELETE | `/blocks/reusable[/:id]` | Reusable blocks |
+| GET/POST/DELETE | `/comments/:id/meta[/:key]` | Comment meta |
+
+### Media, taxonomy, menus, widgets, modeling
+
+| Method | Path | Description |
+|--------|------|-------------|
+| POST | `/media/bulk-delete` | Delete several media items |
+| GET/PUT | `/media/:id/terms` | Attachment terms |
+| GET | `/media/:id` | Single media item |
+| POST | `/media/:id/transform` | Rotate/flip/resize |
+| POST | `/media/:id/regenerate` | Regenerate derivative sizes |
+| PATCH | `/taxonomy/tags/:id` | Rename a tag |
+| GET/POST/DELETE | `/taxonomy/categories/:id/meta[/:key]` | Category meta |
+| GET/POST | `/menus` | List / create menus |
+| PUT | `/menus/locations` | Assign menus to locations |
+| PATCH | `/menus/items/:itemId` | Update a menu item |
+| DELETE | `/menus/items/:itemId` | Remove a menu item |
+| PUT | `/menus/:id/order` | Reorder menu items |
+| POST | `/menus/:id/items` | Add a menu item |
+| PATCH/DELETE | `/menus/:id` | Update / delete a menu |
+| GET | `/widgets/public` | Rendered public widgets (Public) |
+| GET/POST | `/widgets` | List / create widget instances |
+| PATCH/DELETE | `/widgets/:id` | Update / delete a widget |
+| GET/POST | `/modeling/post-types` | Custom post types |
+| DELETE | `/modeling/post-types/:slug` | Delete a post type |
+| GET/POST | `/modeling/taxonomies` | Custom taxonomies |
+| DELETE | `/modeling/taxonomies/:slug` | Delete a taxonomy |
+| GET/POST | `/modeling/taxonomies/:slug/terms` | Terms of a custom taxonomy |
+| DELETE | `/modeling/terms/:id` | Delete a term |
+| GET/POST | `/modeling/field-groups` | Field groups |
+| POST | `/modeling/field-groups/:id/fields` | Add a field |
+| DELETE | `/modeling/field-groups/:id` | Delete a field group |
+| DELETE | `/modeling/fields/:id` | Delete a field |
+| GET/POST | `/modeling/patterns` | Block patterns |
+| PATCH/DELETE | `/modeling/patterns/:id` | Update / delete a pattern |
+
+### Settings, themes, plugins
+
+| Method | Path | Description |
+|--------|------|-------------|
+| GET | `/settings/registry` | Typed settings registry |
+| PUT | `/settings/option` | Update one registered option |
+| GET/PUT | `/settings/theme-files` | Theme file editor (`style.css`/`theme.json`) |
+| GET | `/themes/installed/:id/template` | Theme template for rendering |
+| POST | `/plugins/:id/forms/:formId` | Submit a plugin-registered form |
+| GET | `/plugins/block-editor` | Plugin block-editor registry |
+| GET | `/plugins/:id/app/:slug` | Isolated plugin admin app bundle |
+| GET/POST | `/plugins/:id/collections/:name`, `/plugins/:id/content` | Plugin data collections/content (permissioned) |
+| GET | `/plugins/:id/dashboard/:widgetId` | Plugin dashboard widget |
+
+### Platform, tools, cron, webhooks, rewrite, i18n
+
+| Method | Path | Description |
+|--------|------|-------------|
+| GET | `/health` | Liveness + database check (Public) |
+| POST | `/demo/reset` | Demo reset, only with `DEMO_MODE=true` (Admin) |
+| GET | `/redirects/lookup?path=` | Public redirect target (Public) |
+| POST | `/redirects` | Create a redirect (Admin) |
+| GET | `/audit` | Login/admin audit rows (Admin) |
+| GET | `/tools/export/personal-data` | Personal-data export |
+| POST | `/tools/import/emdash/preview` | Preview an EmDash JSON import |
+| POST | `/tools/import/emdash` | Run an EmDash JSON import |
+| GET/POST | `/cron` | List / create scheduled events |
+| POST | `/cron/run` | Run due events now |
+| DELETE | `/cron/:id` | Delete a scheduled event |
+| GET/POST | `/webhooks` | List / create signed webhooks |
+| DELETE | `/webhooks/:id` | Delete a webhook |
+| GET | `/rewrite/match` | Match a path against rewrite rules |
+| GET/POST | `/rewrite/rules` | List / create rewrite rules |
+| GET | `/rewrite/conflicts` | Rewrite rule conflicts |
+| DELETE | `/rewrite/rules/:id` | Delete a rewrite rule |
+| GET | `/i18n/gettext` | Resolve a gettext message |
+| GET/PUT/DELETE | `/i18n/messages`, `/i18n` | String catalog entries |
+| POST | `/i18n/compile` | Compile `.po` to JSON/`.mo` |
+| GET | `/i18n/public` | Public translations |
+
+### GraphQL, MCP, assistant
+
+| Method | Path | Description |
+|--------|------|-------------|
+| POST | `/graphql` | GraphQL queries/mutations. Core schema covers posts, comments, and counts; plugins with the `graphql` permission can add types, queries, and mutations |
+| POST | `/mcp` | MCP tools (`content.search`, `content.draft`, `content.schedule`, `media.search`); JWT required |
+| POST | `/assistant/complete` | AI assistant completion; the default provider is a disclosed stub unless `AI_PROVIDER=openai` is configured |
+
+### WordPress REST compatibility (`/wp-json/wp/v2`, read-only)
+
+Also reachable as `/api/wp/v2/...`. Public reads of published content.
+
+| Method | Path | Description |
+|--------|------|-------------|
+| GET | `/wp-json/wp/v2` | REST index |
+| GET | `/wp-json/wp/v2/posts` | Posts (supports `_embed`) |
+| GET | `/wp-json/wp/v2/posts/:id` | Single post |
+| GET | `/wp-json/wp/v2/pages` | Pages (supports `_embed`) |
+| GET | `/wp-json/wp/v2/pages/:id` | Single page |
+| GET | `/wp-json/wp/v2/media` | Media |
+| GET | `/wp-json/wp/v2/categories` | Categories |
+| GET | `/wp-json/wp/v2/tags` | Tags |
+| GET | `/wp-json/wp/v2/comments` | Approved comments |
+| GET | `/wp-json/wp/v2/users` | Users |

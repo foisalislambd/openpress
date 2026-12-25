@@ -7,7 +7,7 @@ Audit of the NestJS + Next.js + PostgreSQL monorepo against WordPress core. Stat
 | Area | State before this work |
 |------|------------------------|
 | Admin chrome | wp-admin-shaped shell: dashboard, posts, pages, media, comments, appearance, plugins, users, tools, settings |
-| Content | Posts and pages, drafts, publish, schedule **columns**, trash via status, slugs, excerpts, BlockNote JSON, SEO JSON, revisions on save + restore |
+| Content | Posts and pages, drafts, publish, schedule **columns**, trash via status, slugs, excerpts, BlockNode JSON, SEO JSON, revisions on save + restore |
 | Taxonomy | Hierarchical categories, flat tags, public archives |
 | Media | Upload whitelist, alt text, delete. `width` / `height` columns unused. Size settings stored but never applied |
 | Comments | Statuses pending / approved / spam / trash, threading in the API, moderation UI. No public comment form. Moderation setting ignored |
@@ -52,7 +52,7 @@ Audit of the NestJS + Next.js + PostgreSQL monorepo against WordPress core. Stat
 
 ## Prioritized roadmap
 
-### Now (this branch)
+### Shipped in the first parity tranche (historical)
 
 1. Visibility, password posts, sticky flag, comment open/closed.
 2. Autosave separate from revisions.
@@ -89,7 +89,7 @@ Audit of the NestJS + Next.js + PostgreSQL monorepo against WordPress core. Stat
 10. **Languages** — per-post translations, a switcher, hreflang, an admin string catalog, and `dir=rtl` for Arabic, Hebrew, Persian, and Urdu.
 11. **AI and MCP** — `POST /api/mcp` tools `content.search`, `content.draft`, `content.schedule`, and `media.search`, plus an `assistant.complete` filter. The default provider is a stub unless `AI_PROVIDER=openai`.
 12. **Import** — EmDash JSON (a dump or `{ records, mapping }`) and WXR comment parents plus pending status.
-13. **Demo** — `POST /api/platform/demo/reset` when `DEMO_MODE=true`. Production Compose runs Redis and a worker.
+13. **Demo** — `POST /api/demo/reset` when `DEMO_MODE=true`. Production Compose runs Redis and a worker.
 
 ### Shipped in the core power tranche
 
@@ -136,7 +136,7 @@ Migration `008_core_parity.sql` adds `gettext_entries`, `reusable_blocks`, and `
 - Block inserter with search, categories, and recent blocks. Type `/` in a text block to insert.
 - Selected-block toolbar: drag, move, transform, alignment, duplicate, copy, group, and remove.
 - Core blocks are registered definitions. The server allowlist renders each type from its own module. Storage stays BlockNode JSON, so older posts still open.
-- Editor chrome uses the WordPress Gutenberg icon set (GPL-2.0-or-later), copied from `packages/icons`. The inserter toggle, document tools, list view, and block toolbar follow the current `edit-post` / `editor` header.
+- Editor chrome uses the WordPress Gutenberg icon set (GPL-2.0-or-later), copied from the Gutenberg `packages/icons` library into `apps/web/src/components/gutenberg/wp-icons.tsx` (GPL-2.0-or-later; see `NOTICE`). The inserter toggle, document tools, list view, and block toolbar follow the current `edit-post` / `editor` header.
 
 ### Shipped in the permissioned plugin and theme platform
 

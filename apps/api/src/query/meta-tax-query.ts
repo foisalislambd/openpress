@@ -7,7 +7,7 @@ import { ContentQueryError } from './query-error';
 
 const META_KEY = /^[a-zA-Z][a-zA-Z0-9_]{0,63}$/;
 const TAXONOMY = /^[a-z0-9][a-z0-9_-]{0,40}$/;
-const SLUG = /^[a-z0-9][a-z0-9-]{0,80}$/i;
+const SLUG = /^[\p{L}\p{N}][\p{L}\p{N}-]{0,80}$/iu;
 const ID = /^[A-Za-z0-9_-]{1,64}$/;
 const COMPARES = new Set([
   'eq', 'neq', 'gt', 'gte', 'lt', 'lte', 'like', 'not_like', 'in', 'not_in', 'between', 'exists', 'not_exists',
@@ -40,25 +40,32 @@ export interface TaxGroup {
 
 type Push = (value: unknown) => string;
 
+export const MAX_QUERY_CLAUSES = 32;
+
 export function compileMetaQuery(input: MetaClause[] | MetaGroup | undefined, push: Push) {
   if (!input) return '';
   const group = Array.isArray(input) ? { relation: 'AND' as const, clauses: input } : input;
-  return compileMetaGroup(group, push, 0);
+  return compileMetaGroup(group, push, 0, { remaining: MAX_QUERY_CLAUSES });
 }
 
 export function compileTaxQuery(input: TaxGroup | undefined, push: Push, siteId?: string) {
   if (!input) return '';
-  return compileTaxGroup(input, push, siteId, 0);
+  return compileTaxGroup(input, push, siteId, 0, { remaining: MAX_QUERY_CLAUSES });
 }
 
-function compileMetaGroup(group: MetaGroup, push: Push, depth: number): string {
+function compileMetaGroup(group: MetaGroup, push: Push, depth: number, budget: { remaining: number }): string {
   if (depth > 4) throw new ContentQueryError('Meta query is nested too deeply');
   if (!Array.isArray(group.clauses)) throw new ContentQueryError('Meta query clauses must be a list');
   if (group.clauses.length > 32) throw new ContentQueryError('Meta query has too many clauses');
   const relation = (group.relation ?? 'AND').toUpperCase();
   if (relation !== 'AND' && relation !== 'OR') throw new ContentQueryError('Meta relation must be AND or OR');
   const parts = group.clauses
-    .map((clause) => (isMetaGroup(clause) ? compileMetaGroup(clause, push, depth + 1) : metaExists(clause, push)))
+    .map((clause) => {
+      if (isMetaGroup(clause)) return compileMetaGroup(clause, push, depth + 1, budget);
+      budget.remaining -= 1;
+      if (budget.remaining < 0) throw new ContentQueryError('Meta query has too many clauses in total');
+      return metaExists(clause, push);
+    })
     .filter(Boolean);
   if (!parts.length) return '';
   if (parts.length === 1) return parts[0];
@@ -83,8 +90,12 @@ function metaExists(clause: MetaClause, push: Push) {
     const number = Number(clause.value);
     if (!Number.isFinite(number)) throw new ContentQueryError('Meta comparison needs a number');
     const op = { gt: '>', gte: '>=', lt: '<', lte: '<=' }[compare];
-    const expr = clause.type === 'date' ? `(m."metaValue"#>>'{}')::timestamptz` : `(m."metaValue"#>>'{}')::numeric`;
-    return `EXISTS (SELECT 1 FROM content_meta m WHERE m."contentId" = c.id AND m."metaKey" = ${key} AND ${expr} ${op} ${push(number)})`;
+    if (clause.type === 'date') {
+      const when = new Date(String(clause.value));
+      if (Number.isNaN(when.getTime())) throw new ContentQueryError('Meta comparison needs a date');
+      return `EXISTS (SELECT 1 FROM content_meta m WHERE m."contentId" = c.id AND m."metaKey" = ${key} AND ${typedValue('date')} ${op} ${push(when.toISOString())}::timestamptz)`;
+    }
+    return `EXISTS (SELECT 1 FROM content_meta m WHERE m."contentId" = c.id AND m."metaKey" = ${key} AND ${typedValue('numeric')} ${op} ${push(number)})`;
   }
   if (compare === 'like' || compare === 'not_like') {
     const like = `%${String(clause.value ?? '').replace(/[\\%_]/g, (char) => `\\${char}`)}%`;
@@ -110,20 +121,29 @@ function metaExists(clause: MetaClause, push: Push) {
 }
 
 function typedValue(type: MetaClause['type']) {
-  if (type === 'numeric') return `(m."metaValue"#>>'{}')::numeric`;
-  if (type === 'date') return `(m."metaValue"#>>'{}')::timestamptz`;
-  if (type === 'char') return `m."metaValue"#>>'{}'`;
+  // Guarded casts: non-numeric / non-date rows yield NULL instead of a 500.
+  if (type === 'numeric') {
+    return `(CASE WHEN m."metaValue"#>>'{}' ~ '^-?[0-9]+(\.[0-9]+)?$' THEN (m."metaValue"#>>'{}')::numeric END)`;
+  }
+  if (type === 'date') {
+    return `(CASE WHEN m."metaValue"#>>'{}' ~ '^[0-9]{4}-[0-9]{2}-[0-9]{2}' THEN (m."metaValue"#>>'{}')::timestamptz END)`;
+  }
   return `m."metaValue"#>>'{}'`;
 }
 
-function compileTaxGroup(group: TaxGroup, push: Push, siteId: string | undefined, depth: number): string {
+function compileTaxGroup(group: TaxGroup, push: Push, siteId: string | undefined, depth: number, budget: { remaining: number }): string {
   if (depth > 4) throw new ContentQueryError('Tax query is nested too deeply');
   if (!Array.isArray(group.clauses)) throw new ContentQueryError('Tax query clauses must be a list');
   if (group.clauses.length > 32) throw new ContentQueryError('Tax query has too many clauses');
   const relation = (group.relation ?? 'AND').toUpperCase();
   if (relation !== 'AND' && relation !== 'OR') throw new ContentQueryError('Tax relation must be AND or OR');
   const parts = group.clauses
-    .map((clause) => (isTaxGroup(clause) ? compileTaxGroup(clause, push, siteId, depth + 1) : taxExists(clause, push, siteId)))
+    .map((clause) => {
+      if (isTaxGroup(clause)) return compileTaxGroup(clause, push, siteId, depth + 1, budget);
+      budget.remaining -= 1;
+      if (budget.remaining < 0) throw new ContentQueryError('Tax query has too many clauses in total');
+      return taxExists(clause, push, siteId);
+    })
     .filter(Boolean);
   if (!parts.length) return '';
   if (parts.length === 1) return parts[0];
@@ -136,7 +156,8 @@ function taxExists(clause: TaxClause, push: Push, siteId: string | undefined) {
   if (!['IN', 'NOT IN', 'EXISTS', 'NOT EXISTS'].includes(operator)) throw new ContentQueryError('Invalid tax operator');
   const field = clause.field ?? 'slug';
   if (field !== 'slug' && field !== 'id') throw new ContentQueryError('Invalid tax field');
-  const terms = (clause.terms ?? []).map((term) => term.trim()).filter(Boolean);
+  const terms = (clause.terms ?? []).map((term) => String(term).trim()).filter(Boolean);
+  if (terms.length > 50) throw new ContentQueryError('Tax query has too many terms');
   const site = siteId ? ` AND term."siteId" = ${push(siteId)}` : '';
   if (operator === 'EXISTS' || operator === 'NOT EXISTS') {
     const exists = taxonomyExists(clause.taxonomy, push, site);
@@ -172,9 +193,10 @@ function termMatch(clause: TaxClause, terms: string[], field: 'slug' | 'id', pus
     if (clause.includeChildren && field === 'slug') {
       return `EXISTS (
         WITH RECURSIVE tree AS (
-          SELECT term.id FROM categories term WHERE term.slug = ANY(${list}::text[])${site}
-          UNION ALL
-          SELECT child.id FROM categories child JOIN tree ON child."parentId" = tree.id
+          SELECT term.id, 0 AS depth FROM categories term WHERE term.slug = ANY(${list}::text[])${site}
+          UNION
+          SELECT child.id, tree.depth + 1 FROM categories child JOIN tree ON child."parentId" = tree.id
+          WHERE tree.depth < 20
         )
         SELECT 1 FROM "_ContentCategories" cc WHERE cc."B" = c.id AND cc."A" IN (SELECT id FROM tree)
       )`;
@@ -195,10 +217,11 @@ function termMatch(clause: TaxClause, terms: string[], field: 'slug' | 'id', pus
   if (clause.includeChildren) {
     return `EXISTS (
       WITH RECURSIVE tree AS (
-        SELECT term.id FROM terms term
+        SELECT term.id, 0 AS depth FROM terms term
         WHERE term.taxonomy = ${push(clause.taxonomy)} AND ${column} = ANY(${list}::text[])${site}
-        UNION ALL
-        SELECT child.id FROM terms child JOIN tree ON child."parentId" = tree.id
+        UNION
+        SELECT child.id, tree.depth + 1 FROM terms child JOIN tree ON child."parentId" = tree.id
+        WHERE tree.depth < 20
       )
       SELECT 1 FROM content_terms ct WHERE ct."contentId" = c.id AND ct."termId" IN (SELECT id FROM tree)
     )`;

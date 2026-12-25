@@ -35,18 +35,18 @@ export default function PluginSettingsPage() {
 
   useEffect(() => {
     if (!params.pluginId || !params.slug) return;
-    api<Payload>(`/plugins/${params.pluginId}/settings/${params.slug}`)
+    api<Payload>(`/plugins/${encodeURIComponent(params.pluginId)}/settings/${encodeURIComponent(params.slug)}`)
       .then((loaded) => {
         setData(loaded);
         const next: Record<string, string> = {};
         for (const field of loaded.page.fields) next[field.key] = String(loaded.values[field.key] ?? '');
         setValues(next);
         if (loaded.page.screen === 'list' && loaded.page.collection) {
-          return api<RecordRow[]>(`/plugins/${params.pluginId}/collections/${loaded.page.collection}`).then(setRows);
+          return api<RecordRow[]>(`/plugins/${encodeURIComponent(params.pluginId)}/collections/${encodeURIComponent(loaded.page.collection)}`).then(setRows);
         }
         if (loaded.page.screen === 'content') {
           const type = loaded.page.postType ? `?postType=${encodeURIComponent(loaded.page.postType)}` : '';
-          return api<ContentRow[]>(`/plugins/${params.pluginId}/content${type}`).then(setContent);
+          return api<ContentRow[]>(`/plugins/${encodeURIComponent(params.pluginId)}/content${type}`).then(setContent);
         }
         return undefined;
       })
@@ -58,7 +58,7 @@ export default function PluginSettingsPage() {
     setNotice('');
     setError('');
     try {
-      await api(`/plugins/${params.pluginId}/settings/${params.slug}`, {
+      await api(`/plugins/${encodeURIComponent(params.pluginId)}/settings/${encodeURIComponent(params.slug)}`, {
         method: 'PATCH',
         body: JSON.stringify(values),
       });
@@ -72,13 +72,13 @@ export default function PluginSettingsPage() {
     event.preventDefault();
     setError('');
     try {
-      await api(`/plugins/${params.pluginId}/content`, {
+      await api(`/plugins/${encodeURIComponent(params.pluginId)}/content`, {
         method: 'POST',
         body: JSON.stringify({ title, postType: data?.page.postType }),
       });
       setTitle('');
       const type = data?.page.postType ? `?postType=${encodeURIComponent(data.page.postType)}` : '';
-      setContent(await api<ContentRow[]>(`/plugins/${params.pluginId}/content${type}`));
+      setContent(await api<ContentRow[]>(`/plugins/${encodeURIComponent(params.pluginId)}/content${type}`));
       setNotice('Draft created.');
     } catch (err) {
       setError(err instanceof Error ? err.message : 'Could not create that item');
@@ -94,7 +94,7 @@ export default function PluginSettingsPage() {
         <IsolatedFrame
           title={page.title}
           pluginId={params.pluginId}
-          src={`/api/plugins/${params.pluginId}/app/${params.slug}`}
+          src={`/api/plugins/${encodeURIComponent(params.pluginId)}/app/${encodeURIComponent(params.slug)}`}
           className="min-h-[32rem] w-full border border-[#c3c4c7] bg-white"
         />
       ) : null}
@@ -124,7 +124,7 @@ export default function PluginSettingsPage() {
       {page?.screen === 'content' ? (
         <>
           <form onSubmit={createContent} className="mb-4 flex gap-2">
-            <Input value={title} onChange={(event) => setTitle(event.target.value)} placeholder="Title" />
+            <Input aria-label="Title" value={title} onChange={(event) => setTitle(event.target.value)} placeholder="Title" />
             <Button type="submit">Add draft</Button>
           </form>
           <table className="op-list">
@@ -138,7 +138,7 @@ export default function PluginSettingsPage() {
               {content.map((row) => (
                 <tr key={row.id}>
                   <td>
-                    <Link href={`/admin/posts/${row.id}`}>{row.title}</Link>
+                    <Link href={`/admin/posts/${encodeURIComponent(row.id)}`}>{row.title}</Link>
                   </td>
                   <td>{row.status}</td>
                 </tr>
@@ -156,9 +156,9 @@ export default function PluginSettingsPage() {
                   <th scope="row">{field.label}</th>
                   <td>
                     {field.type === 'textarea' ? (
-                      <Textarea rows={4} value={values[field.key] ?? ''} onChange={(e) => setValues({ ...values, [field.key]: e.target.value })} />
+                      <Textarea aria-label={field.label} rows={4} value={values[field.key] ?? ''} onChange={(e) => setValues({ ...values, [field.key]: e.target.value })} />
                     ) : (
-                      <Input value={values[field.key] ?? ''} onChange={(e) => setValues({ ...values, [field.key]: e.target.value })} />
+                      <Input aria-label={field.label} value={values[field.key] ?? ''} onChange={(e) => setValues({ ...values, [field.key]: e.target.value })} />
                     )}
                   </td>
                 </tr>

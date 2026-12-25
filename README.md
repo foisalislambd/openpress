@@ -10,7 +10,7 @@
 [![GHCR](https://img.shields.io/badge/ghcr.io-openpress-2496ED)](https://github.com/foisalislambd/openpress/pkgs/container/openpress-api)
 [![npm](https://img.shields.io/npm/v/@openpress/plugin-sdk)](https://www.npmjs.com/package/@openpress/plugin-sdk)
 [![Version check](https://img.shields.io/github/actions/workflow/status/foisalislambd/openpress/version-check.yml?label=version)](https://github.com/foisalislambd/openpress/actions/workflows/version-check.yml)
-[![License: MIT](https://img.shields.io/badge/License-MIT-blue.svg)](LICENSE)
+[![License: MIT / GPL-2.0-or-later icons](https://img.shields.io/badge/License-MIT%20%2F%20GPL--2.0--or--later-blue.svg)](LICENSE)
 
 A self-hosted CMS for posts, pages, media, themes, plugins, and roles, without a PHP runtime. The admin follows WordPress. The code is NestJS, Next.js, and PostgreSQL. The version in [`VERSION.md`](VERSION.md) is what gets tagged and imaged. `@openpress/plugin-sdk` and `@openpress/theme-sdk` follow that version. `create-openpress` follows it too, and stays in this repository until a later, explicit publish.
 
@@ -38,7 +38,7 @@ Still images of the same screens are in [docs/screenshots](docs/screenshots), in
 | Moving a site | Native | Private and scheduled posts become drafts | WXR import keeps private, password, and scheduled posts |
 | Packages | The plugin directory | A signed registry | Signed zips, a permission review, and rollback. The public directory is later |
 
-OpenPress fits a team that already works in React and Node and wants WordPress habits. It is the wrong fit when you need the WordPress plugin directory, Gutenberg block plugins, or multisite today. Those are on the [roadmap](docs/wordpress-parity-roadmap.md).
+OpenPress fits a team that already works in React and Node and wants WordPress habits. It is the wrong fit when you need the WordPress plugin directory or Gutenberg block plugins today. A multisite foundation ships (sites, per-site roles, network admin), but it is not yet a mature WordPress-style network. See the [roadmap](docs/wordpress-parity-roadmap.md).
 
 ## Features
 
@@ -56,7 +56,7 @@ OpenPress fits a team that already works in React and Node and wants WordPress h
 
 **Import.** RSS, a sitemap, public search, an EmDash JSON import, and a WordPress WXR import that keeps private and scheduled posts, comment threads, downloads public attachments, and shows progress.
 
-**Operations.** `GET /api/health`, a login audit log, scoped `opk_` API keys, signed webhooks, and a Redis worker for imports and image derivatives when `REDIS_URL` is set. Without Redis those jobs run in the API process. Production Compose is in `docker-compose.prod.yml`. With `DEMO_MODE=true`, an admin can `POST /api/platform/demo/reset`.
+**Operations.** `GET /api/health`, a login audit log, scoped `opk_` API keys, signed webhooks, and a Redis worker for imports and image derivatives when `REDIS_URL` is set. Without Redis those jobs run in the API process. Production Compose is in `docker-compose.prod.yml`. With `DEMO_MODE=true`, an admin can `POST /api/demo/reset`.
 
 ## Install
 
@@ -112,7 +112,7 @@ pnpm --filter @openpress/api start
 pnpm --filter @openpress/web start
 ```
 
-`docker compose up -d` starts PostgreSQL only. `docker-compose.prod.yml` is the self-hosted option that builds the API and web images from this source. Change the JWT values in that file before exposing it. Details are in [docs/installation.md](docs/installation.md) and [docs/deployment.md](docs/deployment.md).
+`docker compose up -d` starts PostgreSQL only (bound to 127.0.0.1, development credentials). `docker-compose.prod.yml` is the self-hosted option that builds the API, worker, and web images from this source, runs migrations first, and keeps uploads/plugins/themes in named volumes. Set `POSTGRES_PASSWORD`, `JWT_SECRET`, `JWT_REFRESH_SECRET`, `WEB_ORIGIN`, `API_PUBLIC_URL`, and `NEXT_PUBLIC_API_URL` in the environment — do not edit secrets into the file. Details are in [docs/installation.md](docs/installation.md) and [docs/deployment.md](docs/deployment.md).
 
 ### create-openpress from this checkout
 
@@ -130,7 +130,7 @@ A packed tarball, still without a registry, is:
 
 ```bash
 pnpm --filter create-openpress pack --pack-destination /tmp/openpress-cli
-tar -xzf /tmp/openpress-cli/create-openpress-1.0.7.tgz -C /tmp/openpress-cli
+tar -xzf /tmp/openpress-cli/create-openpress-*.tgz -C /tmp/openpress-cli
 node /tmp/openpress-cli/package/bin/create-openpress.mjs "/tmp/my site" --yes --skip-install
 ```
 
@@ -191,8 +191,13 @@ WordPress export files go to **Tools → Import**. Private, password, and schedu
 
 ## Contributing
 
-Branch from `main`. Keep the admin familiar to WordPress users and the code a typed monorepo. `pnpm lint`, `pnpm typecheck`, `pnpm build`, and `pnpm test` are what CI runs. `pnpm test:e2e` logs in, publishes a post, and logs out against Postgres. Read [CONTRIBUTING.md](CONTRIBUTING.md) and the [Code of Conduct](CODE_OF_CONDUCT.md). Report security issues through [SECURITY.md](SECURITY.md).
+Branch from `main`. Keep the admin familiar to WordPress users and the code a typed monorepo. `pnpm lint`, `pnpm typecheck`, `pnpm build`, and `pnpm test` are what CI runs. `pnpm test:e2e` runs the Playwright suite (admin session, extension platform, parity screens) against Postgres. Read [CONTRIBUTING.md](CONTRIBUTING.md) and the [Code of Conduct](CODE_OF_CONDUCT.md). Report security issues through [SECURITY.md](SECURITY.md).
 
 ## License
 
-[MIT](LICENSE). Copyright (c) OpenPress contributors.
+[MIT](LICENSE), Copyright (c) OpenPress contributors — with one exception:
+`apps/web/src/components/gutenberg/wp-icons.tsx` contains icons copied from
+WordPress Gutenberg, Copyright the WordPress contributors, licensed
+GPL-2.0-or-later. See [NOTICE](NOTICE) and
+[LICENSES/GPL-2.0.txt](LICENSES/GPL-2.0.txt). Everything else, including the
+published SDK packages, is MIT.

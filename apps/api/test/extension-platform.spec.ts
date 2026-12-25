@@ -87,7 +87,11 @@ describe('extension permissions and hooks', () => {
     assert.equal(html.includes('<script>'), false);
     assert.equal(html.includes('javascript:'), false);
     assert.match(html, /Ada/);
-    assert.equal(html.match(/<a /g)?.length, 1);
+    // The unsafe javascript: href is dropped entirely; the link text stays
+    // in a bare <a> with no attributes (never an <a href=...>).
+    assert.equal(html.match(/<a[ >]/g)?.length, 1);
+    assert.match(html, /<a>Ada<\/a>/);
+    assert.equal(html.includes('href'), false);
   });
 });
 

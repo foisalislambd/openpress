@@ -1,4 +1,4 @@
-import { BadRequestException, Body, Controller, Post, Req } from '@nestjs/common';
+import { BadRequestException, Body, Controller, Logger, NotFoundException, Post, Req } from '@nestjs/common';
 import { IsObject, IsOptional, IsString } from 'class-validator';
 import { buildSchema, graphql, GraphQLSchema } from 'graphql';
 import { Request } from 'express';
@@ -11,6 +11,8 @@ import { HooksService } from '../hooks/hooks.service';
 import { ExtensionRegistry } from '../extensions/extension-registry';
 import { clampGraphqlValue, compilePluginGraphql } from '../extensions/plugin-graphql';
 import { ACCESS_COOKIE, readCookie } from '../auth/session-cookie';
+import { validateSessionToken } from '../auth/session-token';
+import { graphqlCost } from './graphql-cost';
 
 class GraphqlDto {
   @IsString()
@@ -65,6 +67,7 @@ const CORE_QUERY = `
 
 @Controller('graphql')
 export class GraphqlController {
+  private readonly logger = new Logger('GraphQL');
   constructor(
     private content: ContentService,
     private db: DbService,
@@ -77,6 +80,10 @@ export class GraphqlController {
   async query(@Body() body: GraphqlDto, @Req() req: Request) {
     if (!body.query || body.query.length > 12_000 || braceDepth(body.query) > 8) {
       throw new BadRequestException('Query is empty or too expensive');
+    }
+    const cost = graphqlCost(body.query);
+    if (cost.fields > 60 || cost.aliases > 20 || cost.rootFields > 12) {
+      throw new BadRequestException('Query is too expensive');
     }
     const root = {
       posts: async (args: { page?: number; perPage?: number; search?: string }) => {
@@ -96,7 +103,10 @@ export class GraphqlController {
         };
       },
       post: async (args: { slug: string }) => {
-        const content = await this.content.findBySlug(args.slug, true).catch(() => null);
+        const content = await this.content.findBySlug(args.slug, true).catch((error) => {
+          if (error instanceof NotFoundException) return null;
+          throw error;
+        });
         return content ? mapPost(content) : null;
       },
       media: async (args: { limit?: number }) => {
@@ -110,8 +120,8 @@ export class GraphqlController {
           [limit, currentSiteId()],
         );
       },
-      categories: () => this.db.query('SELECT id, name, slug FROM categories WHERE "siteId" = $1 ORDER BY name', [currentSiteId()]),
-      tags: () => this.db.query('SELECT id, name, slug FROM tags WHERE "siteId" = $1 ORDER BY name', [currentSiteId()]),
+      categories: () => this.db.query('SELECT id, name, slug FROM categories WHERE "siteId" = $1 ORDER BY name LIMIT 200', [currentSiteId()]),
+      tags: () => this.db.query('SELECT id, name, slug FROM tags WHERE "siteId" = $1 ORDER BY name LIMIT 200', [currentSiteId()]),
       comments: (args: { contentId: string }) =>
         this.db.query(
           `SELECT c.id, c.body, c."parentId" AS "parentId", COALESCE(u.name, c."guestName") AS "authorName"
@@ -119,7 +129,9 @@ export class GraphqlController {
            LEFT JOIN users u ON u.id = c."authorId"
            JOIN contents content ON content.id = c."contentId"
            WHERE c."contentId" = $1 AND c.status = 'APPROVED' AND content."siteId" = $2
-           ORDER BY c."createdAt" ASC`,
+             AND content.status = 'PUBLISHED' AND content.visibility = 'PUBLIC'
+           ORDER BY c."createdAt" ASC
+           LIMIT 200`,
           [args.contentId, currentSiteId()],
         ),
     };
@@ -144,7 +156,8 @@ export class GraphqlController {
     const source = `${schemaSource()}\n${compiled.types}\ntype Query { ${CORE_QUERY}\n${compiled.queries.join('\n')} }\n${mutations}`;
     try {
       return buildSchema(source);
-    } catch {
+    } catch (error) {
+      this.logger.error(`Plugin GraphQL schema failed, serving core only: ${String(error)}`);
       return buildSchema(`${schemaSource()}\ntype Query { ${CORE_QUERY} }`);
     }
   }
@@ -153,12 +166,9 @@ export class GraphqlController {
     const header = req.header('authorization') ?? '';
     const bearer = header.startsWith('Bearer ') ? header.slice(7) : '';
     const token = bearer || readCookie(req, ACCESS_COOKIE);
-    if (!token) return null;
-    try {
-      return await this.jwt.verifyAsync(token);
-    } catch {
-      return null;
-    }
+    // Strict: MFA tickets, OAuth state, refresh tokens and revoked
+    // sessions are not a signed-in user.
+    return validateSessionToken({ jwt: this.jwt, db: this.db }, token);
   }
 }
 
@@ -189,3 +199,5 @@ function mapPost(item: { id: string; title: string; slug: string; excerpt?: stri
     type: item.type,
   };
 }
+
+

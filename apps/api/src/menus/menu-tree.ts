@@ -24,9 +24,10 @@ export function nestMenuItems(items: FlatMenuItem[]): MenuNode[] {
       roots.push(node);
     } else parent.children.push(node);
   }
-  const sort = (list: MenuNode[]) => {
+  const sort = (list: MenuNode[], depth = 0) => {
     list.sort((a, b) => a.position - b.position || a.title.localeCompare(b.title));
-    for (const item of list) sort(item.children);
+    if (depth > 20) return;
+    for (const item of list) sort(item.children, depth + 1);
   };
   sort(roots);
   return roots;
@@ -51,6 +52,8 @@ export function menuParentError(items: { id: string; parentId: string | null }[]
 export function safeMenuUrl(value: string) {
   const trimmed = value.trim();
   if (!trimmed || trimmed.length > 2000) return null;
+  if (trimmed.includes('\\')) return null;
+  if (/[\u0000-\u0020\u007f]/.test(trimmed)) return null;
   if (trimmed.startsWith('/') && !trimmed.startsWith('//') && !trimmed.includes('..')) return trimmed;
   try {
     const url = new URL(trimmed);

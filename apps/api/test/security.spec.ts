@@ -2,7 +2,7 @@ import assert from 'node:assert/strict';
 import { describe, it } from 'node:test';
 import { kses } from '../src/html/kses';
 import { detectUpload } from '../src/media/upload-sniff';
-import { assertRuntimeConfig } from '../src/security/runtime-config';
+import { assertRuntimeConfig, corsOrigin, trustProxy } from '../src/security/runtime-config';
 import { isPublicHostname, isPublicIp, requestPublic } from '../src/security/outbound-url';
 import { requiresCsrf } from '../src/auth/csrf-policy';
 import { hashRefreshToken } from '../src/auth/refresh-token';
@@ -62,6 +62,48 @@ describe('production config', () => {
       }),
     );
   });
+
+  it('refuses an http WEB_ORIGIN in production unless explicitly allowed', () => {
+    const base = {
+      NODE_ENV: 'production',
+      JWT_SECRET: 'a'.repeat(32),
+      JWT_REFRESH_SECRET: 'b'.repeat(32),
+      DATABASE_URL: 'postgres://db',
+    };
+    assert.throws(
+      () => assertRuntimeConfig({ ...base, WEB_ORIGIN: 'http://example.com' }),
+      /https/,
+    );
+    assert.throws(
+      () => assertRuntimeConfig({ ...base, WEB_ORIGIN: 'https://example.com,http://other.example' }),
+      /https/,
+    );
+    assert.doesNotThrow(() =>
+      assertRuntimeConfig({ ...base, WEB_ORIGIN: 'http://example.com', ALLOW_HTTP_ORIGIN: 'true' }),
+    );
+    assert.doesNotThrow(() =>
+      assertRuntimeConfig({ ...base, WEB_ORIGIN: 'https://example.com,https://www.example.com' }),
+    );
+  });
+
+  it('never reflects arbitrary CORS origins with credentials in dev', () => {
+    const dev = corsOrigin({ NODE_ENV: 'development' });
+    assert.notEqual(dev, true);
+    assert.ok(Array.isArray(dev) && dev.every((origin) => origin.includes('localhost') || origin.includes('127.0.0.1')));
+    assert.deepEqual(corsOrigin({ NODE_ENV: 'production' }), []);
+    assert.deepEqual(corsOrigin({ WEB_ORIGIN: 'https://a.example, https://b.example' }), [
+      'https://a.example',
+      'https://b.example',
+    ]);
+  });
+
+  it('parses TRUST_PROXY for reverse-proxy deployments', () => {
+    assert.equal(trustProxy({}), false);
+    assert.equal(trustProxy({ TRUST_PROXY: 'false' }), false);
+    assert.equal(trustProxy({ TRUST_PROXY: 'true' }), 1);
+    assert.equal(trustProxy({ TRUST_PROXY: '2' }), 2);
+    assert.deepEqual(trustProxy({ TRUST_PROXY: '10.0.0.0/8, 127.0.0.1' }), ['10.0.0.0/8', '127.0.0.1']);
+  });
 });
 
 describe('uploads and html', () => {
@@ -116,10 +158,12 @@ describe('sessions and code themes', () => {
     assert.match(PUBLISHED_MEDIA_MATCH, /m\."siteId"/);
   });
 
-  it('keeps code themes off in production until an operator opts in', () => {
+  it('keeps code themes off in every environment until an operator opts in', () => {
     assert.equal(codeThemesEnabled({ NODE_ENV: 'production' }), false);
     assert.equal(codeThemesEnabled({ NODE_ENV: 'production', OPENPRESS_CODE_THEMES: '1' }), true);
-    assert.equal(codeThemesEnabled({ NODE_ENV: 'development' }), true);
+    assert.equal(codeThemesEnabled({ NODE_ENV: 'development' }), false);
+    assert.equal(codeThemesEnabled({ NODE_ENV: 'development', OPENPRESS_CODE_THEMES: '1' }), true);
+    assert.equal(codeThemesEnabled({}), false);
     assert.equal(codeThemesEnabled({ NODE_ENV: 'development', OPENPRESS_CODE_THEMES: '0' }), false);
     assert.equal(themeSourceError('const React = require("react"); module.exports = {};'), null);
     assert.match(themeSourceError('process.env.JWT_SECRET') ?? '', /blocked/);

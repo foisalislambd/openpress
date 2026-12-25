@@ -16,7 +16,8 @@ function recentNames() {
   try {
     const parsed = JSON.parse(localStorage.getItem(RECENT) ?? '[]');
     return Array.isArray(parsed) ? parsed.filter((item) => typeof item === 'string') : [];
-  } catch {
+  } catch (err) {
+    console.error('Failed to read recent blocks', err);
     return [];
   }
 }
@@ -26,6 +27,7 @@ export function Inserter({ onInsert }: { onInsert: (type: string) => void }) {
   const [tab, setTab] = useState<'blocks' | 'patterns'>('blocks');
   const [category, setCategory] = useState('all');
   const [patterns, setPatterns] = useState<{ id: string; title: string; content: unknown[] }[]>([]);
+  const [patternsError, setPatternsError] = useState('');
   const blocks = getBlockTypes().filter((block) => block.inserter);
   const recent = recentNames()
     .map((name) => blocks.find((block) => block.name === name))
@@ -39,8 +41,15 @@ export function Inserter({ onInsert }: { onInsert: (type: string) => void }) {
   useEffect(() => {
     if (tab !== 'patterns') return;
     api<{ id: string; title: string; content: unknown[] }[]>('/modeling/patterns')
-      .then(setPatterns)
-      .catch(() => setPatterns([]));
+      .then((next) => {
+        setPatterns(next);
+        setPatternsError('');
+      })
+      .catch((err: unknown) => {
+        console.error('Failed to load patterns', err);
+        setPatterns([]);
+        setPatternsError('Could not load saved patterns.');
+      });
   }, [tab]);
 
   return (
@@ -58,7 +67,13 @@ export function Inserter({ onInsert }: { onInsert: (type: string) => void }) {
                 {pattern.title}
               </button>
             ))}
-            {patterns.length === 0 ? <p>No saved patterns yet.</p> : null}
+            {patternsError ? (
+              <p role="alert" style={{ color: '#b32d2e' }}>
+                {patternsError}
+              </p>
+            ) : patterns.length === 0 ? (
+              <p>No saved patterns yet.</p>
+            ) : null}
           </div>
         ) : (
           <>

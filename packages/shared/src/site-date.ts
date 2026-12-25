@@ -18,6 +18,7 @@ export interface SiteDateOptions {
   timeFormat?: string;
   timeZone?: string;
   weekStartsOn?: string | number;
+  locale?: string;
 }
 
 /** Formats a timestamp with the General settings the public site actually reads. */
@@ -26,7 +27,9 @@ export function formatSiteDate(value?: string | null, options: SiteDateOptions =
   const date = new Date(value);
   if (Number.isNaN(date.getTime())) return '';
   const zone = options.timeZone && isTimeZone(options.timeZone) ? options.timeZone : 'UTC';
-  const parts = new Intl.DateTimeFormat('en-US', {
+  const locale = options.locale && isLocale(options.locale) ? options.locale : 'en-US';
+  const parts = new Intl.DateTimeFormat(locale, {
+    numberingSystem: 'latn',
     timeZone: zone,
     year: 'numeric',
     month: '2-digit',
@@ -42,7 +45,10 @@ export function formatSiteDate(value?: string | null, options: SiteDateOptions =
   const day = Number(read('day'));
   const hour = Number(read('hour'));
   const minute = read('minute').padStart(2, '0');
-  const monthName = MONTHS[month - 1] ?? '';
+  const monthName =
+    new Intl.DateTimeFormat(locale, { timeZone: zone, month: 'long' }).format(date) ||
+    MONTHS[month - 1] ||
+    '';
   const dateText = formatDatePart(options.dateFormat || 'F j, Y', { year, month, day, monthName });
   const timeText = formatTimePart(options.timeFormat || 'g:i a', hour, minute);
   return `${dateText} at ${timeText}`;
@@ -77,6 +83,15 @@ function formatTimePart(format: string, hour: number, minute: string) {
 function isTimeZone(zone: string) {
   try {
     Intl.DateTimeFormat('en-US', { timeZone: zone }).format();
+    return true;
+  } catch {
+    return false;
+  }
+}
+
+function isLocale(locale: string) {
+  try {
+    Intl.DateTimeFormat(locale).format();
     return true;
   } catch {
     return false;

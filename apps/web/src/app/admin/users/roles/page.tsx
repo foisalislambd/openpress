@@ -49,16 +49,21 @@ export default function RolesPage() {
 
   async function save(role: RoleRow, capabilities: string[]) {
     setError('');
-    await api(`/roles/${role.slug}`, { method: 'PATCH', body: JSON.stringify({ capabilities }) });
-    setMessage(`${role.label} updated.`);
-    load();
+    setMessage('');
+    try {
+      await api(`/roles/${encodeURIComponent(role.slug)}`, { method: 'PATCH', body: JSON.stringify({ capabilities }) });
+      setMessage(`${role.label} updated.`);
+      load();
+    } catch (err) {
+      setError(err instanceof Error ? err.message : 'Could not update the role');
+    }
   }
 
   async function remove(role: RoleRow) {
     if (!confirm(`Delete the ${role.label} role?`)) return;
     setError('');
     try {
-      await api(`/roles/${role.slug}`, { method: 'DELETE' });
+      await api(`/roles/${encodeURIComponent(role.slug)}`, { method: 'DELETE' });
       setMessage('Role deleted.');
       load();
     } catch (err) {
@@ -86,8 +91,8 @@ export default function RolesPage() {
       <form onSubmit={create} className="op-postbox mt-4 p-3">
         <h2 className="mb-2">Add role</h2>
         <div className="mb-2 flex gap-2">
-          <Input placeholder="Label" value={label} onChange={(e) => setLabel(e.target.value)} />
-          <Input placeholder="SLUG" value={slug} onChange={(e) => setSlug(e.target.value.toUpperCase())} />
+          <Input aria-label="Role label" placeholder="Label" value={label} onChange={(e) => setLabel(e.target.value)} />
+          <Input aria-label="Role slug" placeholder="SLUG" value={slug} onChange={(e) => setSlug(e.target.value.toUpperCase())} />
         </div>
         <CapChecks catalog={catalog} selected={selected} onChange={setSelected} />
         <p className="mt-3">

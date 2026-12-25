@@ -1,10 +1,10 @@
 import { Body, Controller, Delete, Get, Param, Patch, Post, Query, Req, Res, UnauthorizedException, UseGuards } from '@nestjs/common';
-import { IsArray, IsObject, IsOptional, IsString, MaxLength, MinLength } from 'class-validator';
+import { ArrayMaxSize, IsArray, IsInt, IsObject, IsOptional, IsString, Max, MaxLength, Min, MinLength } from 'class-validator';
 import { Throttle } from '@nestjs/throttler';
 import { Request, Response } from 'express';
 import type { AuthenticationResponseJSON, RegistrationResponseJSON } from '@simplewebauthn/server';
 import { AuthService } from './auth.service';
-import { LoginDto, RefreshDto, RegisterDto } from './auth.dto';
+import { ForgotPasswordDto, LoginDto, RefreshDto, RegisterDto, ResetPasswordDto } from './auth.dto';
 import { ApiKeyService } from './api-key.service';
 import { AppPasswordService } from './app-password.service';
 import { JwtAuthGuard } from './jwt-auth.guard';
@@ -13,11 +13,14 @@ import { JwtPayload } from './jwt.strategy';
 import { SecurityService } from './security.service';
 import {
   ACCESS_COOKIE,
+  OAUTH_STATE_COOKIE,
+  clearOAuthStateCookie,
   clearSessionCookies,
   ensureCsrfCookie,
   readCookie,
   REFRESH_COOKIE,
   wantsCookieSession,
+  writeOAuthStateCookie,
   writeSessionCookies,
 } from './session-cookie';
 
@@ -25,39 +28,74 @@ class UpdateProfileDto {
   @IsOptional()
   @IsString()
   @MinLength(2)
+  @MaxLength(80)
   name?: string;
 
   @IsOptional()
   @IsString()
+  @MaxLength(1000)
   bio?: string;
 
   @IsOptional()
   @IsString()
   @MinLength(8)
+  @MaxLength(256)
   password?: string;
+
+  /** Required when password is present (or send an authenticator code). */
+  @IsOptional()
+  @IsString()
+  @MaxLength(256)
+  currentPassword?: string;
+
+  @IsOptional()
+  @IsString()
+  @MaxLength(16)
+  code?: string;
 }
 
-class AppPasswordDto {
+class StepUpBodyDto {
+  @IsOptional()
+  @IsString()
+  @MaxLength(256)
+  currentPassword?: string;
+
+  @IsOptional()
+  @IsString()
+  @MaxLength(16)
+  code?: string;
+}
+
+class AppPasswordDto extends StepUpBodyDto {
   @IsString()
   @MinLength(1)
   @MaxLength(80)
   name: string;
+
+  @IsOptional()
+  @IsInt()
+  @Min(1)
+  @Max(365)
+  expiresInDays?: number;
 }
 
 class MfaDto {
   @IsString()
+  @MaxLength(4096)
   ticket!: string;
 
   @IsString()
+  @MaxLength(16)
   code!: string;
 }
 
 class CodeDto {
   @IsString()
+  @MaxLength(16)
   code!: string;
 }
 
-class ApiKeyDto {
+class ApiKeyDto extends StepUpBodyDto {
   @IsString()
   @MinLength(1)
   @MaxLength(80)
@@ -65,11 +103,21 @@ class ApiKeyDto {
 
   @IsOptional()
   @IsArray()
+  @ArrayMaxSize(10)
+  @IsString({ each: true })
+  @MaxLength(32, { each: true })
   scopes?: string[];
+
+  @IsOptional()
+  @IsInt()
+  @Min(1)
+  @Max(365)
+  expiresInDays?: number;
 }
 
 class ExchangeDto {
   @IsString()
+  @MaxLength(256)
   code!: string;
 }
 
@@ -81,6 +129,7 @@ class PasskeyDto {
 class PasskeyLoginOptionsDto {
   @IsOptional()
   @IsString()
+  @MaxLength(254)
   email?: string;
 }
 
@@ -116,7 +165,7 @@ export class AuthController {
   @Post('register')
   @Throttle({ default: { ttl: 60_000, limit: 10 } })
   register(@Body() dto: RegisterDto, @Req() req: Request, @Res({ passthrough: true }) res: Response) {
-    return this.respond(req, res, this.auth.register(dto));
+    return this.respond(req, res, this.auth.register(dto, meta(req)));
   }
 
   @Post('login')
@@ -135,6 +184,18 @@ export class AuthController {
     );
   }
 
+  @Post('password/forgot')
+  @Throttle({ default: { ttl: 60_000, limit: 5 } })
+  forgotPassword(@Body() dto: ForgotPasswordDto) {
+    return this.auth.forgotPassword(dto.email);
+  }
+
+  @Post('password/reset')
+  @Throttle({ default: { ttl: 60_000, limit: 10 } })
+  resetPassword(@Body() dto: ResetPasswordDto) {
+    return this.auth.resetPassword(dto.token, dto.password);
+  }
+
   @Post('refresh')
   @Throttle({ default: { ttl: 60_000, limit: 20 } })
   refresh(@Body() dto: RefreshDto, @Req() req: Request, @Res({ passthrough: true }) res: Response) {
@@ -149,18 +210,48 @@ export class AuthController {
   }
 
   @Get('oauth/:provider/start')
-  startOAuth(@Param('provider') provider: string) {
-    return this.security.beginOAuth(provider === 'github' ? 'github' : 'google');
+  @Throttle({ default: { ttl: 60_000, limit: 20 } })
+  async startOAuth(@Param('provider') provider: string, @Res({ passthrough: true }) res: Response) {
+    const result = await this.security.beginOAuth(provider === 'github' ? 'github' : 'google');
+    writeOAuthStateCookie(res, result.nonce);
+    return { url: result.url };
+  }
+
+  /** Link a provider to the signed-in account (privileged accounts
+   * must link this way; email matching never attaches to them). */
+  @Post('oauth/:provider/link')
+  @UseGuards(JwtAuthGuard)
+  @Throttle({ default: { ttl: 60_000, limit: 20 } })
+  async linkOAuth(
+    @Param('provider') provider: string,
+    @CurrentUser() user: JwtPayload,
+    @Res({ passthrough: true }) res: Response,
+  ) {
+    const result = await this.security.beginOAuth(
+      provider === 'github' ? 'github' : 'google',
+      user.sub,
+    );
+    writeOAuthStateCookie(res, result.nonce);
+    return { url: result.url };
   }
 
   @Get('oauth/:provider/callback')
+  @Throttle({ default: { ttl: 60_000, limit: 20 } })
   async oauthCallback(
     @Param('provider') provider: string,
     @Query('code') code: string,
     @Query('state') state: string,
+    @Req() req: Request,
     @Res() res: Response,
   ) {
-    const result = await this.security.finishOAuth(provider === 'github' ? 'github' : 'google', code, state);
+    const result = await this.security.finishOAuth(
+      provider === 'github' ? 'github' : 'google',
+      code,
+      state,
+      readCookie(req, OAUTH_STATE_COOKIE),
+      meta(req),
+    );
+    clearOAuthStateCookie(res);
     res.redirect(result.redirect);
   }
 
@@ -172,7 +263,8 @@ export class AuthController {
 
   @Post('totp/setup')
   @UseGuards(JwtAuthGuard)
-  totpSetup(@CurrentUser() user: JwtPayload) {
+  async totpSetup(@CurrentUser() user: JwtPayload, @Body() dto: StepUpBodyDto) {
+    await this.security.assertStepUp(user.sub, dto ?? {});
     return this.security.setupTotp(user.sub, user.email);
   }
 
@@ -184,14 +276,15 @@ export class AuthController {
 
   @Delete('totp')
   @UseGuards(JwtAuthGuard)
-  totpDisable(@CurrentUser() user: JwtPayload) {
+  async totpDisable(@CurrentUser() user: JwtPayload, @Body() dto: StepUpBodyDto) {
+    await this.security.assertStepUp(user.sub, dto ?? {});
     return this.security.disableTotp(user.sub);
   }
 
   @Get('sessions')
   @UseGuards(JwtAuthGuard)
   sessions(@CurrentUser() user: JwtPayload) {
-    return this.security.listSessions(user.sub);
+    return this.security.listSessions(user.sub, user.sid);
   }
 
   @Delete('sessions/:id')
@@ -200,9 +293,27 @@ export class AuthController {
     return this.security.revokeSession(user.sub, id);
   }
 
+  @Get('passkeys')
+  @UseGuards(JwtAuthGuard)
+  passkeyList(@CurrentUser() user: JwtPayload) {
+    return this.security.listPasskeys(user.sub);
+  }
+
+  @Delete('passkeys/:id')
+  @UseGuards(JwtAuthGuard)
+  async passkeyRemove(
+    @CurrentUser() user: JwtPayload,
+    @Param('id') id: string,
+    @Body() dto: StepUpBodyDto,
+  ) {
+    await this.security.assertStepUp(user.sub, dto ?? {});
+    return this.security.deletePasskey(user.sub, id);
+  }
+
   @Post('passkeys/register/options')
   @UseGuards(JwtAuthGuard)
-  passkeyOptions(@CurrentUser() user: JwtPayload) {
+  async passkeyOptions(@CurrentUser() user: JwtPayload, @Body() dto: StepUpBodyDto) {
+    await this.security.assertStepUp(user.sub, dto ?? {});
     return this.security.registrationOptions(user.sub, user.email);
   }
 
@@ -213,6 +324,7 @@ export class AuthController {
   }
 
   @Post('passkeys/login/options')
+  @Throttle({ default: { ttl: 60_000, limit: 10 } })
   passkeyLoginOptions(@Body() body: PasskeyLoginOptionsDto) {
     return this.security.loginOptions(body.email);
   }
@@ -231,8 +343,9 @@ export class AuthController {
 
   @Post('api-keys')
   @UseGuards(JwtAuthGuard)
-  apiKeyCreate(@CurrentUser() user: JwtPayload, @Body() dto: ApiKeyDto) {
-    return this.apiKeys.create(user.sub, dto.name, dto.scopes);
+  async apiKeyCreate(@CurrentUser() user: JwtPayload, @Body() dto: ApiKeyDto) {
+    await this.security.assertStepUp(user.sub, dto);
+    return this.apiKeys.create(user.sub, dto.name, dto.scopes, dto.expiresInDays);
   }
 
   @Delete('api-keys/:id')
@@ -249,8 +362,15 @@ export class AuthController {
 
   @Patch('profile')
   @UseGuards(JwtAuthGuard)
-  updateProfile(@CurrentUser() user: { sub: string }, @Body() dto: UpdateProfileDto) {
-    return this.auth.updateProfile(user.sub, dto);
+  async updateProfile(@CurrentUser() user: JwtPayload, @Body() dto: UpdateProfileDto) {
+    if (dto.password) {
+      await this.security.assertStepUp(user.sub, dto);
+    }
+    return this.auth.updateProfile(
+      user.sub,
+      { name: dto.name, bio: dto.bio, password: dto.password },
+      { currentSessionId: user.sid },
+    );
   }
 
   @Get('application-passwords')
@@ -261,8 +381,9 @@ export class AuthController {
 
   @Post('application-passwords')
   @UseGuards(JwtAuthGuard)
-  appPasswordCreate(@CurrentUser() user: { sub: string }, @Body() dto: AppPasswordDto) {
-    return this.appPasswords.create(user.sub, dto.name);
+  async appPasswordCreate(@CurrentUser() user: JwtPayload, @Body() dto: AppPasswordDto) {
+    await this.security.assertStepUp(user.sub, dto);
+    return this.appPasswords.create(user.sub, dto.name, dto.expiresInDays);
   }
 
   @Delete('application-passwords/:id')

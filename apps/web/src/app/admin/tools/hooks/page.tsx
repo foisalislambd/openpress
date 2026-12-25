@@ -73,6 +73,7 @@ export default function HooksPage() {
       <h2 className="mb-2">Actions and filters</h2>
       <p className="mb-2">
         <input
+          aria-label="Search hooks"
           className="border border-[#8c8f94] px-2 py-1"
           placeholder="Search hooks"
           value={query}

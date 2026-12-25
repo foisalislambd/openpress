@@ -23,8 +23,12 @@ export default function NetworkPage() {
 
   function load() {
     api<Site[]>('/sites').then(setSites).catch((err) => setError(err instanceof Error ? err.message : 'Could not load sites'));
-    api<NetworkUser[]>('/network/users').then(setUsers).catch(() => {});
-    api<NetworkSettings>('/network/settings').then(setSettings).catch(() => {});
+    api<NetworkUser[]>('/network/users')
+      .then(setUsers)
+      .catch((err) => setError(err instanceof Error ? err.message : 'Could not load network users'));
+    api<NetworkSettings>('/network/settings')
+      .then(setSettings)
+      .catch((err) => setError(err instanceof Error ? err.message : 'Could not load network settings'));
   }
 
   useEffect(() => {
@@ -47,7 +51,7 @@ export default function NetworkPage() {
   }
 
   async function setStatus(site: Site, status: 'public' | 'archived') {
-    await api(`/sites/${site.id}`, { method: 'PATCH', body: JSON.stringify({ status }) });
+    await api(`/sites/${encodeURIComponent(site.id)}`, { method: 'PATCH', body: JSON.stringify({ status }) });
     setMessage(status === 'public' ? 'Site activated.' : 'Site deactivated.');
     load();
   }
@@ -86,9 +90,10 @@ export default function NetworkPage() {
                 <td>
                   <input
                     type="checkbox"
+                    aria-label={`Network admin for ${person.name}`}
                     checked={person.networkAdmin}
                     onChange={(event) => {
-                      api(`/network/users/${person.id}`, { method: 'PUT', body: JSON.stringify({ networkAdmin: event.target.checked }) })
+                      api(`/network/users/${encodeURIComponent(person.id)}`, { method: 'PUT', body: JSON.stringify({ networkAdmin: event.target.checked }) })
                         .then(load)
                         .catch((err) => setError(err instanceof Error ? err.message : 'Could not update the user'));
                     }}
@@ -125,7 +130,7 @@ export default function NetworkPage() {
                         className="is-delete"
                         onClick={() => {
                           if (!window.confirm(`Delete ${site.name}? Its content is removed.`)) return;
-                          api(`/sites/${site.id}`, { method: 'DELETE' }).then(() => { setMessage('Site deleted.'); load(); }).catch((err) => setError(err instanceof Error ? err.message : 'Could not delete'));
+                          api(`/sites/${encodeURIComponent(site.id)}`, { method: 'DELETE' }).then(() => { setMessage('Site deleted.'); load(); }).catch((err) => setError(err instanceof Error ? err.message : 'Could not delete'));
                         }}
                       >
                         Delete

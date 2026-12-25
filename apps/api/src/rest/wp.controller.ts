@@ -1,13 +1,14 @@
 import { Controller, Get, Headers, Param, Query, Req } from '@nestjs/common';
 import { JwtService } from '@nestjs/jwt';
 import { Request } from 'express';
-import { can } from '../auth/capabilities';
 import { ApiKeyService } from '../auth/api-key.service';
-import { JwtPayload } from '../auth/jwt.strategy';
 import { scopeAllows } from '../cms/publishing';
 import { ACCESS_COOKIE, readCookie } from '../auth/session-cookie';
 import { DbService } from '../db/db.service';
 import { WpService } from './wp.service';
+import { CapabilitiesService } from '../auth/capabilities.service';
+import { validateSessionToken } from '../auth/session-token';
+import { ContentViewer } from '../content/content-access';
 
 @Controller('wp/v2')
 export class WpController {
@@ -16,6 +17,7 @@ export class WpController {
     private jwt: JwtService,
     private keys: ApiKeyService,
     private db: DbService,
+    private caps: CapabilitiesService,
   ) {}
 
   @Get('posts')
@@ -27,8 +29,10 @@ export class WpController {
     @Query('_embed') embed?: string,
     @Headers('authorization') authorization?: string,
   ) {
-    const publicOnly = !(await this.trusted(authorization));
-    return this.wp.posts({ page, per_page: perPage, search, status }, embed != null, publicOnly).then((result) => result.items);
+    const viewer = await this.viewer(authorization);
+    return this.wp
+      .posts({ page, per_page: perPage, search, status }, embed != null, !viewer, viewer ?? undefined)
+      .then((result) => result.items);
   }
 
   @Get('posts/:id')
@@ -55,7 +59,7 @@ export class WpController {
   ) {
     const cookie = readCookie(req, ACCESS_COOKIE);
     const header = authorization || (cookie ? `Bearer ${cookie}` : undefined);
-    return this.wp.media(page, perPage, !(await this.trusted(header)));
+    return this.wp.media(page, perPage, !(await this.canUpload(header)));
   }
 
   @Get('categories')
@@ -96,27 +100,32 @@ export class WpController {
     };
   }
 
-  private async trusted(authorization?: string) {
-    if (!authorization?.toLowerCase().startsWith('bearer ')) return false;
+  /** Authenticated library viewer, capabilities read from the DB (never the JWT role claim). */
+  private async viewer(authorization?: string): Promise<ContentViewer | null> {
+    const userId = await this.identity(authorization);
+    if (!userId) return null;
+    if (!(await this.caps.allowsAny(userId, ['edit_posts', 'edit_pages']))) return null;
+    const [editOthers, editPages] = await Promise.all([
+      this.caps.allows(userId, 'edit_others_posts'),
+      this.caps.allows(userId, 'edit_pages'),
+    ]);
+    return { userId, editOthers, editPages };
+  }
+
+  private async canUpload(authorization?: string) {
+    const userId = await this.identity(authorization);
+    return Boolean(userId && (await this.caps.allows(userId, 'upload_files')));
+  }
+
+  private async identity(authorization?: string): Promise<string | null> {
+    if (!authorization?.toLowerCase().startsWith('bearer ')) return null;
     const token = authorization.slice(7).trim();
     if (token.startsWith('opk_')) {
       const user = await this.keys.authenticate(authorization);
-      return Boolean(
-        user && can(user.role, 'edit_posts') && scopeAllows(user.scopes, 'GET', '/api/content'),
-      );
+      return user && scopeAllows(user.scopes, 'GET', '/api/content') ? user.sub : null;
     }
-    try {
-      const payload = this.jwt.verify<JwtPayload>(token);
-      if (payload.purpose && payload.purpose !== 'access') return false;
-      if (!can(payload.role, 'edit_posts')) return false;
-      if (!payload.sid) return true;
-      const session = await this.db.one<{ id: string }>(
-        'SELECT id FROM user_sessions WHERE id = $1 AND "userId" = $2 AND "revokedAt" IS NULL',
-        [payload.sid, payload.sub],
-      );
-      return Boolean(session);
-    } catch {
-      return false;
-    }
+    const payload = await validateSessionToken({ jwt: this.jwt, db: this.db }, token);
+    return payload?.sub ?? null;
   }
+
 }

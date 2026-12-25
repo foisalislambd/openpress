@@ -9,6 +9,7 @@ import { currentSiteId } from '../sites/site-context';
 
 @Injectable()
 export class RewriteService {
+  private cache: { siteId: string; at: number; rules: RewriteRule[] } | null = null;
   constructor(
     private db: DbService,
     private settings: SettingsService,
@@ -16,9 +17,15 @@ export class RewriteService {
   ) {}
 
   async rules() {
+    const siteId = currentSiteId();
+    if (this.cache && this.cache.siteId === siteId && Date.now() - this.cache.at < 30_000) {
+      return this.cache.rules;
+    }
     const custom = await this.custom();
     const core = await this.coreRule();
-    return [...(core ? [core] : []), ...this.registry.rewritesFor(), ...custom];
+    const rules = [...(core ? [core] : []), ...this.registry.rewritesFor(), ...custom].slice(0, 200);
+    this.cache = { siteId, at: Date.now(), rules };
+    return rules;
   }
 
   async conflicts() {
@@ -51,6 +58,7 @@ export class RewriteService {
       `INSERT INTO rewrite_rules (id, pattern, query, source, priority, "siteId") VALUES ($1, $2, $3::jsonb, 'custom', $4, $5)`,
       [rule.id, rule.pattern, JSON.stringify(rule.query), rule.priority, currentSiteId()],
     );
+    this.cache = null;
     return rule;
   }
 
@@ -60,6 +68,7 @@ export class RewriteService {
       [id, currentSiteId()],
     );
     if (!removed) throw new NotFoundException('Rewrite rule not found');
+    this.cache = null;
     return removed;
   }
 
@@ -89,7 +98,13 @@ function cleanQuery(query: Record<string, string>) {
     if (typeof value !== 'string' || value.length > 300) continue;
     next[key] = value;
   }
-  if (next.rewriteTo && (!next.rewriteTo.startsWith('/') || next.rewriteTo.startsWith('//') || next.rewriteTo.includes('..'))) {
+  if (
+    next.rewriteTo &&
+    (!next.rewriteTo.startsWith('/') ||
+      next.rewriteTo.startsWith('//') ||
+      next.rewriteTo.includes('..') ||
+      next.rewriteTo.includes('\\'))
+  ) {
     delete next.rewriteTo;
   }
   return next;

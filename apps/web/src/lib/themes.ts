@@ -15,7 +15,7 @@ const builtInThemes: Record<string, ThemeDefinition> = {
 export async function resolveTheme(id: string): Promise<ThemeDefinition> {
   if (builtInThemes[id]) return builtInThemes[id];
   try {
-    const res = await fetch(`${API_URL}/api/themes/installed/${id}`, {
+    const res = await fetch(`${API_URL}/api/themes/installed/${encodeURIComponent(id)}`, {
       next: { revalidate: 10 },
     });
     if (res.ok) {
@@ -41,8 +41,8 @@ export async function resolveTheme(id: string): Promise<ThemeDefinition> {
         return buildRuntimeTheme(manifest as RuntimeThemeManifest);
       }
     }
-  } catch {
-    // fall through to default
+  } catch (err) {
+    console.error(`Failed to resolve theme "${id}"; using the default theme.`, err);
   }
   return defaultTheme;
 }

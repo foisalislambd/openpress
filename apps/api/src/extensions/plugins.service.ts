@@ -6,28 +6,70 @@ import {
   OnModuleInit,
 } from '@nestjs/common';
 import AdmZip from 'adm-zip';
-import { cpSync, existsSync, mkdirSync, readdirSync, readFileSync, rmSync } from 'fs';
-import { randomUUID } from 'crypto';
+import {
+  cpSync,
+  existsSync,
+  lstatSync,
+  mkdirSync,
+  readdirSync,
+  readFileSync,
+  renameSync,
+  rmSync,
+  statSync,
+  writeFileSync,
+} from 'fs';
+import { randomBytes, randomUUID } from 'crypto';
 import { tmpdir } from 'os';
-import { join, resolve } from 'path';
-import { composeIsolatedDocument, resolvePluginFile } from './isolated-app';
+import { join, resolve, sep } from 'path';
+import { composeIsolatedDocument, isPluginPath, resolvePluginFile } from './isolated-app';
 import { DbService } from '../db/db.service';
 import { HooksService } from '../hooks/hooks.service';
 import { ExtensionRegistry } from './extension-registry';
 import { hashPackageFiles, SIGNATURE_FILE, verifyPackageHash, compareVersions, PackageSignature } from './package-signature';
+import {
+  MAX_PLUGIN_HISTORY,
+  MAX_PLUGIN_MANIFEST_BYTES,
+  manifestsDeepEqual,
+  normalizeZipEntryName,
+  sortPluginHistoryNewestFirst,
+  validatePluginZipEntries,
+} from './plugin-package';
 import { requestPublic } from '../security/outbound-url';
 import { hostAllowed, PluginRegistration, SandboxHandle, startPluginSandbox } from './sandbox/plugin-sandbox';
-import { parseVersion, PluginManifest, PluginPermission, validatePluginManifest } from './plugin-manifest';
+import {
+  isReservedPluginId,
+  PluginManifest,
+  validatePluginManifest,
+} from './plugin-manifest';
 import { pluginActivationOrder } from './plugin-order';
 import { CoreRegistry, optionType } from '../core/core-registry';
 import { TransientsService } from '../sites/transients.service';
 import { CronService } from '../cron/cron.service';
-import { collectionFromRegistration, handlePluginCall, NOT_HANDLED } from './plugin-calls';
+import {
+  CORE_CAPABILITY_NAMES,
+  PLUGIN_OWNER_META_KEY,
+  assertPluginCallAllowed,
+  clampPluginPriority,
+  collectionFromRegistration,
+  handlePluginCall,
+  pluginAuthorId,
+  pluginOwnsContent,
+  pluginRegistrationPermission,
+  rewritePatternError,
+  sensitiveHookPermission,
+  NOT_HANDLED,
+} from './plugin-calls';
+import { parseGraphqlField, parseGraphqlType } from './plugin-graphql';
 import { kses } from '../html/kses';
 import { isUndefinedTable } from '../db/errors';
 import { currentSiteId } from '../sites/site-context';
 
 export type { PluginManifest };
+export {
+  validatePluginZipEntries,
+  manifestsDeepEqual,
+  sortPluginHistoryNewestFirst,
+} from './plugin-package';
 
 interface LoadedPlugin {
   manifest: PluginManifest;
@@ -44,11 +86,23 @@ interface StagedPlugin {
   hash: string;
   signatureStatus: 'trusted' | 'unsigned' | 'invalid';
   createdAt: number;
+  /** Stage tokens are bound to the admin and site that staged them. */
+  userId: string;
+  siteId: string;
+}
+
+export interface PluginActor {
+  userId: string;
+  siteId: string;
 }
 
 const PLUGINS_DIR = resolve(process.cwd(), 'plugins');
 const ENABLED_KEY = 'enabledPlugins';
-const ID_RE = /^[a-z0-9][a-z0-9-_]*$/;
+const ID_RE = /^[a-z0-9][a-z0-9-_]{0,63}$/;
+const STAGE_TTL_MS = 15 * 60 * 1000;
+const MAX_STAGED = 20;
+const MAX_STORAGE_VALUE_BYTES = 64 * 1024;
+const MAX_TRANSIENT_VALUE_BYTES = 64 * 1024;
 
 @Injectable()
 export class PluginsService implements OnModuleInit {
@@ -56,6 +110,11 @@ export class PluginsService implements OnModuleInit {
   private loaded = new Map<string, LoadedPlugin>();
   private errors = new Map<string, string>();
   private staged = new Map<string, StagedPlugin>();
+  /** Per-plugin install/rollback/toggle mutex (single process). */
+  private operations = new Set<string>();
+  /** Sliding-window rate budgets keyed by plugin + bucket. */
+  private rateWindows = new Map<string, number[]>();
+  private sweepTimer: NodeJS.Timeout | null = null;
 
   constructor(
     private db: DbService,
@@ -68,10 +127,20 @@ export class PluginsService implements OnModuleInit {
 
   async onModuleInit() {
     if (!existsSync(PLUGINS_DIR)) mkdirSync(PLUGINS_DIR, { recursive: true });
+    this.sweepStaged();
+    if (!this.sweepTimer) {
+      this.sweepTimer = setInterval(() => this.sweepStaged(), 5 * 60 * 1000);
+      this.sweepTimer.unref?.();
+    }
     const enabled = new Set(await this.enabledIds());
     const nodes = this.installedIds().map((id) => {
-      const manifest = this.readManifest(join(PLUGINS_DIR, id));
-      return { id, dependencies: manifest.dependencies ?? [], enabled: enabled.has(id) };
+      let dependencies: string[] = [];
+      try {
+        dependencies = this.readManifest(join(PLUGINS_DIR, id)).dependencies ?? [];
+      } catch (error) {
+        this.errors.set(id, error instanceof Error ? error.message : String(error));
+      }
+      return { id, dependencies, enabled: enabled.has(id) };
     });
     const plan = pluginActivationOrder(nodes);
     for (const error of plan.errors) this.logger.error(error);
@@ -95,7 +164,28 @@ export class PluginsService implements OnModuleInit {
   async list() {
     const enabled = await this.enabledIds();
     return this.installedIds().map((id) => {
-      const manifest = this.readManifest(join(PLUGINS_DIR, id));
+      let manifest: PluginManifest;
+      try {
+        manifest = this.readManifest(join(PLUGINS_DIR, id));
+        this.validateManifest(manifest);
+        if (manifest.id !== id) throw new Error(`Manifest id "${manifest.id}" does not match directory "${id}"`);
+      } catch (error) {
+        const message = error instanceof Error ? error.message : String(error);
+        return {
+          id,
+          name: id,
+          version: '',
+          main: '',
+          enabled: enabled.includes(id),
+          loaded: false,
+          permissions: [],
+          requires: {},
+          allowedHosts: [],
+          sandbox: true,
+          canRollback: this.historyNames(id).length > 0,
+          error: message,
+        };
+      }
       return {
         ...manifest,
         id,
@@ -105,9 +195,7 @@ export class PluginsService implements OnModuleInit {
         requires: manifest.requires ?? {},
         allowedHosts: manifest.allowedHosts ?? [],
         sandbox: true,
-        canRollback:
-          existsSync(join(PLUGINS_DIR, '.history', id)) &&
-          readdirSync(join(PLUGINS_DIR, '.history', id)).length > 0,
+        canRollback: this.historyNames(id).length > 0,
         error: this.errors.get(id) ?? null,
       };
     });
@@ -146,75 +234,324 @@ export class PluginsService implements OnModuleInit {
     return { plugins: [...plugins, ...failed] };
   }
 
-  async stage(file: Express.Multer.File) {
+  async stage(file: Express.Multer.File, actor?: PluginActor) {
     if (!file?.buffer && !file?.path) throw new BadRequestException('No file uploaded');
-    const zip = new AdmZip(file.buffer ?? file.path);
+    this.sweepStaged();
+    if (this.staged.size >= MAX_STAGED) {
+      throw new BadRequestException('Too many staged plugin uploads; commit or wait for them to expire');
+    }
+    let zip: AdmZip;
+    try {
+      zip = new AdmZip(file.buffer ?? file.path);
+    } catch {
+      throw new BadRequestException('Uploaded file is not a readable zip');
+    }
+    // Zip-bomb / duplicate-entry / traversal checks run on the central
+    // directory before a single byte is extracted.
+    const zipError = validatePluginZipEntries(zip.getEntries());
+    if (zipError) throw new BadRequestException(zipError);
     const { manifest, rootPrefix } = this.findManifestInZip(zip, 'plugin.json');
     this.validateManifest(manifest);
     const token = randomUUID();
     const dest = join(tmpdir(), 'openpress-stage', token);
-    this.extract(zip, rootPrefix, dest);
-    if (!existsSync(join(dest, manifest.main))) {
+    try {
+      this.extract(zip, rootPrefix, dest);
+      // The manifest on disk must be exactly the one that will be reviewed:
+      // re-read it after extraction and require deep equality.
+      const onDisk = this.readManifest(dest);
+      if (!manifestsDeepEqual(onDisk, manifest)) {
+        throw new BadRequestException('Extracted plugin.json does not match the reviewed manifest');
+      }
+      if (!existsSync(join(dest, manifest.main))) {
+        throw new BadRequestException(`Plugin main file "${manifest.main}" not found in zip`);
+      }
+      const files = this.packageFiles(dest);
+      const hash = hashPackageFiles(files);
+      const signatureStatus = await this.signatureStatus(dest, hash);
+      if (signatureStatus === 'invalid') {
+        throw new BadRequestException('Package signature does not match a trusted key');
+      }
+      this.staged.set(token, {
+        dir: dest,
+        manifest,
+        hash,
+        signatureStatus,
+        createdAt: Date.now(),
+        userId: actor?.userId ?? '',
+        siteId: actor?.siteId ?? currentSiteId(),
+      });
+      return {
+        token,
+        manifest,
+        hash,
+        signatureStatus,
+        permissions: manifest.permissions ?? [],
+        allowedHosts: manifest.allowedHosts ?? [],
+        allowedPorts: manifest.allowedPorts ?? [],
+        requires: manifest.requires ?? {},
+      };
+    } catch (error) {
       rmSync(dest, { recursive: true, force: true });
-      throw new BadRequestException(`Plugin main file "${manifest.main}" not found in zip`);
+      throw error;
     }
-    const files = this.packageFiles(dest);
-    const hash = hashPackageFiles(files);
-    const signatureStatus = await this.signatureStatus(dest, hash);
-    if (signatureStatus === 'invalid') {
-      rmSync(dest, { recursive: true, force: true });
-      throw new BadRequestException('Package signature does not match a trusted key');
-    }
-    this.staged.set(token, { dir: dest, manifest, hash, signatureStatus, createdAt: Date.now() });
-    return {
-      token,
-      manifest,
-      hash,
-      signatureStatus,
-      permissions: manifest.permissions ?? [],
-      allowedHosts: manifest.allowedHosts ?? [],
-      requires: manifest.requires ?? {},
-    };
   }
 
-  async commit(token: string) {
+  /**
+   * Atomic install/update: stage a verified copy beside the live plugin,
+   * rename-swap it in, then load. Any failure restores the previous files
+   * and enabled state (and reloads the previous version if it was enabled).
+   * The stage token is bound to user+site and is single-use.
+   */
+  async commit(token: string, actor?: PluginActor) {
+    this.sweepStaged();
     const staged = this.staged.get(token);
-    if (!staged || Date.now() - staged.createdAt > 15 * 60 * 1000) {
+    if (!staged) {
       throw new NotFoundException('That install review expired. Upload the package again.');
     }
-    const { manifest } = staged;
-    const dest = join(PLUGINS_DIR, manifest.id);
-    if (existsSync(dest)) {
-      const previous = this.readManifest(dest);
-      const history = join(PLUGINS_DIR, '.history', manifest.id, `${previous.version}-${Date.now()}`);
-      mkdirSync(join(history, '..'), { recursive: true });
-      cpSync(dest, history, { recursive: true });
+    if (
+      (actor && staged.userId && actor.userId !== staged.userId) ||
+      (actor && actor.siteId !== staged.siteId)
+    ) {
+      throw new NotFoundException('That install review expired. Upload the package again.');
     }
-    rmSync(dest, { recursive: true, force: true });
-    cpSync(staged.dir, dest, { recursive: true });
-    rmSync(staged.dir, { recursive: true, force: true });
+    // Single-use: consume the token before doing any work so concurrent
+    // commits of the same token cannot race.
     this.staged.delete(token);
-    await this.rememberRelease(manifest, staged.hash, staged.signatureStatus);
-    await this.setEnabled(manifest.id, true);
-    await this.load(manifest.id);
-    this.logger.log(`Installed plugin "${manifest.id}" v${manifest.version} (${staged.signatureStatus})`);
-    return { ...manifest, enabled: true, loaded: true, signatureStatus: staged.signatureStatus };
+    const { manifest } = staged;
+    return this.withOperationLock(manifest.id, async () => {
+      try {
+        // Re-verify the staged tree at commit time (tamper / partial write).
+        const onDisk = this.readManifest(staged.dir);
+        if (!manifestsDeepEqual(onDisk, manifest)) {
+          throw new BadRequestException('Staged plugin.json no longer matches the reviewed manifest');
+        }
+        const hash = hashPackageFiles(this.packageFiles(staged.dir));
+        if (hash !== staged.hash) {
+          throw new BadRequestException('Staged plugin files changed after review; upload the package again');
+        }
+        const dest = join(PLUGINS_DIR, manifest.id);
+        const existed = existsSync(dest);
+        const wasEnabled = existed ? (await this.enabledIds()).includes(manifest.id) : true;
+        const previousVersion = existed ? this.safeManifestVersion(dest) : null;
+        const incoming = join(PLUGINS_DIR, `.incoming-${manifest.id}-${randomUUID()}`);
+        const backup = join(PLUGINS_DIR, `.backup-${manifest.id}-${randomUUID()}`);
+        mkdirSync(PLUGINS_DIR, { recursive: true });
+        cpSync(staged.dir, incoming, { recursive: true });
+        // Preflight the exact tree that will go live.
+        const incomingManifest = this.readManifest(incoming);
+        if (!manifestsDeepEqual(incomingManifest, manifest) || !existsSync(join(incoming, manifest.main))) {
+          rmSync(incoming, { recursive: true, force: true });
+          throw new BadRequestException('Staged plugin failed preflight checks');
+        }
+        this.unload(manifest.id);
+        let swapped = false;
+        try {
+          if (existed) renameSync(dest, backup);
+          renameSync(incoming, dest);
+          swapped = true;
+          await this.setEnabled(manifest.id, wasEnabled);
+          if (wasEnabled) await this.load(manifest.id);
+        } catch (error) {
+          // Restore previous files + enabled state, reload previous version.
+          this.unload(manifest.id);
+          rmSync(dest, { recursive: true, force: true });
+          rmSync(incoming, { recursive: true, force: true });
+          if (existed && existsSync(backup)) renameSync(backup, dest);
+          await this.setEnabled(manifest.id, existed && wasEnabled).catch(() => undefined);
+          if (existed && wasEnabled) {
+            await this.load(manifest.id).catch((reloadError) => {
+              this.errors.set(
+                manifest.id,
+                reloadError instanceof Error ? reloadError.message : String(reloadError),
+              );
+            });
+          }
+          const message = error instanceof Error ? error.message : String(error);
+          this.errors.set(manifest.id, message);
+          throw new BadRequestException(
+            `Plugin "${manifest.id}" failed to load and the previous version was restored: ${message}`,
+          );
+        }
+        void swapped;
+        if (existed && existsSync(backup)) {
+          const history = join(
+            PLUGINS_DIR,
+            '.history',
+            manifest.id,
+            `${previousVersion ?? '0.0.0'}-${Date.now()}`,
+          );
+          mkdirSync(join(history, '..'), { recursive: true });
+          renameSync(backup, history);
+          this.pruneHistory(manifest.id);
+        }
+        await this.rememberRelease(manifest, staged.hash, staged.signatureStatus).catch((error) =>
+          this.logger.error(`Could not record plugin release: ${error}`),
+        );
+        this.errors.delete(manifest.id);
+        this.logger.log(`Installed plugin "${manifest.id}" v${manifest.version} (${staged.signatureStatus})`);
+        return {
+          ...manifest,
+          enabled: wasEnabled,
+          loaded: this.loaded.has(manifest.id),
+          signatureStatus: staged.signatureStatus,
+        };
+      } finally {
+        rmSync(staged.dir, { recursive: true, force: true });
+      }
+    });
   }
 
+  /**
+   * Roll back to the newest history entry (by timestamp, then semver).
+   * The restored tree is hash-verified, the current tree is kept until the
+   * restore loads, and the enabled state is respected.
+   */
   async rollback(id: string) {
     this.assertInstalled(id);
-    const historyRoot = join(PLUGINS_DIR, '.history', id);
-    if (!existsSync(historyRoot)) throw new NotFoundException('No previous release to roll back to');
-    const versions = readdirSync(historyRoot).sort();
-    const previous = versions[versions.length - 1];
-    if (!previous) throw new NotFoundException('No previous release to roll back to');
-    const dest = join(PLUGINS_DIR, id);
-    this.unload(id);
-    rmSync(dest, { recursive: true, force: true });
-    cpSync(join(historyRoot, previous), dest, { recursive: true });
-    rmSync(join(historyRoot, previous), { recursive: true, force: true });
-    await this.load(id);
-    return { id, restored: previous };
+    return this.withOperationLock(id, async () => {
+      const historyRoot = join(PLUGINS_DIR, '.history', id);
+      const names = this.historyNames(id);
+      const previous = names[0];
+      if (!previous) throw new NotFoundException('No previous release to roll back to');
+      const historyDir = join(historyRoot, previous);
+      const restoredManifest = this.readManifest(historyDir);
+      this.validateManifest(restoredManifest);
+      if (restoredManifest.id !== id) {
+        throw new BadRequestException('History entry manifest id does not match the plugin');
+      }
+      const hash = hashPackageFiles(this.packageFiles(historyDir));
+      await this.assertRollbackHash(id, restoredManifest.version, historyDir, hash);
+      const dest = join(PLUGINS_DIR, id);
+      const wasEnabled = (await this.enabledIds()).includes(id);
+      const currentVersion = this.safeManifestVersion(dest);
+      const incoming = join(PLUGINS_DIR, `.incoming-${id}-${randomUUID()}`);
+      const backup = join(PLUGINS_DIR, `.backup-${id}-${randomUUID()}`);
+      cpSync(historyDir, incoming, { recursive: true });
+      this.unload(id);
+      try {
+        renameSync(dest, backup);
+        renameSync(incoming, dest);
+        if (wasEnabled) await this.load(id);
+      } catch (error) {
+        this.unload(id);
+        rmSync(dest, { recursive: true, force: true });
+        rmSync(incoming, { recursive: true, force: true });
+        if (existsSync(backup)) renameSync(backup, dest);
+        if (wasEnabled) {
+          await this.load(id).catch((reloadError) => {
+            this.errors.set(id, reloadError instanceof Error ? reloadError.message : String(reloadError));
+          });
+        }
+        const message = error instanceof Error ? error.message : String(error);
+        throw new BadRequestException(`Rollback of "${id}" failed and the current version was kept: ${message}`);
+      }
+      // Success: the version we rolled away from becomes the newest history
+      // entry, and the restored entry is consumed.
+      const history = join(historyRoot, `${currentVersion ?? '0.0.0'}-${Date.now()}`);
+      mkdirSync(historyRoot, { recursive: true });
+      if (existsSync(backup)) renameSync(backup, history);
+      rmSync(historyDir, { recursive: true, force: true });
+      this.pruneHistory(id);
+      const signatureStatus = await this.signatureStatus(dest, hash).catch(() => 'unsigned' as const);
+      await this.rememberRelease(restoredManifest, hash, signatureStatus).catch((error) =>
+        this.logger.error(`Could not record plugin rollback: ${error}`),
+      );
+      this.errors.delete(id);
+      return {
+        id,
+        restored: previous,
+        version: restoredManifest.version,
+        enabled: wasEnabled,
+        loaded: this.loaded.has(id),
+      };
+    });
+  }
+
+  private async assertRollbackHash(id: string, version: string, dir: string, hash: string) {
+    // If a signature file is present it must verify against a trusted key.
+    const status = await this.signatureStatus(dir, hash);
+    if (status === 'invalid') {
+      throw new BadRequestException('History entry signature does not match a trusted key');
+    }
+    // If releases were recorded for this version, the tree must match one.
+    try {
+      const rows = await this.db.query<{ sha256: string }>(
+        'SELECT sha256 FROM plugin_releases WHERE "pluginId" = $1 AND version = $2',
+        [id, version],
+      );
+      if (rows.length > 0 && !rows.some((row) => row.sha256 === hash)) {
+        throw new BadRequestException('History entry hash does not match the recorded release');
+      }
+    } catch (error) {
+      if (error instanceof BadRequestException) throw error;
+      if (!isUndefinedTable(error)) throw error;
+    }
+  }
+
+  private historyNames(id: string) {
+    const root = join(PLUGINS_DIR, '.history', id);
+    if (!existsSync(root)) return [];
+    return sortPluginHistoryNewestFirst(
+      readdirSync(root, { withFileTypes: true })
+        .filter((entry) => entry.isDirectory())
+        .map((entry) => entry.name),
+    );
+  }
+
+  private pruneHistory(id: string) {
+    const names = this.historyNames(id);
+    for (const name of names.slice(MAX_PLUGIN_HISTORY)) {
+      rmSync(join(PLUGINS_DIR, '.history', id, name), { recursive: true, force: true });
+    }
+  }
+
+  private safeManifestVersion(dir: string) {
+    try {
+      const version = this.readManifest(dir).version;
+      return typeof version === 'string' && /^[0-9A-Za-z.+-]+$/.test(version) ? version : null;
+    } catch {
+      return null;
+    }
+  }
+
+  private async withOperationLock<T>(id: string, run: () => Promise<T>): Promise<T> {
+    if (this.operations.has(id)) {
+      throw new BadRequestException(`Another operation is already running for plugin "${id}"`);
+    }
+    this.operations.add(id);
+    try {
+      return await run();
+    } finally {
+      this.operations.delete(id);
+    }
+  }
+
+  /** Delete expired staged uploads and orphaned stage dirs from restarts. */
+  private sweepStaged() {
+    const now = Date.now();
+    for (const [token, staged] of this.staged) {
+      if (now - staged.createdAt > STAGE_TTL_MS) {
+        this.staged.delete(token);
+        rmSync(staged.dir, { recursive: true, force: true });
+      }
+    }
+    const root = join(tmpdir(), 'openpress-stage');
+    if (!existsSync(root)) return;
+    const live = new Set([...this.staged.values()].map((staged) => resolve(staged.dir)));
+    try {
+      for (const entry of readdirSync(root, { withFileTypes: true })) {
+        if (!entry.isDirectory()) continue;
+        const dir = join(root, entry.name);
+        if (live.has(resolve(dir))) continue;
+        // Orphans only: another process may be staging right now, so wait
+        // well past the stage TTL before deleting unknown directories.
+        if (now - statSync(dir).mtimeMs > 60 * 60 * 1000) {
+          rmSync(dir, { recursive: true, force: true });
+        }
+      }
+    } catch {
+      // Sweeping is best-effort housekeeping.
+    }
   }
 
   async updates() {
@@ -229,41 +566,75 @@ export class PluginsService implements OnModuleInit {
 
   async toggle(id: string) {
     this.assertInstalled(id);
-    const enabled = await this.enabledIds();
-    const nowEnabled = !enabled.includes(id);
-    const manifests = this.installedIds().map((pluginId) => ({
-      id: pluginId,
-      dependencies: this.readManifest(join(PLUGINS_DIR, pluginId)).dependencies ?? [],
-      enabled: pluginId === id ? nowEnabled : enabled.includes(pluginId),
-    }));
-    const plan = pluginActivationOrder(manifests);
-    const problem = plan.errors.find((error) => error.startsWith(`${id} `) || error.includes(id));
-    if (problem) throw new BadRequestException(problem);
-    await this.setEnabled(id, nowEnabled);
-    if (nowEnabled) await this.load(id);
-    else await this.shutdown(id, 'deactivate');
-    return { id, enabled: nowEnabled };
+    return this.withOperationLock(id, async () => {
+      const enabled = await this.enabledIds();
+      const nowEnabled = !enabled.includes(id);
+      const manifests = this.installedIds().map((pluginId) => {
+        let dependencies: string[] = [];
+        try {
+          dependencies = this.readManifest(join(PLUGINS_DIR, pluginId)).dependencies ?? [];
+        } catch {
+          dependencies = [];
+        }
+        return {
+          id: pluginId,
+          dependencies,
+          enabled: pluginId === id ? nowEnabled : enabled.includes(pluginId),
+        };
+      });
+      const plan = pluginActivationOrder(manifests);
+      const problem = plan.errors.find((error) => error.startsWith(`${id} `) || error.includes(id));
+      if (problem) throw new BadRequestException(problem);
+      if (nowEnabled) {
+        try {
+          await this.load(id);
+        } catch (error) {
+          await this.setEnabled(id, false).catch(() => undefined);
+          throw error;
+        }
+        await this.setEnabled(id, true);
+      } else {
+        await this.setEnabled(id, false);
+        await this.shutdown(id, 'deactivate');
+      }
+      return { id, enabled: nowEnabled, loaded: this.loaded.has(id) };
+    });
   }
 
   async remove(id: string) {
     this.assertInstalled(id);
-    const manifest = this.readManifest(join(PLUGINS_DIR, id));
-    if (this.loaded.has(id)) await this.shutdown(id, 'uninstall');
-    else this.unload(id);
-    if (manifest.removeData) await this.purgePluginData(id);
-    await this.setEnabled(id, false);
-    rmSync(join(PLUGINS_DIR, id), { recursive: true, force: true });
-    await this.hooks.doAction('plugin.uninstalled', { id });
-    return { id };
+    return this.withOperationLock(id, async () => {
+      let manifest: PluginManifest | null = null;
+      try {
+        manifest = this.readManifest(join(PLUGINS_DIR, id));
+      } catch {
+        manifest = null;
+      }
+      if (this.loaded.has(id)) await this.shutdown(id, 'uninstall');
+      else this.unload(id);
+      if (manifest?.removeData) await this.purgePluginData(id);
+      await this.setEnabled(id, false);
+      rmSync(join(PLUGINS_DIR, id), { recursive: true, force: true });
+      rmSync(join(PLUGINS_DIR, '.history', id), { recursive: true, force: true });
+      this.errors.delete(id);
+      await this.hooks.doAction('plugin.uninstalled', { id });
+      return { id };
+    });
   }
 
   // ---- internals ----
 
   private async load(id: string) {
     if (this.loaded.has(id)) this.unload(id);
+    if (!ID_RE.test(id) || isReservedPluginId(id)) throw new Error(`Plugin id "${id}" is reserved or invalid`);
     const dir = join(PLUGINS_DIR, id);
     const manifest = this.readManifest(dir);
     this.validateManifest(manifest);
+    // Identity is bound to the directory: a manifest claiming another id
+    // would otherwise inherit that plugin's storage/settings/cron namespace.
+    if (manifest.id !== id) {
+      throw new Error(`Manifest id "${manifest.id}" does not match plugin directory "${id}"`);
+    }
     this.registry.clear(id);
     const disposers: Array<() => void> = [];
     let handle: SandboxHandle;
@@ -280,17 +651,40 @@ export class PluginsService implements OnModuleInit {
     }
     const lifecycle: LoadedPlugin['lifecycle'] = {};
     const migrations: LoadedPlugin['migrations'] = [];
+    const kindCounts = new Map<string, number>();
     for (const registration of handle.registrations) {
+      const count = (kindCounts.get(registration.kind) ?? 0) + 1;
+      kindCounts.set(registration.kind, count);
+      if (count > 200) {
+        this.logger.warn(
+          `Plugin "${id}" exceeded the per-kind registration limit; dropping extra "${registration.kind}" registrations`,
+        );
+        continue;
+      }
       if (registration.kind === 'lifecycle' && registration.event && registration.id) {
         if (registration.event === 'install' || registration.event === 'deactivate' || registration.event === 'uninstall') {
           lifecycle[registration.event] = registration.id;
         }
+        continue;
       }
       if (registration.kind === 'migration' && registration.version && registration.id) {
+        if (!manifest.permissions?.includes('data')) {
+          this.logger.warn(`Plugin "${id}" registered a migration without the "data" permission; dropping it`);
+          continue;
+        }
         migrations.push({ version: registration.version, id: registration.id });
+        continue;
       }
-      const remove = this.bindRegistration(manifest, handle, registration);
-      if (remove) disposers.push(remove);
+      try {
+        const remove = this.bindRegistration(manifest, handle, registration);
+        if (remove) disposers.push(remove);
+      } catch (error) {
+        // One invalid/colliding registration must not take the plugin down,
+        // but it is dropped, never honoured.
+        this.logger.warn(
+          `Plugin "${id}" registration "${registration.kind}" dropped: ${error instanceof Error ? error.message : error}`,
+        );
+      }
     }
     const loaded: LoadedPlugin = {
       manifest,
@@ -368,12 +762,7 @@ export class PluginsService implements OnModuleInit {
       if (isUndefinedTable(error)) return;
       throw error;
     }
-    const pending = [...plugin.migrations].sort((a, b) => {
-      const left = parseVersion(a.version);
-      const right = parseVersion(b.version);
-      if (!left || !right) return a.version.localeCompare(b.version);
-      return left[0] - right[0] || left[1] - right[1] || left[2] - right[2];
-    });
+    const pending = [...plugin.migrations].sort((a, b) => compareVersions(a.version, b.version));
     for (const migration of pending) {
       if (applied.has(migration.version)) continue;
       await plugin.handle.invoke(migration.id, []);
@@ -412,32 +801,71 @@ export class PluginsService implements OnModuleInit {
     this.logger.log(`Plugin "${id}" deactivated`);
   }
 
+  /**
+   * Bind one plugin registration in the parent. Every kind is mapped to a
+   * manifest permission first; undeclared, unknown, sensitive-hook, or
+   * colliding registrations are dropped and logged, never honoured. This is
+   * the boundary for forged `ready` IPC as much as for honest ctx calls.
+   */
   private bindRegistration(manifest: PluginManifest, handle: SandboxHandle, registration: PluginRegistration) {
     const pluginId = manifest.id;
+    const permissions = new Set(manifest.permissions ?? []);
+    const required = pluginRegistrationPermission(registration.kind);
+    if (required === undefined) {
+      this.logger.warn(`Plugin "${pluginId}" sent unknown registration kind "${registration.kind}"; dropping it`);
+      return null;
+    }
+    if (required && !permissions.has(required)) {
+      this.logger.warn(
+        `Plugin "${pluginId}" registered "${registration.kind}" without the "${required}" permission; dropping it`,
+      );
+      return null;
+    }
     if (registration.kind === 'action' && registration.event) {
-      return this.hooks.addAction(registration.event, (...args) => handle.invoke(registration.id, args), registration.priority ?? 10);
+      if (!this.hookRegistrationAllowed(manifest, registration.event)) return null;
+      return this.hooks.addAction(
+        registration.event,
+        (...args) => handle.invoke(registration.id, args),
+        clampPluginPriority(registration.priority ?? 10),
+      );
     }
     if (registration.kind === 'filter' && registration.event) {
+      if (!this.hookRegistrationAllowed(manifest, registration.event)) return null;
       return this.hooks.addFilter(
         registration.event,
-        (value, ...args) => handle.invoke(registration.id, [value, ...args]),
-        registration.priority ?? 10,
+        async (value, ...args) => {
+          try {
+            return await handle.invoke(registration.id, [value, ...args]);
+          } catch (error) {
+            // A broken plugin filter keeps the pre-filter value instead of
+            // breaking the request path (core filters still propagate).
+            this.logger.error(
+              `Plugin "${pluginId}" filter "${registration.event}" failed: ${error instanceof Error ? error.message : error}`,
+            );
+            return value;
+          }
+        },
+        clampPluginPriority(registration.priority ?? 10),
       );
     }
     if (registration.kind === 'page' && registration.slug && registration.title) {
       const screen = registration.screen === 'list' || registration.screen === 'content' || registration.screen === 'html' || registration.screen === 'app' ? registration.screen : 'form';
+      if (screen === 'app' && (!registration.entry || !isPluginPath(`/${registration.entry.replace(/^\/+/, '')}`))) {
+        this.logger.warn(`Plugin "${pluginId}" app page has an invalid entry path; dropping it`);
+        return null;
+      }
       this.registry.addPage({
         pluginId,
         slug: registration.slug,
-        title: registration.title,
-        menuTitle: registration.menuTitle || registration.title,
+        title: String(registration.title).slice(0, 120),
+        menuTitle: String(registration.menuTitle || registration.title).slice(0, 120),
         screen,
         collection: registration.collection,
         postType: registration.postType,
         columns: (registration.columns ?? []).filter((column) => column.key && column.label).slice(0, 8),
-        html: screen === 'html' ? kses(registration.html || '') : undefined,
+        html: screen === 'html' ? kses(String(registration.html || '').slice(0, 20_000)) : undefined,
         entry: screen === 'app' ? registration.entry : undefined,
-        fields: (registration.fields ?? []).map((field) => ({
+        fields: (registration.fields ?? []).slice(0, 50).map((field) => ({
           key: field.key,
           label: field.label,
           type: field.type === 'textarea' ? 'textarea' : 'text',
@@ -451,9 +879,9 @@ export class PluginsService implements OnModuleInit {
       this.registry.addMetaBox({
         pluginId,
         id: registration.widgetId,
-        title: registration.title,
+        title: String(registration.title).slice(0, 120),
         postTypes: (registration.postTypes ?? ['post']).filter((item) => /^[a-z0-9-]{1,40}$/.test(item)).slice(0, 12),
-        fields: (registration.fields ?? []).map((field) => ({
+        fields: (registration.fields ?? []).slice(0, 50).map((field) => ({
           key: field.key,
           label: field.label,
           type: field.type === 'textarea' ? 'textarea' : 'text',
@@ -464,19 +892,19 @@ export class PluginsService implements OnModuleInit {
       this.registry.addDashboard({
         pluginId,
         id: registration.widgetId,
-        title: registration.title,
+        title: String(registration.title).slice(0, 120),
         render: () => handle.invoke(registration.id, []) as Promise<string>,
       });
     }
     if (registration.kind === 'notice' && registration.message) {
       const type = registration.noticeType === 'success' || registration.noticeType === 'warning' || registration.noticeType === 'error' ? registration.noticeType : 'info';
-      this.registry.addNotice({ pluginId, type, message: registration.message });
+      this.registry.addNotice({ pluginId, type, message: String(registration.message).slice(0, 300) });
     }
     if (registration.kind === 'widget' && registration.widgetId && registration.name) {
       this.registry.addWidget({
         pluginId,
         id: registration.widgetId,
-        name: registration.name,
+        name: String(registration.name).slice(0, 120),
         render: (instance) => handle.invoke(registration.id, [instance]) as Promise<string>,
       });
     }
@@ -484,8 +912,8 @@ export class PluginsService implements OnModuleInit {
       this.registry.addForm({
         pluginId,
         id: registration.widgetId,
-        title: registration.title,
-        fields: (registration.fields ?? []).map((field) => ({
+        title: String(registration.title).slice(0, 120),
+        fields: (registration.fields ?? []).slice(0, 50).map((field) => ({
           key: field.key,
           label: field.label,
           type: field.type === 'textarea' ? 'textarea' : 'text',
@@ -501,11 +929,15 @@ export class PluginsService implements OnModuleInit {
       });
     }
     if (registration.kind === 'block' && registration.name && registration.title) {
+      if (registration.editor && !isPluginPath(`/${registration.editor.replace(/^\/+/, '')}`)) {
+        this.logger.warn(`Plugin "${pluginId}" block editor has an invalid path; dropping the block`);
+        return null;
+      }
       this.registry.addBlock({
         pluginId,
         name: registration.name,
-        title: registration.title,
-        description: registration.description,
+        title: String(registration.title).slice(0, 120),
+        description: registration.description ? String(registration.description).slice(0, 300) : undefined,
         attributes: (registration.attributes ?? [])
           .filter((attribute) => attribute.key)
           .slice(0, 12)
@@ -518,128 +950,218 @@ export class PluginsService implements OnModuleInit {
         render: (props) => handle.invoke(registration.id, [props]) as Promise<string>,
       });
     }
-    if ((registration.kind === 'graphql-type' || registration.kind === 'graphql-field') && !(manifest.permissions ?? []).includes('graphql')) {
-      return null;
-    }
     if (registration.kind === 'graphql-type' && registration.sdl) {
-      this.registry.addGraphqlType({ pluginId, sdl: registration.sdl });
+      const parsed = parseGraphqlType(registration.sdl);
+      if (!parsed) {
+        this.logger.warn(`Plugin "${pluginId}" sent an invalid GraphQL type; dropping it`);
+        return null;
+      }
+      this.registry.addGraphqlType({ pluginId, sdl: parsed.sdl });
     }
     if (registration.kind === 'graphql-field' && registration.name && registration.returns && registration.role) {
+      const parsed = parseGraphqlField({
+        name: registration.name,
+        args: registration.args || '',
+        returns: registration.returns,
+      });
+      if (!parsed) {
+        this.logger.warn(`Plugin "${pluginId}" sent an invalid GraphQL field; dropping it`);
+        return null;
+      }
       const role = registration.role === 'mutation' ? 'mutation' : 'query';
       this.registry.addGraphqlField({
         pluginId,
         role,
-        name: registration.name,
-        args: registration.args || '',
-        returns: registration.returns,
+        name: parsed.name,
+        args: parsed.args,
+        returns: parsed.returns,
         resolve: (args) => handle.invoke(registration.id, [args]),
       });
     }
     if (registration.kind === 'rest' && registration.method && registration.path) {
+      if (!isPluginPath(registration.path)) {
+        this.logger.warn(`Plugin "${pluginId}" sent an invalid REST route path; dropping it`);
+        return null;
+      }
       this.registry.addRoute({
         pluginId,
         method: registration.method,
         path: registration.path,
         auth: registration.auth === true,
+        capability: registration.capability,
         handler: (req) => handle.invoke(registration.id, [req]),
       });
     }
     if (registration.kind === 'capability' && registration.name) {
-      this.core.addCapability({ name: registration.name, label: registration.title || registration.name, source: pluginId });
+      const name = registration.name;
+      // A capability may never shadow a core capability or another plugin's.
+      if (CORE_CAPABILITY_NAMES.has(name)) {
+        this.logger.warn(`Plugin "${pluginId}" tried to register core capability "${name}"; dropping it`);
+        return null;
+      }
+      const existing = this.core.capabilitiesFor().find((cap) => cap.name === name);
+      if (existing && existing.source !== pluginId) {
+        this.logger.warn(
+          `Plugin "${pluginId}" tried to shadow capability "${name}" from "${existing.source}"; dropping it`,
+        );
+        return null;
+      }
+      if (!existing) {
+        this.core.addCapability({ name, label: String(registration.title || name).slice(0, 120), source: pluginId });
+      }
     }
     if (registration.kind === 'setting' && registration.optionKey) {
       const key = registration.optionKey.startsWith(`${pluginId}.`)
         ? registration.optionKey
         : `${pluginId}.${registration.optionKey}`;
+      const existing = this.core.optionsFor().find((option) => option.key === key);
+      if (existing && existing.source !== pluginId) {
+        this.logger.warn(`Plugin "${pluginId}" tried to shadow option "${key}"; dropping it`);
+        return null;
+      }
       this.core.addOption({
         key,
-        group: registration.optionGroup || 'plugin',
+        // Plugin options live in the plugin group and never autoload into
+        // core settings payloads.
+        group: 'plugin',
         type: optionType(registration.optionType || 'string'),
-        autoload: registration.optionAutoload !== false,
-        label: registration.title || key,
+        autoload: false,
+        label: String(registration.title || key).slice(0, 120),
         public: false,
         defaultValue: registration.optionType === 'boolean' ? false : registration.optionType === 'number' ? 0 : '',
         source: pluginId,
       });
     }
     if (registration.kind === 'rewrite' && registration.pattern && registration.query) {
+      const patternError = rewritePatternError(registration.pattern);
+      if (patternError) {
+        this.logger.warn(`Plugin "${pluginId}" rewrite dropped: ${patternError}`);
+        return null;
+      }
+      const query: Record<string, string> = {};
+      for (const [key, value] of Object.entries(registration.query).slice(0, 10)) {
+        if (!/^[a-zA-Z][a-zA-Z0-9_]{0,40}$/.test(key) || typeof value !== 'string' || value.length > 200) continue;
+        if (
+          key === 'rewriteTo' &&
+          (!value.startsWith('/') || value.startsWith('//') || value.includes('..') || value.includes('%') ||
+            /^\/(admin|api|wp-json|_next)(\/|$)/.test(value))
+        ) {
+          continue;
+        }
+        query[key] = value;
+      }
       this.core.addRewrite({
         id: `${pluginId}:${registration.pattern}`,
         pattern: registration.pattern,
-        query: registration.query,
+        query,
         source: pluginId,
-        priority: registration.priority ?? 20,
+        // Priority floor: plugin rules always run behind core (core is 5).
+        priority: Math.max(10, clampPluginPriority(registration.priority ?? 20)),
       });
     }
     if (registration.kind === 'asset' && registration.handle && registration.file && registration.assetKind) {
+      const file = registration.file.replace(/^\/+/, '');
       this.registry.addAsset({
         pluginId,
         handle: registration.handle,
-        file: registration.file,
+        file,
         kind: registration.assetKind,
-        href: `/api/plugins/files/${pluginId}/${registration.file.replace(/^\/+/, '')}`,
+        href: `/api/plugins/files/${pluginId}/${file.split('/').map(encodeURIComponent).join('/')}`,
       });
     }
     return null;
   }
 
-  private async bridge(manifest: PluginManifest, method: string, args: unknown[]) {
-    const permissions = new Set(manifest.permissions ?? []);
-    const allow = (permission: PluginPermission) => {
-      if (!permissions.has(permission)) {
-        throw new Error(`Plugin "${manifest.id}" has not declared the "${permission}" permission`);
-      }
-    };
+  private hookRegistrationAllowed(manifest: PluginManifest, hook: string) {
+    if (!hook || hook.length > 120 || !/^[a-zA-Z][a-zA-Z0-9_.:-]*$/.test(hook)) {
+      this.logger.warn(`Plugin "${manifest.id}" sent an invalid hook name; dropping it`);
+      return false;
+    }
+    const required = sensitiveHookPermission(hook);
+    if (required === undefined) {
+      this.logger.warn(`Plugin "${manifest.id}" may not listen to the "${hook}" hook; dropping it`);
+      return false;
+    }
+    if (required && !(manifest.permissions ?? []).includes(required)) {
+      this.logger.warn(
+        `Plugin "${manifest.id}" listened to sensitive hook "${hook}" without the "${required}" permission; dropping it`,
+      );
+      return false;
+    }
+    return true;
+  }
+
+  /**
+   * Parent-side RPC choke point. The method->permission table is enforced
+   * BEFORE dispatch (including handlePluginCall, transient.*, and hooks.*),
+   * so raw IPC from the plugin process cannot bypass the manifest.
+   * `trustedAdmin` is only for server-side admin endpoints (records/content
+   * screens) and is never reachable from plugin IPC.
+   */
+  private async bridge(
+    manifest: PluginManifest,
+    method: string,
+    args: unknown[],
+    options: { trustedAdmin?: boolean } = {},
+  ) {
+    if (!options.trustedAdmin) assertPluginCallAllowed(manifest, method, args);
+    // Admin screens (activate_plugins-guarded) see the plugin's full content,
+    // including drafts; plugin IPC never gets this widened manifest.
+    const effectiveManifest: PluginManifest = options.trustedAdmin
+      ? {
+          ...manifest,
+          permissions: [
+            ...new Set([
+              ...(manifest.permissions ?? []),
+              'content:read_private' as const,
+              'content:write_others' as const,
+              'comments:read_private' as const,
+            ]),
+          ],
+        }
+      : manifest;
+    const permissions = new Set(effectiveManifest.permissions ?? []);
     const extended = await handlePluginCall(
-      { db: this.db, hooks: this.hooks, registry: this.registry, core: this.core, cron: this.cron, manifest },
+      { db: this.db, hooks: this.hooks, registry: this.registry, core: this.core, cron: this.cron, manifest: effectiveManifest },
       method,
       args,
     );
     if (extended !== NOT_HANDLED) return extended;
     if (method === 'hooks.doAction') {
-      await this.hooks.doAction(String(args[0] ?? ''), ...((args[1] as unknown[]) ?? []));
+      const extra = Array.isArray(args[1]) ? args[1].slice(0, 10) : [];
+      await this.hooks.doAction(String(args[0] ?? ''), ...extra);
       return null;
     }
     if (method === 'hooks.applyFilters') {
-      return this.hooks.applyFilters(String(args[0] ?? ''), args[1], ...((args[2] as unknown[]) ?? []));
+      const extra = Array.isArray(args[2]) ? args[2].slice(0, 10) : [];
+      return this.hooks.applyFilters(String(args[0] ?? ''), args[1], ...extra);
     }
-    if (method === 'content.list' || method === 'content.get' || method === 'content.query') allow('content:read');
-    if (method === 'content.create' || method === 'content.update') allow('content:write');
-    if (method === 'content.meta') allow(args.length < 3 || args[2] === undefined ? 'content:read' : 'content:write');
-    if (method === 'content.types' || method === 'content.taxonomies') allow('modeling');
-    if (method === 'content.terms') allow(args[0] === 'list' ? 'content:read' : 'content:write');
-    if (method === 'users.list' || method === 'users.get') allow('users:read');
-    if (method === 'users.grant') allow('users:write');
-    if (method.startsWith('comments.')) allow('comments');
-    if (method === 'media.list') allow('media');
-    if (method.startsWith('cron.')) allow('cron');
-    if (method.startsWith('i18n.')) allow('i18n');
-    if (method.startsWith('graphql.')) allow('graphql');
-    if (method === 'data.define' || method.startsWith('data.')) allow('data');
-    if (method.startsWith('storage.')) allow('storage');
-    if (method.startsWith('settings.')) allow('settings');
-    if (method === 'http.fetch') allow('network:request');
-    if (method === 'email.send') allow('email:send');
-
     if (method === 'content.list') {
       const query = (args[0] ?? {}) as { search?: string };
       const search = typeof query.search === 'string' ? query.search.slice(0, 80) : '';
+      const readPrivate = permissions.has('content:read_private');
       return this.db.query(
         `SELECT id, type, status, visibility, title, slug, excerpt
          FROM contents
-         WHERE ($1 = '' OR title ILIKE '%' || $1 || '%')
+         WHERE "siteId" = $2
+           AND ($1 = '' OR title ILIKE '%' || $1 || '%')
+           AND ($3 OR (status = 'PUBLISHED' AND visibility = 'PUBLIC'))
          ORDER BY "updatedAt" DESC
          LIMIT 20`,
-        [search],
+        [search, currentSiteId(), readPrivate],
       );
     }
     if (method === 'content.get') {
+      const readPrivate = permissions.has('content:read_private');
       return this.db.one(
-        `SELECT id, type, status, visibility, title, slug, excerpt FROM contents WHERE id = $1`,
-        [String(args[0] ?? '')],
+        `SELECT id, type, status, visibility, title, slug, excerpt FROM contents
+         WHERE id = $1 AND "siteId" = $2
+           AND ($3 OR (status = 'PUBLISHED' AND visibility = 'PUBLIC') OR "authorId" = $4)`,
+        [String(args[0] ?? '').slice(0, 80), currentSiteId(), readPrivate, pluginAuthorId(manifest.id)],
       );
     }
     if (method === 'content.create') {
+      this.assertRate(manifest.id, 'content.create', 60, 60_000);
       const input = (args[0] ?? {}) as { title?: string; type?: string; excerpt?: string; postType?: string };
       const title = String(input.title || '').trim().slice(0, 200);
       if (!title) throw new Error('title is required');
@@ -648,73 +1170,139 @@ export class PluginsService implements OnModuleInit {
         const known = await this.db.one('SELECT slug FROM post_types WHERE slug = $1', [postType]);
         if (!known) throw new Error('Unknown post type');
       }
-      const author = await this.db.one<{ id: string }>(
-        `SELECT id FROM users WHERE role = 'ADMIN' ORDER BY "createdAt" ASC LIMIT 1`,
-      );
-      if (!author) throw new Error('No admin user is available to own plugin content');
+      // Never attribute plugin content to a real admin: each plugin gets a
+      // dedicated, non-login author account.
+      const authorId = await this.ensurePluginAuthor(manifest);
       const id = randomUUID();
       const slug = `${title.toLowerCase().replace(/[^a-z0-9]+/g, '-').replace(/^-|-$/g, '') || 'post'}-${id.slice(0, 8)}`;
       await this.db.query(
         `INSERT INTO contents (id, type, "postType", status, title, slug, excerpt, blocks, "authorId", "siteId", "updatedAt")
          VALUES ($1, $2::"ContentType", $3, 'DRAFT', $4, $5, $6, '[]'::jsonb, $7, $8, now())`,
-        [id, input.type === 'PAGE' || postType === 'page' ? 'PAGE' : 'POST', postType, title, slug, input.excerpt ? String(input.excerpt).slice(0, 500) : null, author.id, currentSiteId()],
+        [id, input.type === 'PAGE' || postType === 'page' ? 'PAGE' : 'POST', postType, title, slug, input.excerpt ? String(input.excerpt).slice(0, 500) : null, authorId, currentSiteId()],
       );
-      return { id, slug, status: 'DRAFT', postType };
+      await this.db.query(
+        `INSERT INTO content_meta (id, "contentId", "metaKey", "metaValue")
+         VALUES ($1, $2, $3, $4::jsonb)
+         ON CONFLICT ("contentId", "metaKey") DO UPDATE SET "metaValue" = EXCLUDED."metaValue"`,
+        [randomUUID(), id, PLUGIN_OWNER_META_KEY, JSON.stringify(manifest.id)],
+      );
+      return { id, slug, status: 'DRAFT', postType, authorId };
     }
     if (method === 'content.update') {
+      const contentId = String(args[0] ?? '').slice(0, 80);
+      if (!permissions.has('content:write_others')) {
+        if (!(await pluginOwnsContent(this.db, manifest.id, contentId))) {
+          throw new Error(
+            'Plugin may only update content it created; declare "content:write_others" to update other content',
+          );
+        }
+      }
       const input = (args[1] ?? {}) as { title?: string; excerpt?: string; status?: string };
       const status = input.status === 'PUBLISHED' || input.status === 'DRAFT' ? input.status : null;
-      await this.db.query(
+      const row = await this.db.one<{ id: string }>(
         `UPDATE contents
          SET title = COALESCE($2, title),
              excerpt = COALESCE($3, excerpt),
              status = COALESCE($4::"ContentStatus", status),
              "updatedAt" = now()
-         WHERE id = $1`,
-        [String(args[0] ?? ''), input.title ? String(input.title).slice(0, 200) : null, input.excerpt ? String(input.excerpt).slice(0, 500) : null, status],
+         WHERE id = $1 AND "siteId" = $5
+         RETURNING id`,
+        [contentId, input.title ? String(input.title).slice(0, 200) : null, input.excerpt ? String(input.excerpt).slice(0, 500) : null, status, currentSiteId()],
       );
-      return { id: args[0], updated: true };
+      if (!row) throw new Error('Content not found on this site');
+      return { id: contentId, updated: true };
     }
     if (method === 'storage.get') {
+      const key = this.storageKey(args[0]);
       const row = await this.db.one<{ value: unknown }>(
         'SELECT value FROM plugin_storage WHERE "pluginId" = $1 AND key = $2',
-        [manifest.id, String(args[0] ?? '').slice(0, 80)],
+        [manifest.id, key],
       );
       return row?.value ?? null;
     }
     if (method === 'storage.set') {
-      const key = String(args[0] ?? '').slice(0, 80);
-      if (!/^[a-zA-Z0-9_:-]{1,80}$/.test(key)) throw new Error('Invalid storage key');
+      this.assertRate(manifest.id, 'storage.set', 300, 60_000);
+      const key = this.storageKey(args[0]);
+      const encoded = JSON.stringify(args[1] ?? null);
+      if (encoded.length > MAX_STORAGE_VALUE_BYTES) throw new Error('Storage value is too large');
+      const existing = await this.db.one<{ key: string }>(
+        'SELECT key FROM plugin_storage WHERE "pluginId" = $1 AND key = $2',
+        [manifest.id, key],
+      );
+      if (!existing) {
+        const count = await this.db.one<{ count: number }>(
+          'SELECT count(*)::int AS count FROM plugin_storage WHERE "pluginId" = $1',
+          [manifest.id],
+        );
+        if (count && count.count >= 1000) throw new Error('Plugin storage key limit reached (1000)');
+      }
       await this.db.query(
         `INSERT INTO plugin_storage ("pluginId", key, value, "updatedAt")
          VALUES ($1, $2, $3::jsonb, now())
          ON CONFLICT ("pluginId", key) DO UPDATE SET value = EXCLUDED.value, "updatedAt" = now()`,
-        [manifest.id, key, JSON.stringify(args[1] ?? null)],
+        [manifest.id, key, encoded],
       );
       return true;
     }
     if (method === 'storage.delete') {
       await this.db.query('DELETE FROM plugin_storage WHERE "pluginId" = $1 AND key = $2', [
         manifest.id,
-        String(args[0] ?? ''),
+        this.storageKey(args[0]),
       ]);
       return true;
     }
-    if (method === 'transient.get') return this.transients.get(String(args[0] ?? ''));
-    if (method === 'transient.set') {
-      const ttl = args[2] === undefined ? undefined : Number(args[2]);
-      return this.transients.set(String(args[0] ?? ''), args[1], ttl);
+    // Transients are namespaced per plugin (plugin:<id>:<key>) and written
+    // directly: TransientsService keys cannot contain the namespace, and a
+    // plugin must never read/overwrite core or other plugins' transients.
+    if (method === 'transient.get') {
+      const row = await this.db.one<{ value: unknown; expiresAt: Date | null }>(
+        'SELECT value, "expiresAt" FROM transients WHERE "siteId" = $1 AND key = $2',
+        [currentSiteId(), this.transientKey(manifest.id, args[0])],
+      );
+      if (!row) return null;
+      if (row.expiresAt && new Date(row.expiresAt).getTime() <= Date.now()) {
+        await this.db.query('DELETE FROM transients WHERE "siteId" = $1 AND key = $2', [
+          currentSiteId(),
+          this.transientKey(manifest.id, args[0]),
+        ]);
+        return null;
+      }
+      return row.value;
     }
-    if (method === 'transient.delete') return this.transients.delete(String(args[0] ?? ''));
+    if (method === 'transient.set') {
+      this.assertRate(manifest.id, 'transient.set', 300, 60_000);
+      const encoded = JSON.stringify(args[1] ?? null);
+      if (encoded.length > MAX_TRANSIENT_VALUE_BYTES) throw new Error('Transient value is too large');
+      const ttlRaw = args[2] === undefined ? null : Math.floor(Number(args[2]));
+      if (ttlRaw !== null && (!Number.isFinite(ttlRaw) || ttlRaw < 1 || ttlRaw > 30 * 24 * 60 * 60)) {
+        throw new Error('Transient TTL is out of range');
+      }
+      const expires = ttlRaw === null ? null : new Date(Date.now() + ttlRaw * 1000);
+      await this.db.query(
+        `INSERT INTO transients ("siteId", key, value, "expiresAt")
+         VALUES ($1, $2, $3::jsonb, $4)
+         ON CONFLICT ("siteId", key) DO UPDATE SET value = EXCLUDED.value, "expiresAt" = EXCLUDED."expiresAt"`,
+        [currentSiteId(), this.transientKey(manifest.id, args[0]), encoded, expires],
+      );
+      return true;
+    }
+    if (method === 'transient.delete') {
+      await this.db.query('DELETE FROM transients WHERE "siteId" = $1 AND key = $2', [
+        currentSiteId(),
+        this.transientKey(manifest.id, args[0]),
+      ]);
+      return true;
+    }
     if (method === 'settings.get') return this.getSettings(manifest.id);
     if (method === 'settings.set') {
       const values = (args[0] ?? {}) as Record<string, unknown>;
       const current = (await this.getSettings(manifest.id)) as Record<string, unknown>;
       const next = { ...current };
-      for (const [key, value] of Object.entries(values)) {
+      for (const [key, value] of Object.entries(values).slice(0, 100)) {
         if (!/^[a-zA-Z0-9_-]{1,64}$/.test(key) || typeof value !== 'string' || value.length > 5000) continue;
         next[key] = value;
       }
+      if (JSON.stringify(next).length > MAX_STORAGE_VALUE_BYTES) throw new Error('Plugin settings are too large');
       await this.db.query(
         `INSERT INTO settings (key, value, "updatedAt") VALUES ($1, $2::jsonb, now())
          ON CONFLICT (key) DO UPDATE SET value = EXCLUDED.value, "updatedAt" = now()`,
@@ -723,10 +1311,22 @@ export class PluginsService implements OnModuleInit {
       return next;
     }
     if (method === 'http.fetch') {
+      this.assertRate(manifest.id, 'http.fetch', 120, 60_000);
       const url = new URL(String(args[0] ?? ''));
       if (url.protocol !== 'https:' && url.protocol !== 'http:') throw new Error('Only HTTP(S) URLs are allowed');
+      if (url.username || url.password) throw new Error('URLs with credentials are not allowed');
       if (!hostAllowed(url.hostname, manifest.allowedHosts ?? [])) {
         throw new Error(`Host "${url.hostname}" is not in this plugin's allow list`);
+      }
+      const port = url.port ? Number(url.port) : url.protocol === 'https:' ? 443 : 80;
+      const declaredPorts = manifest.allowedPorts ?? [];
+      const portAllowed = declaredPorts.length
+        ? declaredPorts.includes(port)
+        : (url.protocol === 'https:' && port === 443) || (url.protocol === 'http:' && port === 80);
+      if (!portAllowed) {
+        throw new Error(
+          `Port ${port} is not allowed for plugin HTTP; declare it in allowedPorts at install review`,
+        );
       }
       const init = (args[1] ?? {}) as { method?: string; body?: string };
       const response = await requestPublic(url.toString(), {
@@ -738,6 +1338,7 @@ export class PluginsService implements OnModuleInit {
       return { status: response.status, body: response.body.toString('utf8') };
     }
     if (method === 'email.send') {
+      this.assertRate(manifest.id, 'email.send', 20, 60 * 60 * 1000);
       const message = (args[0] ?? {}) as { to?: string; subject?: string; body?: string; text?: string };
       const filtered = await this.hooks.applyFilters('wp_mail', {
         to: String(message.to ?? ''),
@@ -745,21 +1346,83 @@ export class PluginsService implements OnModuleInit {
         text: String(message.text ?? message.body ?? ''),
       });
       const mail = filtered && typeof filtered === 'object' ? (filtered as { to?: unknown; subject?: unknown; text?: unknown }) : {};
-      const to = String(mail.to ?? '');
-      if (!/^[^\s@]+@[^\s@]+$/.test(to)) throw new Error('A valid recipient is required');
+      const to = String(mail.to ?? '').trim();
+      if (to.length > 200 || !/^[^\s@]+@[^\s@]+$/.test(to)) throw new Error('A valid recipient is required');
+      const subject = String(mail.subject ?? '').replace(/[\r\n]+/g, ' ').slice(0, 200);
       await this.db.query(
         `INSERT INTO outbound_mail (id, "pluginId", "toAddress", subject, body) VALUES ($1, $2, $3, $4, $5)`,
-        [randomUUID(), manifest.id, to.slice(0, 200), String(mail.subject ?? '').slice(0, 200), String(mail.text ?? '').slice(0, 20_000)],
+        [randomUUID(), manifest.id, to, subject, String(mail.text ?? '').slice(0, 20_000)],
       );
       return { queued: true };
     }
     throw new Error(`Unknown plugin call "${method}"`);
   }
 
+  private storageKey(raw: unknown) {
+    const key = String(raw ?? '');
+    if (!/^[a-zA-Z0-9_:-]{1,80}$/.test(key)) throw new Error('Invalid storage key');
+    return key;
+  }
+
+  private transientKey(pluginId: string, raw: unknown) {
+    const key = String(raw ?? '');
+    if (!/^[a-zA-Z][a-zA-Z0-9_]{0,63}$/.test(key)) throw new Error('Invalid transient key');
+    return `plugin:${pluginId}:${key}`;
+  }
+
+  private assertRate(pluginId: string, bucket: string, limit: number, windowMs: number) {
+    const key = `${pluginId}:${bucket}`;
+    const now = Date.now();
+    const stamps = (this.rateWindows.get(key) ?? []).filter((stamp) => stamp > now - windowMs);
+    if (stamps.length >= limit) throw new Error(`Plugin "${pluginId}" exceeded the ${bucket} rate limit`);
+    stamps.push(now);
+    this.rateWindows.set(key, stamps);
+  }
+
+  /**
+   * Dedicated non-login author for plugin-created content. The account is
+   * created on first use with an unusable password hash and SUBSCRIBER role;
+   * if the identity was squatted or promoted, content creation refuses
+   * rather than attributing posts to a real (possibly admin) user.
+   */
+  private async ensurePluginAuthor(manifest: PluginManifest) {
+    const id = pluginAuthorId(manifest.id);
+    const email = `plugin-${manifest.id}@plugins.openpress.local`;
+    const existing = await this.db.one<{ id: string; email: string; role: string }>(
+      'SELECT id, email, role FROM users WHERE id = $1 OR email = $2',
+      [id, email],
+    );
+    if (existing) {
+      if (existing.id !== id || existing.email !== email || existing.role !== 'SUBSCRIBER') {
+        throw new Error('Plugin author identity is unavailable');
+      }
+      return id;
+    }
+    await this.db.query(
+      `INSERT INTO users (id, email, name, "passwordHash", role)
+       VALUES ($1, $2, $3, $4, 'SUBSCRIBER')
+       ON CONFLICT DO NOTHING`,
+      [id, email, `Plugin: ${manifest.name}`.slice(0, 120), `!plugin-${randomBytes(32).toString('hex')}`],
+    );
+    const created = await this.db.one<{ id: string; role: string }>(
+      'SELECT id, role FROM users WHERE id = $1 AND email = $2',
+      [id, email],
+    );
+    if (!created || created.role !== 'SUBSCRIBER') throw new Error('Plugin author identity is unavailable');
+    return id;
+  }
+
   private installedIds(): string[] {
     if (!existsSync(PLUGINS_DIR)) return [];
     return readdirSync(PLUGINS_DIR, { withFileTypes: true })
-      .filter((d) => d.isDirectory() && existsSync(join(PLUGINS_DIR, d.name, 'plugin.json')))
+      .filter(
+        (d) =>
+          d.isDirectory() &&
+          !d.isSymbolicLink() &&
+          ID_RE.test(d.name) &&
+          !isReservedPluginId(d.name) &&
+          existsSync(join(PLUGINS_DIR, d.name, 'plugin.json')),
+      )
       .map((d) => d.name);
   }
 
@@ -770,7 +1433,10 @@ export class PluginsService implements OnModuleInit {
   }
 
   private readManifest(dir: string): PluginManifest {
-    return JSON.parse(readFileSync(join(dir, 'plugin.json'), 'utf8'));
+    const file = join(dir, 'plugin.json');
+    if (lstatSync(file).isSymbolicLink()) throw new Error('plugin.json must not be a symlink');
+    if (statSync(file).size > MAX_PLUGIN_MANIFEST_BYTES) throw new Error('plugin.json is too large');
+    return JSON.parse(readFileSync(file, 'utf8'));
   }
 
   private validateManifest(manifest: PluginManifest) {
@@ -800,7 +1466,9 @@ export class PluginsService implements OnModuleInit {
   isolatedDocument(id: string, relative: string) {
     this.assertInstalled(id);
     const file = resolvePluginFile(join(PLUGINS_DIR, id), relative);
-    if (!existsSync(file)) throw new NotFoundException('Plugin bundle not found');
+    if (!existsSync(file) || lstatSync(file).isSymbolicLink()) {
+      throw new NotFoundException('Plugin bundle not found');
+    }
     const html = readFileSync(file, 'utf8');
     if (html.length > 100_000) throw new BadRequestException('Plugin bundle is too large');
     return composeIsolatedDocument(html, process.env.WEB_ORIGIN);
@@ -809,19 +1477,19 @@ export class PluginsService implements OnModuleInit {
   async records(id: string, name: string) {
     this.assertInstalled(id);
     const manifest = this.readManifest(join(PLUGINS_DIR, id));
-    return this.bridge(manifest, 'data.find', [name, { limit: 50 }]);
+    return this.bridge(manifest, 'data.find', [name, { limit: 50 }], { trustedAdmin: true });
   }
 
   async pluginContent(id: string, postType?: string) {
     this.assertInstalled(id);
     const manifest = this.readManifest(join(PLUGINS_DIR, id));
-    return this.bridge(manifest, 'content.query', [{ postType: postType || '', limit: 50 }]);
+    return this.bridge(manifest, 'content.query', [{ postType: postType || '', limit: 50 }], { trustedAdmin: true });
   }
 
   async createPluginContent(id: string, body: { title?: string; postType?: string }) {
     this.assertInstalled(id);
     const manifest = this.readManifest(join(PLUGINS_DIR, id));
-    return this.bridge(manifest, 'content.create', [{ title: body.title, postType: body.postType, type: body.postType === 'page' ? 'PAGE' : 'POST' }]);
+    return this.bridge(manifest, 'content.create', [{ title: body.title, postType: body.postType, type: body.postType === 'page' ? 'PAGE' : 'POST' }], { trustedAdmin: true });
   }
 
   async getSettings(id: string) {
@@ -856,13 +1524,16 @@ export class PluginsService implements OnModuleInit {
     return next;
   }
 
-  private packageFiles(dir: string, prefix = ''): { path: string; data: Buffer }[] {
+  private packageFiles(dir: string, prefix = '', depth = 0): { path: string; data: Buffer }[] {
+    if (depth > 12) throw new BadRequestException('Plugin package is nested too deeply');
     const files: { path: string; data: Buffer }[] = [];
     for (const entry of readdirSync(dir, { withFileTypes: true })) {
       const relative = prefix ? `${prefix}/${entry.name}` : entry.name;
       const full = join(dir, entry.name);
-      if (entry.isDirectory()) files.push(...this.packageFiles(full, relative));
-      else files.push({ path: relative, data: readFileSync(full) });
+      if (entry.isSymbolicLink()) throw new BadRequestException(`Plugin package contains a symlink: ${relative}`);
+      if (entry.isDirectory()) files.push(...this.packageFiles(full, relative, depth + 1));
+      else if (entry.isFile()) files.push({ path: relative, data: readFileSync(full) });
+      if (files.length > 2000) throw new BadRequestException('Plugin package has too many files');
     }
     return files;
   }
@@ -876,7 +1547,12 @@ export class PluginsService implements OnModuleInit {
     } catch {
       return 'invalid';
     }
-    const keys = await this.db.query<{ publicKey: string }>('SELECT "publicKey" FROM trusted_keys');
+    let keys: { publicKey: string }[] = [];
+    try {
+      keys = await this.db.query<{ publicKey: string }>('SELECT "publicKey" FROM trusted_keys');
+    } catch (error) {
+      if (!isUndefinedTable(error)) throw error;
+    }
     return keys.some((key) => verifyPackageHash(key.publicKey, hash, signature)) ? 'trusted' : 'invalid';
   }
 
@@ -898,36 +1574,69 @@ export class PluginsService implements OnModuleInit {
   }
 
   private findManifestInZip(zip: AdmZip, filename: string) {
-    const entries = zip.getEntries();
-    let entry = entries.find((e) => e.entryName === filename);
-    let rootPrefix = '';
-    if (!entry) {
-      // Zip may contain a single top-level folder
-      entry = entries.find(
-        (e) => e.entryName.endsWith(`/${filename}`) && e.entryName.split('/').length === 2,
-      );
-      if (entry) rootPrefix = entry.entryName.slice(0, -filename.length);
-    }
-    if (!entry) {
+    const entries = zip.getEntries().filter((entry) => !entry.isDirectory);
+    const candidates = entries.filter((entry) => {
+      const normalized = normalizeZipEntryName(entry.entryName);
+      return normalized === filename || new RegExp(`^[^/]+/${filename}$`).test(normalized);
+    });
+    if (candidates.length === 0) {
       throw new BadRequestException(`Zip does not contain ${filename}`);
     }
-    return {
-      manifest: JSON.parse(entry.getData().toString('utf8')),
-      rootPrefix,
-    };
+    if (candidates.length > 1) {
+      throw new BadRequestException(`Zip contains more than one ${filename}`);
+    }
+    const entry = candidates[0];
+    const normalized = normalizeZipEntryName(entry.entryName);
+    const rootPrefix = normalized === filename ? '' : normalized.slice(0, -filename.length);
+    // Entries outside the single top-level folder are refused, not ignored:
+    // what was reviewed must be the whole package.
+    if (rootPrefix) {
+      const outside = entries.some(
+        (item) => !normalizeZipEntryName(item.entryName).startsWith(rootPrefix),
+      );
+      if (outside) throw new BadRequestException('Zip mixes a top-level folder with loose files');
+    }
+    if ((entry.header?.size ?? 0) > MAX_PLUGIN_MANIFEST_BYTES) {
+      throw new BadRequestException(`${filename} is too large`);
+    }
+    let manifest: PluginManifest;
+    try {
+      manifest = JSON.parse(entry.getData().toString('utf8'));
+    } catch {
+      throw new BadRequestException(`${filename} is not valid JSON`);
+    }
+    return { manifest, rootPrefix };
   }
 
+  /**
+   * Extract a pre-validated zip. Entries are written manually with 'wx'
+   * (never overwrite), separator-safe target checks, and actual-size
+   * verification against the central directory.
+   */
   private extract(zip: AdmZip, rootPrefix: string, dest: string) {
     mkdirSync(dest, { recursive: true });
+    const root = resolve(dest);
+    let total = 0;
     for (const entry of zip.getEntries()) {
       if (entry.isDirectory) continue;
-      if (rootPrefix && !entry.entryName.startsWith(rootPrefix)) continue;
-      const relative = entry.entryName.slice(rootPrefix.length);
-      if (!relative || relative.includes('..')) continue;
-      const target = join(dest, relative);
-      if (!resolve(target).startsWith(resolve(dest))) continue; // zip-slip guard
+      const normalized = normalizeZipEntryName(entry.entryName);
+      if (rootPrefix && !normalized.startsWith(rootPrefix)) {
+        throw new BadRequestException('Zip entry is outside the plugin folder');
+      }
+      const relative = normalized.slice(rootPrefix.length);
+      if (!relative) continue;
+      const target = resolve(root, relative);
+      if (target !== root && !target.startsWith(root + sep)) {
+        throw new BadRequestException(`Zip entry "${entry.entryName}" escapes the install directory`);
+      }
+      const data = entry.getData();
+      if (typeof entry.header?.size === 'number' && data.length !== entry.header.size) {
+        throw new BadRequestException(`Zip entry "${entry.entryName}" size does not match its header`);
+      }
+      total += data.length;
+      if (total > 100 * 1024 * 1024) throw new BadRequestException('Zip extracts to too much data');
       mkdirSync(join(target, '..'), { recursive: true });
-      zip.extractEntryTo(entry, join(target, '..'), false, true);
+      writeFileSync(target, data, { flag: 'wx' });
     }
   }
 

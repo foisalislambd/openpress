@@ -57,8 +57,8 @@ export class WidgetsService {
     });
     const area = input.area ? areaOf(input.area) : current.area;
     await this.db.query(
-      `UPDATE widget_instances SET settings = $2::jsonb, position = $3, area = $4 WHERE id = $1`,
-      [id, JSON.stringify(settings), input.position ?? current.position, area],
+      `UPDATE widget_instances SET settings = $2::jsonb, position = $3, area = $4 WHERE id = $1 AND "siteId" = $5`,
+      [id, JSON.stringify(settings), input.position ?? current.position, area, currentSiteId()],
     );
     await this.syncSettings();
     return { id };
@@ -146,7 +146,10 @@ export class WidgetsService {
 
   async overlay(current: Record<string, unknown>) {
     try {
-      const count = await this.db.one<{ count: number }>('SELECT count(*)::int AS count FROM widget_instances');
+      const count = await this.db.one<{ count: number }>(
+        'SELECT count(*)::int AS count FROM widget_instances WHERE "siteId" = $1',
+        [currentSiteId()],
+      );
       if (!count?.count) return current;
       const listed = await this.list();
       return { ...current, widgets: project(listed.areas) };
@@ -164,13 +167,23 @@ export class WidgetsService {
 
   private async instances() {
     return this.db.query<{ id: string; area: string; type: string; position: number; settings: Record<string, unknown> }>(
-      'SELECT id, area, type, position, settings FROM widget_instances WHERE "siteId" = $1 ORDER BY position ASC',
+      'SELECT id, area, type, position, settings FROM widget_instances WHERE "siteId" = $1 ORDER BY position ASC LIMIT 200',
       [currentSiteId()],
     );
   }
 
   private async legacyRows() {
-    const row = await this.db.one<{ value: unknown }>('SELECT value FROM settings WHERE key = $1', ['widgets']);
+    // Legacy global settings belong to the primary site only; other sites
+    // read their own site_options projection.
+    const row =
+      currentSiteId() === 'site_main'
+        ? await this.db.one<{ value: unknown }>('SELECT value FROM settings WHERE key = $1', ['widgets'])
+        : await this.db
+            .one<{ value: unknown }>('SELECT value FROM site_options WHERE "siteId" = $1 AND key = $2', [
+              currentSiteId(),
+              'widgets',
+            ])
+            .catch(() => null);
     const value = (row?.value ?? {}) as { sidebar?: unknown[]; footer?: unknown[] };
     const map = (area: 'sidebar' | 'footer', items: unknown[] | undefined) =>
       (items ?? []).flatMap((item, index) => {
@@ -189,12 +202,21 @@ export class WidgetsService {
 
   private async syncSettings() {
     const listed = await this.list();
+    const value = JSON.stringify(project(listed.areas));
     await this.db.query(
-      `INSERT INTO settings (key, value, autoload, "updatedAt")
-       VALUES ('widgets', $1::jsonb, true, now())
-       ON CONFLICT (key) DO UPDATE SET value = EXCLUDED.value, "updatedAt" = now()`,
-      [JSON.stringify(project(listed.areas))],
-    );
+      `INSERT INTO site_options ("siteId", key, value, autoload)
+       VALUES ($1, 'widgets', $2::jsonb, true)
+       ON CONFLICT ("siteId", key) DO UPDATE SET value = EXCLUDED.value`,
+      [currentSiteId(), value],
+    ).catch(() => undefined);
+    if (currentSiteId() === 'site_main') {
+      await this.db.query(
+        `INSERT INTO settings (key, value, autoload, "updatedAt")
+         VALUES ('widgets', $1::jsonb, true, now())
+         ON CONFLICT (key) DO UPDATE SET value = EXCLUDED.value, "updatedAt" = now()`,
+        [value],
+      );
+    }
   }
 }
 
