@@ -5,7 +5,7 @@
 # see docker-compose.prod.yml and docs/deployment.md.
 services:
   postgres:
-    image: postgres:16-alpine
+    image: postgres:19-alpine
     restart: unless-stopped
     environment:
       POSTGRES_USER: openpress
