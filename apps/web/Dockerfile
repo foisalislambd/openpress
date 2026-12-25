@@ -8,7 +8,7 @@
 #   docker build -f apps/web/Dockerfile \
 #     --build-arg NEXT_PUBLIC_API_URL=https://api.example.com .
 # (docker-compose.prod.yml passes this build arg from the environment.)
-FROM node:22-alpine AS base
+FROM node:26-alpine AS base
 WORKDIR /app
 RUN corepack enable
 COPY package.json pnpm-lock.yaml pnpm-workspace.yaml ./
@@ -35,7 +35,7 @@ FROM base AS prod-deps
 RUN pnpm install --frozen-lockfile --prod --filter @openpress/web... \
   && mkdir -p apps/web/node_modules packages/shared/node_modules packages/themes/default/node_modules
 
-FROM node:22-alpine AS runtime
+FROM node:26-alpine AS runtime
 ARG NEXT_PUBLIC_API_URL=http://localhost:4000
 ENV NODE_ENV=production
 ENV NEXT_PUBLIC_API_URL=$NEXT_PUBLIC_API_URL
